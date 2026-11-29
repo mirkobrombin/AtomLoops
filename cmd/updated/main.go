@@ -234,6 +234,7 @@ func main() {
 		msg, err := runSIX(cmd, *manifest, *revocation, *wal, *stageLock, *bridgeDir, otad.StageDirs{
 			Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir,
 		})
+		otad.RecordSIXOutcome(*bridgeDir, cmd, err)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "updated: %s: %v\n", cmd, err)
 			os.Exit(1)
