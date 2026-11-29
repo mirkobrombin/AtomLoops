@@ -2,6 +2,8 @@ package otad
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -34,8 +36,50 @@ func fetchRootFS(ctx context.Context, vm *verifiedManifest, m Manifest, dest str
 			os.Remove(dest)
 		}
 	}
+	if len(m.RootFSParts) > 0 {
+		return fetchParts(ctx, m.RootFSParts, dest)
+	}
 	_, err := FetchTo(ctx, m.RootFSURL, dest)
 	return err
+}
+
+func fetchParts(ctx context.Context, urls []string, dest string) error {
+	whole := dest + ".whole"
+	out, err := os.Create(whole)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(whole)
+	for i, url := range urls {
+		part := fmt.Sprintf("%s.part%d", dest, i)
+		if _, err := FetchTo(ctx, url, part); err != nil {
+			out.Close()
+			return err
+		}
+		in, err := os.Open(part)
+		if err != nil {
+			out.Close()
+			return err
+		}
+		_, err = io.Copy(out, in)
+		in.Close()
+		os.Remove(part)
+		if err != nil {
+			out.Close()
+			return err
+		}
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(whole, dest); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dest))
 }
 
 func offerStaged(vm *verifiedManifest, m Manifest, path string) {

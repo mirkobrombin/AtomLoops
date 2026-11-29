@@ -61,15 +61,22 @@ func SetBootedCmdlinePath(p string) (restore func()) {
 }
 
 func bootedIdentity() bootIdentity {
+	cmdline, _ := os.ReadFile(bootedVersionPath)
+	fields := strings.Fields(string(cmdline))
+	if len(fields) >= 3 {
+		anchor := fields[len(fields)-3:]
+		hash, hasHash := strings.CutPrefix(anchor[1], "sing.roothash=")
+		version, hasVersion := strings.CutPrefix(anchor[2], "atom.version=")
+		if anchor[0] == "six.root_anchor=1" && hasHash && hasVersion {
+			return bootIdentity{VerityHash: hash, Version: version}
+		}
+	}
 	b, err := os.ReadFile(LiveIdentityPath)
 	if err != nil {
 		b, err = os.ReadFile(BootIdentityPath)
 	}
 	if err != nil {
-		b, err = os.ReadFile(bootedVersionPath)
-	}
-	if err != nil {
-		return bootIdentity{}
+		b = cmdline
 	}
 	var id bootIdentity
 	for _, tok := range strings.Fields(string(b)) {

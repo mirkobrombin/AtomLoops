@@ -251,5 +251,25 @@ func TestPromoteSlotsSurvivesAPowerCutAtEveryStep(t *testing.T) {
 			}
 			return
 		}
+		promoteStep = real
+		if err := PromoteSlots(dirs); err != nil {
+			t.Fatalf("retry after %d steps: %v", cut, err)
+		}
+		for _, st := range sets {
+			d := filepath.Join(root, st.dir)
+			for _, suffix := range []string{st.a, st.b} {
+				for slot, want := range map[string]string{
+					"active": "v-next",
+					"prev":   "v-active",
+					"next":   "v-next",
+				} {
+					name := filepath.Join(d, st.prefix+"-"+slot+suffix)
+					got, err := os.ReadFile(name)
+					if err != nil || string(got) != want {
+						t.Fatalf("retry after %d steps: %s = %q, %v; want %q", cut, name, got, err, want)
+					}
+				}
+			}
+		}
 	}
 }

@@ -24,14 +24,15 @@ import (
 // initramfs enforces at boot is separate and lives in the UKI cmdline, so it is
 // not duplicated here.
 type Manifest struct {
-	Version        string `json:"version"`
-	MinVersion     string `json:"min_version"`
-	Arch           string `json:"arch,omitempty"`
-	ProductName    string `json:"product_name,omitempty"`
-	ProductVersion string `json:"product_version,omitempty"`
-	ProductBuild   string `json:"product_build,omitempty"`
-	RootFSURL      string `json:"rootfs_url"`
-	RootFSHash     string `json:"rootfs_hash"`
+	Version        string   `json:"version"`
+	MinVersion     string   `json:"min_version"`
+	Arch           string   `json:"arch,omitempty"`
+	ProductName    string   `json:"product_name,omitempty"`
+	ProductVersion string   `json:"product_version,omitempty"`
+	ProductBuild   string   `json:"product_build,omitempty"`
+	RootFSURL      string   `json:"rootfs_url"`
+	RootFSParts    []string `json:"rootfs_parts,omitempty"`
+	RootFSHash     string   `json:"rootfs_hash"`
 	// RootFSVerityHash is the candidate's dm-verity ROOT hash (distinct from RootFSHash, the
 	// file SHA256). It equals the ATOM_ROOT_HASH baked into the candidate's signed UKI cmdline,
 	// and lets the daemon confirm the candidate actually booted. Optional for back-compat.

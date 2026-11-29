@@ -109,7 +109,7 @@ func TestOTACycleEndToEnd(t *testing.T) {
 	}
 	base, rootPub := signedFeedV2(t, "verity-v2")
 	wal := e2eWAL(t)
-	dirs := StageDirs{Rootfs: filepath.Join(t.TempDir(), "rootfs"), ESP: filepath.Join(t.TempDir(), "esp")}
+	dirs := installedDirs(t)
 	health := t.TempDir() // empty => healthy
 
 	// 1. stage the candidate
@@ -124,18 +124,69 @@ func TestOTACycleEndToEnd(t *testing.T) {
 	// 2. the loader booted the candidate (cmdline carries verity-v2)
 	bootedAs(t, "v2", "verity-v2")
 
-	// 3. three good boots -> promotion
-	var last string
-	for i := 0; i < 3; i++ {
-		msg, err := BootSuccess(wal, health, nil, StageDirs{})
-		if err != nil {
+	for i := 0; i < 2; i++ {
+		if _, err := BootSuccess(wal, health, nil, dirs); err != nil {
 			t.Fatalf("BootSuccess %d: %v", i, err)
 		}
-		last = msg
 	}
-	d, _ = deployment.Load(wal)
+
+	real := promoteStep
+	defer func() { promoteStep = real }()
+	promoteStep = func(copyFile bool, src, dst string) error {
+		if copyFile {
+			return os.ErrDeadlineExceeded
+		}
+		return real(copyFile, src, dst)
+	}
+	_, err := BootSuccess(wal, health, nil, dirs)
+	promoteStep = real
+	if err == nil {
+		t.Fatal("promotion succeeded despite interrupted kernelcache copy")
+	}
+	d, err = deployment.Load(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.HasPending() || d.RootFS.LastKnownGood != "v1" || d.Kernelcache.StableBoots != 2 {
+		t.Fatalf("interrupted promotion committed: %+v %+v", d.RootFS, d.Kernelcache)
+	}
+	statePath := filepath.Join(dirs.ESP, "boot-state")
+	bs, err := ReadBootState(statePath)
+	if err != nil || bs.Target != "next" || !bs.Trial {
+		t.Fatalf("interrupted promotion changed boot-state: %+v, %v", bs, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dirs.Rootfs, "rootfs-active.erofs")); err != nil || string(b) != "EROFS rootfs image v2" {
+		t.Fatalf("rootfs active at interruption: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dirs.ESP, "kernelcache-active.efi")); err != nil || string(b) != "v1 kernelcache-active.efi" {
+		t.Fatalf("kernelcache active at interruption: %q, %v", b, err)
+	}
+
+	msg, err := BootSuccess(wal, health, nil, dirs)
+	if err != nil {
+		t.Fatalf("promotion retry: %v", err)
+	}
+	d, err = deployment.Load(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if d.HasPending() || d.RootFS.Current != "v2" || d.RootFS.LastKnownGood != "v2" {
-		t.Fatalf("candidate not promoted after 3 good boots (%q): %+v", last, d.RootFS)
+		t.Fatalf("candidate not promoted on retry (%q): %+v", msg, d.RootFS)
+	}
+	bs, err = ReadBootState(statePath)
+	if err != nil || bs != (BootState{Target: "active"}) {
+		t.Fatalf("promoted boot-state: %+v, %v", bs, err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(dirs.Rootfs, "rootfs-active.erofs"): "EROFS rootfs image v2",
+		filepath.Join(dirs.Rootfs, "rootfs-prev.erofs"):   "v1 rootfs-active.erofs",
+		filepath.Join(dirs.ESP, "kernelcache-active.efi"): "UKI kernelcache v2",
+		filepath.Join(dirs.ESP, "kernelcache-prev.efi"):   "v1 kernelcache-active.efi",
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != want {
+			t.Fatalf("%s = %q, %v; want %q", path, b, err, want)
+		}
 	}
 }
 
@@ -148,7 +199,7 @@ func TestOTACycleRollback(t *testing.T) {
 	}
 	base, rootPub := signedFeedV2(t, "verity-v2")
 	wal := e2eWAL(t)
-	dirs := StageDirs{Rootfs: filepath.Join(t.TempDir(), "rootfs"), ESP: filepath.Join(t.TempDir(), "esp")}
+	dirs := installedDirs(t)
 	health := t.TempDir()
 
 	if _, err := Stage(context.Background(), wal, base+"/manifest.json", "", rootPub, dirs); err != nil {
@@ -157,14 +208,37 @@ func TestOTACycleRollback(t *testing.T) {
 	// the loader fell back to the OLD slot: cmdline carries verity-v1, not the candidate's.
 	bootedAs(t, "v1", "verity-v1")
 
-	d0, _ := deployment.Load(wal)
-	for i := 0; i < d0.RootFS.MaxAttempts+1; i++ {
-		if _, err := BootSuccess(wal, health, nil, StageDirs{}); err != nil {
-			t.Fatalf("BootSuccess %d: %v", i, err)
-		}
+	statePath := filepath.Join(dirs.ESP, "boot-state")
+	bs, err := ReadBootState(statePath)
+	if err != nil || bs.Target != "next" || !bs.Trial {
+		t.Fatalf("staged boot-state: %+v, %v", bs, err)
 	}
-	d, _ := deployment.Load(wal)
-	if d.RootFS.Current != "v1" || d.RootFS.Current == "v2" {
+	bs.Attempts = 0
+	if err := WriteBootState(statePath, bs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BootSuccess(wal, health, nil, dirs); err != nil {
+		t.Fatalf("BootSuccess: %v", err)
+	}
+	d, err := deployment.Load(wal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.HasPending() || d.RootFS.Current != "v1" || d.RootFS.LastKnownGood != "v1" {
 		t.Fatalf("dead candidate not rolled back: %+v", d.RootFS)
+	}
+	bs, err = ReadBootState(statePath)
+	if err != nil || bs != (BootState{Target: "active"}) {
+		t.Fatalf("rollback boot-state: %+v, %v", bs, err)
+	}
+	for _, path := range []string{
+		filepath.Join(dirs.Rootfs, "rootfs-next.erofs"),
+		filepath.Join(dirs.Rootfs, "rootfs-next.hash"),
+		filepath.Join(dirs.ESP, "kernelcache-next.efi"),
+		filepath.Join(dirs.ESP, "kernelcache-next.efi.sig"),
+	} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("rollback left %s: %v", path, err)
+		}
 	}
 }

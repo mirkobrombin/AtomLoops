@@ -156,6 +156,9 @@ func main() {
 		policy, seen := holdFlags(fs)
 		fs.Parse(os.Args[2:])
 		c := cfg{feed: *feed, sock: *sock, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, history: *history, livePCR: *livePCR, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen}
+		if err := otad.ReconcileSIXLaunch(*wal, otad.StageDirs{Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir}, "/var/lib/six-bridge"); err != nil {
+			fmt.Fprintf(os.Stderr, "updated: SIX launch authorization: %v\n", err)
+		}
 		if err := serve(c); err != nil {
 			fmt.Fprintf(os.Stderr, "updated: serve: %v\n", err)
 			os.Exit(1)
@@ -212,6 +215,30 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("release %s %s\n", m.Version, otad.ManifestArch(m.Arch))
+	case "stage-six", "cancel-six":
+		cmd := os.Args[1]
+		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+		manifest := fs.String("manifest", "", "explicit signed SIX manifest URL")
+		bridgeDir := fs.String("bridge-dir", "/var/lib/six-bridge", "SIX opt-in and trial state directory")
+		revocation := fs.String("revocation", "", "root-signed revocation list URL")
+		wal := fs.String("wal", defaultWAL, "deployment WAL path")
+		rootfsDir := fs.String("rootfs-dir", "/boot/rootfs", "rootfs slot staging dir")
+		espDir := fs.String("esp-dir", "/boot/efi/EFI/atom", "ESP kernelcache staging dir")
+		firmwareDir := fs.String("firmware-dir", "/boot/firmware", "firmware add-on track staging dir")
+		stageLock := fs.String("stage-lock", "/run/updated-stage.lock", "cross-process update staging lock")
+		fs.Parse(os.Args[2:])
+		if cmd == "stage-six" && *manifest == "" {
+			fmt.Fprintln(os.Stderr, "updated: stage-six needs --manifest")
+			os.Exit(2)
+		}
+		msg, err := runSIX(cmd, *manifest, *revocation, *wal, *stageLock, *bridgeDir, otad.StageDirs{
+			Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "updated: %s: %v\n", cmd, err)
+			os.Exit(1)
+		}
+		fmt.Println(msg)
 	case "stage-from":
 		fs := flag.NewFlagSet("stage-from", flag.ExitOnError)
 		from := fs.String("from", "", "release directory written by export-release or fetch-release")
@@ -233,9 +260,23 @@ func main() {
 		}
 		fmt.Println(msg)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: updated check|poll|serve|fetch-release|version|export-release|stage-from|apply-live ...")
+		fmt.Fprintln(os.Stderr, "usage: updated check|poll|serve|fetch-release|version|export-release|stage-from|stage-six|cancel-six|apply-live ...")
 		os.Exit(2)
 	}
+}
+
+func runSIX(cmd, manifest, revocation, wal, stageLock, bridgeDir string, dirs otad.StageDirs) (string, error) {
+	lock, err := acquireStageLock(stageLock)
+	if err != nil {
+		return "", err
+	}
+	defer releaseStageLock(lock)
+	if cmd == "cancel-six" {
+		return otad.CancelSIX(wal, dirs, bridgeDir)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+	return otad.StageSIX(ctx, wal, manifest, revocation, rootPub, dirs, bridgeDir)
 }
 
 func stageFrom(from, wal, stageLock string, dirs otad.StageDirs, target bool, w io.Writer) (string, error) {

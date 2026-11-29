@@ -271,6 +271,36 @@ func TestBootSuccessRejectsFallbackWithReusedRootFS(t *testing.T) {
 	}
 }
 
+func TestBootSuccessSIXUsesKernelIdentity(t *testing.T) {
+	wal := newWAL(t)
+	if _, err := Deploy(wal, "v2"); err != nil {
+		t.Fatal(err)
+	}
+	defer confirmBootedIdentity(t, wal, "shared-hash")()
+	if err := os.WriteFile(bootedVersionPath, []byte("six.root_anchor=1 sing.roothash=shared-hash atom.version=v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := LiveIdentityPath
+	LiveIdentityPath = filepath.Join(t.TempDir(), "identity")
+	t.Cleanup(func() { LiveIdentityPath = old })
+	if err := os.WriteFile(LiveIdentityPath, []byte("ATOM_ROOT_HASH=shared-hash ATOM_VERSION=v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := BootSuccess(wal, t.TempDir(), nil, StageDirs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "did NOT boot") {
+		t.Fatalf("candidate confirmed from live identity: %q", msg)
+	}
+	if err := os.WriteFile(bootedVersionPath, []byte("BOOT_IMAGE=/boot/kernel six.root_anchor=1 sing.roothash=shared-hash atom.version=v1 ro root=302\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if id := bootedIdentity(); id.Version != "v2" {
+		t.Fatalf("kernel filename overrode live identity: %+v", id)
+	}
+}
+
 func TestBootSuccessReconcilesExhaustedLoaderBudget(t *testing.T) {
 	wal := newWAL(t)
 	if _, err := Deploy(wal, "v2"); err != nil {

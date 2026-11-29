@@ -1,6 +1,7 @@
 package otad
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -28,6 +29,16 @@ func sha256hex(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToStri
 // signature to exercise rejection.
 func stageServer(t *testing.T, tamperManifestSig bool) (string, []byte) {
 	t.Helper()
+	return stageServerWithKernel(t, tamperManifestSig, "")
+}
+
+func stageServerWithKernel(t *testing.T, tamperManifestSig bool, kernelRelease string) (string, []byte) {
+	t.Helper()
+	return stageServerWithRootTreeCheck(t, tamperManifestSig, kernelRelease, nil)
+}
+
+func stageServerWithRootTreeCheck(t *testing.T, tamperManifestSig bool, kernelRelease string, check func()) (string, []byte) {
+	t.Helper()
 	rootfs := []byte("EROFS rootfs image v2 contents")
 	kernel := []byte("UKI kernelcache v2 contents")
 
@@ -49,13 +60,19 @@ func stageServer(t *testing.T, tamperManifestSig bool) (string, []byte) {
 	mux.HandleFunc("/kernelcache", func(w http.ResponseWriter, r *http.Request) { w.Write(kernel) })
 	rootfsHashTree := []byte("dm-verity hash tree for rootfs v2")
 	kernelSig := []byte("ed25519 signature over kernelcache v2")
-	mux.HandleFunc("/rootfs-hashtree", func(w http.ResponseWriter, r *http.Request) { w.Write(rootfsHashTree) })
+	mux.HandleFunc("/rootfs-hashtree", func(w http.ResponseWriter, r *http.Request) {
+		if check != nil {
+			check()
+		}
+		w.Write(rootfsHashTree)
+	})
 	mux.HandleFunc("/kernelcache-sig", func(w http.ResponseWriter, r *http.Request) { w.Write(kernelSig) })
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
 	m := Manifest{
 		Version:            "v2",
+		KernelRelease:      kernelRelease,
 		MinVersion:         "v1",
 		RootFSURL:          srv.URL + "/rootfs",
 		RootFSHash:         sha256hex(rootfs),
@@ -111,6 +128,41 @@ func TestStageEndToEnd(t *testing.T) {
 	bs, _ := ReadBootState(filepath.Join(dirs.ESP, "boot-state"))
 	if bs.Target != "next" || !bs.Trial {
 		t.Errorf("boot-state not armed: %+v", bs)
+	}
+}
+
+func TestStageAnchorFailureKeepsBootState(t *testing.T) {
+	base, rootPub := stageServer(t, false)
+	wal := newWALFile(t)
+	dirs := StageDirs{Rootfs: t.TempDir(), ESP: t.TempDir()}
+	state := filepath.Join(dirs.ESP, "boot-state")
+	if err := SyncBootState(wal, dirs); err != nil {
+		t.Fatal(err)
+	}
+	before := make(map[string][]byte)
+	for _, path := range []string{wal, wal + deployment.BakSuffix, state} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[path] = data
+	}
+	if err := os.WriteFile(filepath.Join(dirs.Rootfs, "release"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Stage(context.Background(), wal, base+"/manifest.json", "", rootPub, dirs)
+	if err == nil || !strings.Contains(err.Error(), "keeping its signed manifest") {
+		t.Fatalf("Stage must report the anchor write failure, got %v", err)
+	}
+	for path, want := range before {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("stage changed %s despite anchor failure", filepath.Base(path))
+		}
 	}
 }
 
@@ -221,5 +273,202 @@ func TestNewer(t *testing.T) {
 		if got := Newer(c.a, c.b); got != c.want {
 			t.Errorf("Newer(%q, %q) = %v", c.a, c.b, got)
 		}
+	}
+}
+
+func TestStageSIXKeepsTheActiveLinuxSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name, kernel                                          string
+		pending, armed, badSignature, disabled, local, tamper bool
+		wantError                                             string
+	}{
+		{name: "valid", kernel: "SIX-0.1-DEVELOPMENT"},
+		{name: "private local release", kernel: "SIX-0.1-DEVELOPMENT", local: true},
+		{name: "private local tampering", kernel: "SIX-0.1-DEVELOPMENT", local: true, tamper: true, wantError: "sha256"},
+		{name: "other kernel", kernel: "7.3.5", wantError: "does not carry a SIX kernel"},
+		{name: "pending update", kernel: "SIX-0.1-DEVELOPMENT", pending: true, wantError: "become stable"},
+		{name: "armed trial", kernel: "SIX-0.1-DEVELOPMENT", armed: true, wantError: "another boot trial"},
+		{name: "bad signature", kernel: "SIX-0.1-DEVELOPMENT", badSignature: true, wantError: "signature"},
+		{name: "disabled", kernel: "SIX-0.1-DEVELOPMENT", disabled: true, wantError: "opt-in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, rootPub := stageServerWithKernel(t, tc.badSignature, tc.kernel)
+			wal := newWALFile(t)
+			dirs := StageDirs{Rootfs: t.TempDir(), ESP: t.TempDir()}
+			state := filepath.Join(dirs.ESP, "boot-state")
+			active := map[string]string{
+				filepath.Join(dirs.Rootfs, "rootfs-active.erofs"):     "Linux root",
+				filepath.Join(dirs.Rootfs, "rootfs-active.hash"):      "Linux hash tree",
+				filepath.Join(dirs.ESP, "kernelcache-active.efi"):     "Linux kernel",
+				filepath.Join(dirs.ESP, "kernelcache-active.efi.sig"): "Linux signature",
+			}
+			for path, value := range active {
+				if err := os.WriteFile(path, []byte(value), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pending {
+				d, err := deployment.Load(wal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.Deploy("v3")
+				if err := d.Save(wal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			boot := BootState{Target: "active"}
+			if tc.armed {
+				boot = BootState{Target: "next", Trial: true, Attempts: 2}
+			}
+			if err := WriteBootState(state, boot); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(wal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bridgeDir := t.TempDir()
+			if !tc.disabled {
+				writeFile(t, filepath.Join(bridgeDir, "enabled"), "")
+			}
+			manifest := base + "/manifest.json"
+			if tc.local {
+				local := t.TempDir()
+				for source, name := range map[string]string{
+					"manifest.json": "manifest.json", "manifest.json.sig": "manifest.json.sig",
+					"signing-cert.json": "signing-cert.json", "signing-cert.json.sig": "signing-cert.json.sig",
+					"rootfs": "rootfs.erofs", "rootfs-hashtree": "rootfs.hash",
+					"kernelcache": "kernelcache.efi", "kernelcache-sig": "kernelcache.efi.sig",
+				} {
+					if _, err := FetchTo(context.Background(), base+"/"+source, filepath.Join(local, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.tamper {
+					writeFile(t, filepath.Join(local, "rootfs.erofs"), "untrusted bytes")
+				}
+				manifest = fileScheme + filepath.Join(local, "manifest.json")
+			}
+			_, err = StageSIX(context.Background(), wal, manifest, "", rootPub, dirs, bridgeDir)
+			for path, value := range active {
+				actual, readErr := os.ReadFile(path)
+				if readErr != nil || string(actual) != value {
+					t.Fatalf("active path changed: %q %v", actual, readErr)
+				}
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("got %v, want %q", err, tc.wantError)
+				}
+				after, readErr := os.ReadFile(wal)
+				if readErr != nil || !bytes.Equal(before, after) {
+					t.Fatalf("WAL changed after refusal: %v", readErr)
+				}
+				bs, readErr := ReadBootState(state)
+				if readErr != nil || bs != boot {
+					t.Fatalf("selector changed after refusal: %+v %v", bs, readErr)
+				}
+				if _, readErr := os.Stat(filepath.Join(dirs.Rootfs, "rootfs-next.erofs")); !os.IsNotExist(readErr) {
+					t.Fatalf("refused trial staged a root: %v", readErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := deployment.Load(wal)
+			if err != nil || d.RootFS.Pending != "v2" || d.RootFS.LastKnownGood != "v1" {
+				t.Fatalf("bad trial state: %+v %v", d, err)
+			}
+			bs, err := ReadBootState(state)
+			if err != nil || bs != (BootState{Target: "next", Trial: true, Attempts: 3}) {
+				t.Fatalf("bad boot selector: %+v %v", bs, err)
+			}
+			if _, err := Stage(context.Background(), wal, base+"/manifest.json", "", rootPub, dirs); err == nil ||
+				!strings.Contains(err.Error(), "SIX trial") {
+				t.Fatalf("regular update replaced pending SIX trial: %v", err)
+			}
+			digest, err := os.ReadFile(filepath.Join(bridgeDir, "staged"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifySHA256(filepath.Join(dirs.ESP, "kernelcache-next.efi"), strings.TrimSpace(string(digest))); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(bridgeDir, "enabled")); err != nil {
+				t.Fatal(err)
+			}
+			cmdline := filepath.Join(t.TempDir(), "cmdline")
+			writeFile(t, cmdline, "six.root_anchor=1 sing.roothash=trial atom.version=v2")
+			restore := SetBootedCmdlinePath(cmdline)
+			defer restore()
+			if _, err := CancelSIX(wal, dirs, bridgeDir); err == nil {
+				t.Fatal("canceled the running trial")
+			}
+			writeFile(t, cmdline, "six.root_anchor=1 sing.roothash=original atom.version=v1")
+			if _, err := CancelSIX(wal, dirs, bridgeDir); err != nil {
+				t.Fatal(err)
+			}
+			d, err = deployment.Load(wal)
+			if err != nil || d.HasPending() || d.RootFS.Current != "v1" {
+				t.Fatalf("canceled trial still pending: %+v %v", d, err)
+			}
+			writeFile(t, filepath.Join(bridgeDir, "enabled"), "")
+			if _, err := StageSIX(context.Background(), wal, manifest, "", rootPub, dirs, bridgeDir); err != nil {
+				t.Fatal(err)
+			}
+			bs, err = ReadBootState(state)
+			if err != nil || bs != (BootState{Target: "active"}) {
+				t.Fatalf("bridge rearmed after rollback: %+v %v", bs, err)
+			}
+		})
+	}
+}
+
+func TestStageSIXHTTPProgress(t *testing.T) {
+	wal := newWALFile(t)
+	dirs := StageDirs{Rootfs: t.TempDir(), ESP: t.TempDir()}
+	bridge := t.TempDir()
+	progress := filepath.Join(bridge, "progress")
+	writeFile(t, filepath.Join(bridge, "enabled"), "")
+	writeFile(t, progress, "21\n")
+	selector := filepath.Join(dirs.ESP, "boot-state")
+	if err := WriteBootState(selector, BootState{Target: "active"}); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := make(chan string, 1)
+	base, rootPub := stageServerWithRootTreeCheck(t, false, "SIX-0.1-DEVELOPMENT", func() {
+		data, err := os.ReadFile(progress)
+		if err != nil {
+			t.Error(err)
+		}
+		boot, err := ReadBootState(selector)
+		if err != nil || boot != (BootState{Target: "active"}) {
+			t.Errorf("selector during download: %+v, %v", boot, err)
+		}
+		select {
+		case seen <- string(data):
+		default:
+		}
+	})
+	if _, err := StageSIX(context.Background(), wal, base+"/manifest.json", "", rootPub, dirs, bridge); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-seen:
+		if got != "99\n" {
+			t.Fatalf("download progress = %q", got)
+		}
+	default:
+		t.Fatal("rootfs tree was not fetched")
+	}
+	if _, err := os.Stat(progress); !os.IsNotExist(err) {
+		t.Fatalf("progress left after staging: %v", err)
+	}
+	boot, err := ReadBootState(selector)
+	if err != nil || boot != (BootState{Target: "next", Trial: true, Attempts: 3}) {
+		t.Fatalf("selector after staging: %+v, %v", boot, err)
 	}
 }

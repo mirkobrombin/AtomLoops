@@ -49,6 +49,108 @@ func StageExpectedManifest(ctx context.Context, walPath, manifestURL, revocation
 	return stage(ctx, walPath, manifestURL, revocationURL, rootPub, dirs, expectedManifestSHA256)
 }
 
+type sixTrialKey struct{}
+
+const sixTrialFile = "six-bridge-trial"
+
+func StageSIX(ctx context.Context, walPath, manifestURL, revocationURL string, rootPub []byte, dirs StageDirs, bridgeDir string) (string, error) {
+	if bridgeDir == "" {
+		return "", fmt.Errorf("stage: SIX bridge state directory is required")
+	}
+	if path, ok := strings.CutPrefix(manifestURL, fileScheme); ok && filepath.IsAbs(path) && filepath.Base(path) == "manifest.json" {
+		ctx = context.WithValue(ctx, localDirKey{}, filepath.Dir(path))
+	}
+	progressPath := filepath.Join(bridgeDir, "progress")
+	_ = os.Remove(progressPath)
+	defer os.Remove(progressPath)
+	ctx = context.WithValue(ctx, sixTrialKey{}, bridgeDir)
+	return stage(ctx, walPath, manifestURL, revocationURL, rootPub, dirs, "")
+}
+
+func CancelSIX(walPath string, dirs StageDirs, bridgeDir string) (string, error) {
+	if bridgeDir == "" || dirs.ESP == "" {
+		return "", fmt.Errorf("cancel SIX: missing bridge or ESP directory")
+	}
+	if _, err := os.Stat(filepath.Join(bridgeDir, "enabled")); err == nil {
+		return "", nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := ReconcileSIXLaunch(walPath, dirs, bridgeDir); err != nil {
+		return "", fmt.Errorf("cancel SIX: reconcile the launch authorization: %w", err)
+	}
+	d, err := deployment.Load(walPath)
+	if err != nil {
+		return "", err
+	}
+	attempt := readKeyFile(filepath.Join(bridgeDir, "attempted"))
+	if !d.HasPending() || d.RootFS.Pending != attempt["version"] ||
+		d.RootFS.PendingHash != attempt["verity"] {
+		return "", nil
+	}
+	if err := VerifySHA256(filepath.Join(dirs.ESP, "kernelcache-next.efi"), attempt["kernelcache"]); err != nil {
+		return "", fmt.Errorf("cancel SIX: verify staged kernelcache: %w", err)
+	}
+	running := bootedIdentity()
+	if !sameRelease(running.Version, d.RootFS.LastKnownGood) ||
+		(running.VerityHash != "" && running.VerityHash == d.RootFS.PendingHash) ||
+		d.Kernelcache.StableBoots != 0 || d.HasAnyPendingFirmware() {
+		return "", fmt.Errorf("cancel SIX: the original system is not running with an unconfirmed SIX trial")
+	}
+	journal, launch, err := beginSIXLaunchCancel(bridgeDir)
+	if err != nil {
+		return "", err
+	}
+	msg, err := Rollback(walPath, dirs)
+	if err != nil {
+		return "", err
+	}
+	if err := commitDir(filepath.Dir(walPath)); err != nil {
+		return "", err
+	}
+	if launch {
+		if err := finishSIXLaunchCancel(bridgeDir, journal); err != nil {
+			return "", err
+		}
+	}
+	return msg, nil
+}
+
+func checkSIXOptIn(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "enabled")); err != nil {
+		return fmt.Errorf("stage: SIX opt-in is unavailable: %w", err)
+	}
+	return nil
+}
+
+func checkSIXTrial(walPath string, dirs StageDirs, m Manifest) error {
+	if !strings.HasPrefix(m.KernelRelease, "SIX-") {
+		return fmt.Errorf("stage: signed release does not carry a SIX kernel")
+	}
+	current, err := deployment.Load(walPath)
+	if err != nil {
+		return err
+	}
+	if current.HasPending() || current.Kernelcache.State != deployment.KCStable ||
+		current.RootFS.Current == "" || current.RootFS.Current != current.RootFS.LastKnownGood {
+		return fmt.Errorf("stage: wait for the installed update to become stable")
+	}
+	if sameRelease(m.Version, current.RootFS.Current) {
+		return fmt.Errorf("stage: SIX release %s is already installed", m.Version)
+	}
+	if dirs.Rootfs == "" || dirs.ESP == "" {
+		return fmt.Errorf("stage: SIX requires installed rootfs and ESP slots")
+	}
+	boot, err := ReadBootState(filepath.Join(dirs.ESP, "boot-state"))
+	if err != nil {
+		return fmt.Errorf("stage: read installed boot state: %w", err)
+	}
+	if boot.Target != "active" || boot.Trial || boot.Attempts != 0 {
+		return fmt.Errorf("stage: another boot trial is armed")
+	}
+	return nil
+}
+
 func stage(ctx context.Context, walPath, manifestURL, revocationURL string, rootPub []byte, dirs StageDirs, expectedManifestSHA256 string) (string, error) {
 	work, err := os.MkdirTemp("", "atomd-stage-*")
 	if err != nil {
@@ -71,7 +173,32 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 	// to even stage a downgrade, so a rolled-back signing key cannot push an old,
 	// vulnerable image.
 	foreign, _ := ctx.Value(foreignKey{}).(bool)
-	if !foreign {
+	bridgeDir, _ := ctx.Value(sixTrialKey{}).(string)
+	if bridgeDir != "" {
+		if err := checkSIXOptIn(bridgeDir); err != nil {
+			return "", err
+		}
+		if _, err := os.Stat(filepath.Join(bridgeDir, "attempted")); err == nil {
+			return "", nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		if err := checkSIXTrial(walPath, dirs, m); err != nil {
+			return "", err
+		}
+	} else if !foreign {
+		d, err := deployment.Load(walPath)
+		if err != nil {
+			return "", err
+		}
+		if d.HasPending() && dirs.Rootfs != "" && !strings.ContainsAny(d.RootFS.Pending, "/\\") {
+			trial := filepath.Join(anchorDir(dirs.Rootfs, d.RootFS.Pending), sixTrialFile)
+			if _, err := os.Stat(trial); err == nil {
+				return "", pendingUpdateError(d, "SIX trial")
+			} else if !os.IsNotExist(err) {
+				return "", err
+			}
+		}
 		if _, err := promoteRunningCandidate(walPath, dirs); err != nil {
 			return "", fmt.Errorf("stage: promote the running candidate: %w", err)
 		}
@@ -99,12 +226,21 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 	}
 	rPath := filepath.Join(dirs.Rootfs, "rootfs-next.erofs")
 	_, local := ctx.Value(localDirKey{}).(string)
-	if bs, blocks, err := m.RootFSBlockPlan(); err == nil && !local {
-		if err := ensureSpace(rPath, int64(bs)*int64(len(blocks))); err != nil {
-			return "", fmt.Errorf("stage: %w", err)
+	var rootBytes int64
+	if bs, blocks, err := m.RootFSBlockPlan(); err == nil {
+		rootBytes = int64(bs) * int64(len(blocks))
+		if !local {
+			if err := ensureSpace(rPath, rootBytes); err != nil {
+				return "", fmt.Errorf("stage: %w", err)
+			}
 		}
 	}
-	if err := fetchRootFS(ctx, vm, m, rPath, local); err != nil {
+	rootCtx := ctx
+	if bridgeDir != "" {
+		path := filepath.Join(bridgeDir, "progress")
+		rootCtx = WithProgress(ctx, sixDownloadProgress(path, rootBytes))
+	}
+	if err := fetchRootFS(rootCtx, vm, m, rPath, local); err != nil {
 		return "", err
 	}
 	if err := VerifySHA256(rPath, m.RootFSHash); err != nil {
@@ -217,11 +353,12 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 		return "", err
 	}
 
-	// 4. Only now, everything verified on disk: mark the candidate pending.
+	// 4. Prepare the candidate state after verification.
 	d, err := deployment.Load(walPath)
 	if err != nil {
 		return "", err
 	}
+	keep := []string{d.RootFS.Current, d.RootFS.LastKnownGood, d.RootFS.Pending}
 	d.Deploy(m.Version)
 	d.RootFS.PendingHash = m.RootFSVerityHash // record the candidate's verity hash for the boot-check
 	for _, fw := range staged {
@@ -231,13 +368,16 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 			return "", fmt.Errorf("stage: firmware bundle %q v%d is below its anti-rollback floor -- refused", fw.Name, fw.Version)
 		}
 	}
-	if err := d.Save(walPath); err != nil {
-		return "", err
+	if err := saveAnchor(dirs.Rootfs, m.Version, keep, mData, mSig, certData, certSig); err != nil {
+		return "", fmt.Errorf("stage %s: keeping its signed manifest: %w", m.Version, err)
 	}
-	if err := saveAnchor(dirs.Rootfs, m.Version, []string{cur.RootFS.Current}, mData, mSig, certData, certSig); err != nil {
-		return "", fmt.Errorf("staged %s but keeping its signed manifest failed: %w", m.Version, err)
+	if bridgeDir != "" {
+		trial := filepath.Join(anchorDir(dirs.Rootfs, m.Version), sixTrialFile)
+		if err := writeMarker(trial, "kernelcache="+m.KernelcacheHash); err != nil {
+			return "", err
+		}
 	}
-	for _, dir := range []string{dirs.Rootfs, dirs.Firmware, filepath.Dir(walPath), dirs.ESP} {
+	for _, dir := range []string{dirs.Rootfs, dirs.Firmware, dirs.ESP} {
 		if dir == "" {
 			continue
 		}
@@ -248,9 +388,48 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 			return "", fmt.Errorf("staged %s but committing %s failed: %w", m.Version, dir, err)
 		}
 	}
+	launch := false
+	if bridgeDir != "" {
+		fixture, found, err := loadLaunchFixture(ctx, work, manifestURL, m)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			if err := prepareSIXLaunch(walPath, dirs, bridgeDir, m, fixture); err != nil {
+				return "", err
+			}
+			launch = true
+		}
+	}
+	if bridgeDir != "" {
+		if err := checkSIXOptIn(bridgeDir); err != nil {
+			return "", err
+		}
+		if err := writeMarker(filepath.Join(bridgeDir, "staged"), m.KernelcacheHash); err != nil {
+			return "", err
+		}
+		if err := writeMarker(filepath.Join(bridgeDir, "attempted"),
+			"version="+m.Version, "verity="+m.RootFSVerityHash, "kernelcache="+m.KernelcacheHash); err != nil {
+			return "", err
+		}
+		if err := commitDir(bridgeDir); err != nil {
+			return "", err
+		}
+	}
+	if err := d.Save(walPath); err != nil {
+		return "", err
+	}
+	if err := commitDir(filepath.Dir(walPath)); err != nil {
+		return "", fmt.Errorf("staged %s but committing the deployment state failed: %w", m.Version, err)
+	}
 	// Arm the ESP boot-state so the loader boots the -next slot on the trial budget.
 	if err := SyncBootState(walPath, dirs); err != nil {
 		return "", fmt.Errorf("staged %s but arming boot-state failed: %w", m.Version, err)
+	}
+	if launch {
+		if err := commitSIXLaunch(bridgeDir); err != nil {
+			return "", err
+		}
 	}
 	// Promote each firmware bundle slot next -> active so the next boot mounts it. The
 	// prior image is kept as a backup for RollbackFirmwareSlot if it fails to probe; the
