@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mirkobrombin/go-foundation/pkg/httpx"
@@ -21,8 +22,41 @@ import (
 // circuit breaker, so a flaky mirror does not abort an update. This is the
 // service tier: unlike a minimal, zero-dependency PID 1, the OTA daemon is a
 // network service and leans on go-foundation for exactly this.
+var (
+	feedMu        sync.Mutex
+	feedBase      http.RoundTripper
+	feedTransport http.RoundTripper
+)
+
+func feedRoundTripper() http.RoundTripper {
+	feedMu.Lock()
+	defer feedMu.Unlock()
+	if feedTransport != nil && feedBase == http.DefaultTransport {
+		return feedTransport
+	}
+	feedBase = http.DefaultTransport
+	feedTransport = feedBase
+	if t, ok := feedBase.(*http.Transport); ok {
+		c := t.Clone()
+		c.IdleConnTimeout = 30 * time.Second
+		c.HTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}
+		feedTransport = c
+	}
+	return feedTransport
+}
+
+func FeedClient() *http.Client {
+	return &http.Client{Transport: feedRoundTripper()}
+}
+
+func DropFeedConnections() {
+	if t, ok := feedRoundTripper().(*http.Transport); ok {
+		t.CloseIdleConnections()
+	}
+}
+
 func fetchClient() *httpx.Client {
-	return httpx.New(&http.Client{}).
+	return httpx.New(FeedClient()).
 		WithRetry(func(o *resiliency.RetryOptions) {
 			o.Attempts = 4
 			o.InitialDelay = 20 * time.Millisecond

@@ -297,10 +297,20 @@ func fetchRelease(feed, arch, out string, w io.Writer) error {
 }
 
 func fetchBytes(url string) ([]byte, error) {
+	b, err := fetchOnce(url)
+	var transient transientFeedError
+	if errors.As(err, &transient) {
+		otad.DropFeedConnections()
+		return fetchOnce(url)
+	}
+	return b, err
+}
+
+func fetchOnce(url string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := otad.FeedClient().Do(req)
 	if err != nil {
 		return nil, transientFeedError{err: err}
 	}
