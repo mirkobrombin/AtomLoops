@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -220,4 +221,39 @@ func TestPolicyDigestMatchesTheTPM(t *testing.T) {
 	if !bytes.Equal(want, got[:]) {
 		t.Fatalf("policy digest %x, the TPM computes %s", got, strings.TrimSpace(hex.EncodeToString(want)))
 	}
+}
+
+func TestDeviceIsOpenedBlocking(t *testing.T) {
+	old := Device
+	Device = "/dev/ptmx"
+	defer func() { Device = old }()
+	tpm, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tpm.Close()
+	f, ok := tpm.rw.(*os.File)
+	if !ok {
+		t.Fatalf("a character device opened as %T", tpm.rw)
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flags int
+	var ferr error
+	if err := raw.Control(func(fd uintptr) { flags, ferr = fcntlFlags(fd) }); err != nil || ferr != nil {
+		t.Fatal(err, ferr)
+	}
+	if flags&syscall.O_NONBLOCK != 0 {
+		t.Fatal("the TPM device is open without waiting: a read right after a command finds no response")
+	}
+}
+
+func fcntlFlags(fd uintptr) (int, error) {
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(flags), nil
 }

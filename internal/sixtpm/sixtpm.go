@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -145,11 +146,11 @@ func Open() (*TPM, error) {
 		}
 		return &TPM{rw: conn}, nil
 	}
-	f, err := os.OpenFile(Device, os.O_RDWR, 0)
+	fd, err := syscall.Open(Device, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: Device, Err: err}
 	}
-	return &TPM{rw: f}, nil
+	return &TPM{rw: os.NewFile(uintptr(fd), Device)}, nil
 }
 
 func (t *TPM) Close() error { return t.rw.Close() }
