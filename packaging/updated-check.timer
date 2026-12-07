@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically check for Sinty OS updates
+Description=Periodically check for system updates
 
 [Timer]
 OnBootSec=3min

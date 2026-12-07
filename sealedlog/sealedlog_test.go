@@ -15,7 +15,7 @@ func setup(t *testing.T) (string, string, *net.UnixConn) {
 	t.Helper()
 	dir := t.TempDir()
 	dict := filepath.Join(dir, "components")
-	if err := os.WriteFile(dict, []byte("13 sinty-nm -\n11 shell session user\n"), 0o644); err != nil {
+	if err := os.WriteFile(dict, []byte("13 netd -\n11 shell session user\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(dir, "socket")
@@ -44,7 +44,7 @@ func receive(t *testing.T, conn *net.UnixConn) sealedlog.Record {
 
 func TestLogSharedAndFamilyEvents(t *testing.T) {
 	dict, sock, conn := setup(t)
-	nm, err := OpenAt("sinty-nm", dict, sock)
+	nm, err := OpenAt("netd", dict, sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestRejectsUnknownNames(t *testing.T) {
 	if _, err := OpenAt("nobody", dict, sock); !errors.Is(err, ErrUnknownComponent) {
 		t.Fatalf("got %v", err)
 	}
-	nm, err := OpenAt("sinty-nm", dict, sock)
+	nm, err := OpenAt("netd", dict, sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestNilWriterAndMissingCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 	dict, _, _ := setup(t)
-	nm, err := OpenAt("sinty-nm", dict, filepath.Join(t.TempDir(), "none"))
+	nm, err := OpenAt("netd", dict, filepath.Join(t.TempDir(), "none"))
 	if err != nil {
 		t.Fatal(err)
 	}

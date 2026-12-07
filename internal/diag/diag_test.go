@@ -26,8 +26,8 @@ func TestCollectFullCompactRoundtrip(t *testing.T) {
 		Error: "device-mapper: verity: metadata block 1 is corrupted",
 		Sources: []Source{
 			{Label: "cmdline", Path: cmdline},
-			{Label: "dmesg", Cmd: "printf 'a\\nb\\nc\\nd\\ne\\n'"},
-			{Label: "failed-units", Cmd: "printf 'sintylogs.service\\n'"},
+			{Label: "dmesg", Argv: []string{"printf", "a\\nb\\nc\\nd\\ne\\n"}},
+			{Label: "failed-units", Argv: []string{"printf", "logs.service\\n"}},
 			{Label: "session", Path: sess},
 			{Label: "missing", Path: filepath.Join(dir, "nope")}, // best-effort empty
 		},
@@ -43,7 +43,7 @@ func TestCollectFullCompactRoundtrip(t *testing.T) {
 	}
 
 	comp := string(b.Compact(3))
-	for _, want := range []string{"stage: boot", "error: device-mapper", "id: " + b.ID(), "cmdline: root=/dev/mapper/vroot", "failed: sintylogs.service", "dmesg-tail:", "c\nd\ne"} {
+	for _, want := range []string{"stage: boot", "error: device-mapper", "id: " + b.ID(), "cmdline: root=/dev/mapper/vroot", "failed: logs.service", "dmesg-tail:", "c\nd\ne"} {
 		if !strings.Contains(comp, want) {
 			t.Errorf("compact missing %q in:\n%s", want, comp)
 		}
@@ -54,7 +54,7 @@ func TestCollectFullCompactRoundtrip(t *testing.T) {
 
 	// QR payload roundtrip: strip header, base64url-decode, gunzip.
 	enc := string(EncodeQRPayload([]byte(comp)))
-	if !strings.HasPrefix(enc, "SINTY-FAIL v1\n") {
+	if !strings.HasPrefix(enc, "ATOM-FAIL v1\n") {
 		t.Fatalf("missing header: %q", enc[:20])
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.SplitN(enc, "\n", 2)[1])
@@ -78,7 +78,7 @@ func TestCompactWithinBudget(t *testing.T) {
 		Stage: "boot", Error: "verity corrupted", When: "2026-07-03T00:00:00Z",
 		Sections: []Section{
 			{Label: "cmdline", Data: []byte("root=/dev/mapper/vroot roothash=deadbeef")},
-			{Label: "failed-units", Data: []byte("sintylogs.service")},
+			{Label: "failed-units", Data: []byte("logs.service")},
 			{Label: "dmesg", Data: big},
 		},
 	}
@@ -93,5 +93,37 @@ func TestCompactWithinBudget(t *testing.T) {
 		if kept < 0 {
 			t.Errorf("negative kept")
 		}
+	}
+}
+
+func TestLoadSources(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	os.WriteFile(good, []byte(`[{"label":"failed-units","argv":["atomctl","list-failed"]},{"label":"session","path":"/run/boot.log","max":32768}]`), 0o644)
+	sources, err := LoadSources(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 || sources[0].Argv[1] != "list-failed" || sources[1].Max != 32768 {
+		t.Fatalf("sources %+v", sources)
+	}
+	for _, bad := range []string{
+		`[{"label":"x"}]`,
+		`[{"label":"x","path":"/a","argv":["b"]}]`,
+		`[{"path":"/a"}]`,
+		`{`,
+	} {
+		f := filepath.Join(dir, "bad.json")
+		os.WriteFile(f, []byte(bad), 0o644)
+		if _, err := LoadSources(f); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+func TestArgvRunsWithoutAShell(t *testing.T) {
+	b := Collect(Config{Sources: []Source{{Label: "x", Argv: []string{"printf", "%s", "a;b|c $HOME"}}}}, fixedNow)
+	if got := string(b.Sections[0].Data); got != "a;b|c $HOME" {
+		t.Fatalf("argument was interpreted: %q", got)
 	}
 }

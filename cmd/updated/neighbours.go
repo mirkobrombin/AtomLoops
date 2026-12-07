@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net/http"
 	"os"
@@ -18,14 +19,19 @@ type neighbourPolicy struct {
 	off, kind, metered, power string
 }
 
-var defaultNeighbourPolicy = neighbourPolicy{
-	off:     "/var/lib/sinty-updates/neighbours-off",
-	kind:    "/run/sinty-nm/network-kind",
-	metered: "/run/sinty-nm/metered",
-	power:   "/sys/class/power_supply",
+func neighbourFlags(fs *flag.FlagSet) *neighbourPolicy {
+	p := &neighbourPolicy{}
+	fs.StringVar(&p.off, "neighbours-off", "/var/lib/updated/neighbours-off", "file whose presence turns sharing with neighbours off")
+	fs.StringVar(&p.kind, "network-kind", "", "file naming the current network kind; sharing runs only on home or work (empty: never)")
+	fs.StringVar(&p.metered, "metered", "", "file whose presence marks the network as metered")
+	fs.StringVar(&p.power, "power-supply", "/sys/class/power_supply", "power supply class directory")
+	return p
 }
 
 func (p neighbourPolicy) network() bool {
+	if p.kind == "" {
+		return false
+	}
 	if _, err := os.Stat(p.off); err == nil {
 		return false
 	}
@@ -41,8 +47,10 @@ func (p neighbourPolicy) upload() bool {
 	if !p.network() {
 		return false
 	}
-	if _, err := os.Stat(p.metered); err == nil {
-		return false
+	if p.metered != "" {
+		if _, err := os.Stat(p.metered); err == nil {
+			return false
+		}
 	}
 	return !p.lowBattery()
 }

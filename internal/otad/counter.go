@@ -73,24 +73,31 @@ func (f FileCounter) Advance(to uint64) error {
 	return syncDir(filepath.Dir(f.Path))
 }
 
-// CommandCounter is a CounterStore backed by external shell commands, so the real
+// CommandCounter is a CounterStore backed by external programs, so the real
 // hardware counter (a TPM2 NV counter via tpm2-tools, or an RPMB helper) is
 // configured by the operator rather than hardcoded into the daemon. This is how
 // L4/L5 slot in behind the interface without the daemon depending on TPM/RPMB
 // libraries.
 //
-// ReadCmd must print the current counter value as a decimal integer on stdout.
-// AdvanceCmd is run with the target value in the ATOM_COUNTER environment
-// variable and is responsible for moving the hardware counter up to at least that
-// value (e.g. a wrapper that calls tpm2_nvincrement until it reaches ATOM_COUNTER).
-// Both run via "sh -c".
+// ReadArgv and AdvanceArgv are argument lists: the first entry is the program, the rest
+// its arguments, executed directly without a shell. ReadArgv must print the current
+// counter value as a decimal integer on stdout. AdvanceArgv runs with the target
+// value in the ATOM_COUNTER environment variable and must move the hardware
+// counter up to at least that value.
 type CommandCounter struct {
-	ReadCmd    string
-	AdvanceCmd string
+	ReadArgv    []string
+	AdvanceArgv []string
+}
+
+func run(argv []string) *exec.Cmd {
+	return exec.Command(argv[0], argv[1:]...)
 }
 
 func (c CommandCounter) Read() (uint64, error) {
-	out, err := exec.Command("sh", "-c", c.ReadCmd).Output()
+	if len(c.ReadArgv) == 0 {
+		return 0, fmt.Errorf("counter read: no command")
+	}
+	out, err := run(c.ReadArgv).Output()
 	if err != nil {
 		return 0, fmt.Errorf("counter read: %w", err)
 	}
@@ -110,7 +117,10 @@ func (c CommandCounter) Advance(to uint64) error {
 	if to <= cur {
 		return nil // monotonic: never regress
 	}
-	cmd := exec.Command("sh", "-c", c.AdvanceCmd)
+	if len(c.AdvanceArgv) == 0 {
+		return fmt.Errorf("counter advance: no command")
+	}
+	cmd := run(c.AdvanceArgv)
 	cmd.Env = append(os.Environ(), fmt.Sprintf("ATOM_COUNTER=%d", to))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("counter advance to %d: %w: %s", to, err, strings.TrimSpace(string(out)))

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,5 +83,31 @@ func TestTheSwitchIsReachableOverTheSocket(t *testing.T) {
 	}
 	if st := call("POST", "/neighbours?enable=1"); !st.Enabled || !st.Upload {
 		t.Fatalf("on again %+v", st)
+	}
+}
+
+func TestNeighboursStayOffWithoutANetworkKind(t *testing.T) {
+	p, _ := policyIn(t)
+	p.kind = ""
+	p.metered = ""
+	if p.network() || p.upload() {
+		t.Fatal("shared updates without knowing the network kind")
+	}
+}
+
+func TestNeighbourFlagDefaults(t *testing.T) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	p := neighbourFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if p.kind != "" || p.metered != "" || p.off != "/var/lib/updated/neighbours-off" || p.power != "/sys/class/power_supply" {
+		t.Fatalf("defaults %+v", *p)
+	}
+	if err := fs.Parse([]string{"--network-kind", "/run/net/kind", "--metered", "/run/net/metered", "--neighbours-off", "/var/lib/x/off"}); err != nil {
+		t.Fatal(err)
+	}
+	if p.kind != "/run/net/kind" || p.metered != "/run/net/metered" || p.off != "/var/lib/x/off" {
+		t.Fatalf("parsed %+v", *p)
 	}
 }

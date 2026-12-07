@@ -1,10 +1,11 @@
 // Package diag collects a diagnostic bundle when a boot or install fails and
 // distills it into a compact report small enough to hand to a QR renderer. The
-// full bundle is meant to be written where the user can retrieve it (SINTYLOGS);
-// the compact report is the essential failure, sized to fit one QR.
+// full bundle is meant to be written where the user can retrieve it; the compact
+// report is the essential failure, sized to fit one QR.
 //
-// It shells out for sources it cannot read as files (dmesg, failed units), so the
-// caller decides what "failed units" means on a given system. Every source is
+// Sources it cannot read as files (dmesg, failed units) run as programs with an
+// explicit argument list, never through a shell, so the caller decides what
+// "failed units" means on a given system. Every source is
 // best-effort: a missing file or a failing command yields an empty section, never
 // an error, because a diagnostic collector must not itself fail on a broken box.
 package diag
@@ -15,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,14 +32,14 @@ func gzipBytes(data []byte) []byte {
 	return buf.Bytes()
 }
 
-// Source is one log input: read Path if set, otherwise run Cmd via sh -c and
-// capture stdout. Only the last Max bytes are kept (the tail is the useful part);
-// Max <= 0 keeps everything.
+// Source is one log input: read Path if set, otherwise run Argv (program and
+// arguments, executed directly) and capture stdout. Only the last Max bytes are
+// kept (the tail is the useful part); Max <= 0 keeps everything.
 type Source struct {
-	Label string
-	Path  string
-	Cmd   string
-	Max   int
+	Label string   `json:"label"`
+	Path  string   `json:"path,omitempty"`
+	Argv  []string `json:"argv,omitempty"`
+	Max   int      `json:"max,omitempty"`
 }
 
 // Config is what to collect for one failure.
@@ -47,20 +49,41 @@ type Config struct {
 	Sources []Source
 }
 
-// DefaultConfig returns the standard Sinty sources. Paths/commands are overridable
-// by editing the returned slice before calling Collect.
-func DefaultConfig(stage, errLine string) Config {
-	return Config{
-		Stage: stage,
-		Error: errLine,
-		Sources: []Source{
-			{Label: "cmdline", Path: "/proc/cmdline"},
-			{Label: "dmesg", Cmd: "dmesg", Max: 64 << 10},
-			{Label: "failed-units", Cmd: "atomctl list-failed"},
-			{Label: "session", Path: "/run/atom/boot.log", Max: 32 << 10},
-			{Label: "rescue", Path: "/run/sintylogs/rescue.log", Max: 16 << 10},
-		},
+// DefaultSources are what every Linux system offers: the kernel command line and
+// the kernel log. A distribution adds its own (failed units, session log) with
+// LoadSources.
+func DefaultSources() []Source {
+	return []Source{
+		{Label: "cmdline", Path: "/proc/cmdline"},
+		{Label: "dmesg", Argv: []string{"dmesg"}, Max: 64 << 10},
 	}
+}
+
+// DefaultConfig returns a Config collecting DefaultSources.
+func DefaultConfig(stage, errLine string) Config {
+	return Config{Stage: stage, Error: errLine, Sources: DefaultSources()}
+}
+
+// LoadSources reads a JSON array of sources. Each entry has a label and either a
+// path or an argv list.
+func LoadSources(path string) ([]Source, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var sources []Source
+	if err := json.Unmarshal(data, &sources); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for i, s := range sources {
+		if s.Label == "" {
+			return nil, fmt.Errorf("%s: source %d has no label", path, i)
+		}
+		if (s.Path == "") == (len(s.Argv) == 0) {
+			return nil, fmt.Errorf("%s: source %s needs exactly one of path and argv", path, s.Label)
+		}
+	}
+	return sources, nil
 }
 
 // Section is one collected source.
@@ -92,9 +115,9 @@ func Collect(cfg Config, now func() time.Time) Bundle {
 		var data []byte
 		if s.Path != "" {
 			data, _ = os.ReadFile(s.Path)
-		} else if s.Cmd != "" {
-			out, _ := exec.Command("sh", "-c", s.Cmd).Output()
-			data = out
+		}
+		if s.Path == "" && len(s.Argv) > 0 {
+			data, _ = exec.Command(s.Argv[0], s.Argv[1:]...).Output()
 		}
 		b.Sections = append(b.Sections, Section{Label: s.Label, Data: tail(data, s.Max)})
 	}
@@ -108,10 +131,11 @@ func (b Bundle) ID() string {
 	return hex.EncodeToString(sum[:])[:8]
 }
 
-// Full renders the whole bundle as readable text, for writing to SINTYLOGS.
+// Full renders the whole bundle as readable text, for writing where the user can
+// retrieve it.
 func (b Bundle) Full() []byte {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "SINTY-DIAG stage=%s when=%s\n", b.Stage, b.When)
+	fmt.Fprintf(&sb, "ATOM-DIAG stage=%s when=%s\n", b.Stage, b.When)
 	if b.Error != "" {
 		fmt.Fprintf(&sb, "error: %s\n", b.Error)
 	}
@@ -188,7 +212,7 @@ func (b Bundle) CompactWithin(budget int) (compact, encoded []byte, dmesgLines i
 // plain decode) splits on the first newline, base64url-decodes, and gunzips.
 func EncodeQRPayload(payload []byte) []byte {
 	var sb strings.Builder
-	sb.WriteString("SINTY-FAIL v1\n")
+	sb.WriteString("ATOM-FAIL v1\n")
 	sb.WriteString(base64.RawURLEncoding.EncodeToString(gzipBytes(payload)))
 	return []byte(sb.String())
 }

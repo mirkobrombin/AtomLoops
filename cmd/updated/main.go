@@ -1,5 +1,5 @@
-// Command updated is the Sinty OS update agent. It checks the signed update feed
-// (updates.sinty.dev), verifies the chain root -> signing-cert -> manifest, compares
+// Command updated is the Atom Loops update agent. It checks the signed update feed
+// given with --feed or --channels, verifies the chain root -> signing-cert -> manifest, compares
 // the advertised version against the installed one, and reports a small Status the
 // desktop shell consumes (the dock update icon + the Store "Aggiornamenti" tab) over a
 // local unix socket. Nothing is trusted by transport: a forged feed is rejected by
@@ -83,16 +83,9 @@ func clientStatus(status Status) Status {
 	if status.State != "available" || status.manifestSHA256 == "" {
 		return status
 	}
-	sum := sha256.Sum256([]byte("sinty-update-consent-v1:" + status.manifestSHA256))
+	sum := sha256.Sum256([]byte("atomloops-update-consent-v1:" + status.manifestSHA256))
 	status.ConsentToken = hex.EncodeToString(sum[:])
 	return status
-}
-
-func defaultFeed(goarch string) string {
-	if otad.Arch(goarch) == "x86_64" {
-		return "https://updates.sinty.dev/stable"
-	}
-	return "https://updates.sinty.dev/stable/" + otad.Arch(goarch)
 }
 
 func main() {
@@ -112,12 +105,13 @@ func main() {
 	switch os.Args[1] {
 	case "check":
 		fs := flag.NewFlagSet("check", flag.ExitOnError)
-		feed := fs.String("feed", defaultFeed(runtime.GOARCH), "update feed base URL")
+		feed := fs.String("feed", "", "update feed base URL")
 		cur := fs.String("current", "", "installed version (default: read deployment)")
 		wal := fs.String("wal", defaultWAL, "deployment WAL path")
 		chSpec, chFile := channelFlags(fs)
 		fs.Parse(os.Args[2:])
 		c := cfg{feed: *feed, channels: resolveChannels(fs, *chSpec, *chFile)}
+		requireFeed(c)
 		st := check(c.feedURL(), *cur, *wal)
 		b, _ := json.MarshalIndent(st, "", "  ")
 		fmt.Println(string(b))
@@ -126,7 +120,7 @@ func main() {
 		}
 	case "poll":
 		fs := flag.NewFlagSet("poll", flag.ExitOnError)
-		feed := fs.String("feed", defaultFeed(runtime.GOARCH), "update feed base URL")
+		feed := fs.String("feed", "", "update feed base URL")
 		cur := fs.String("current", "", "installed version (default: read deployment)")
 		state := fs.String("state", "/run/updated/status.json", "status file the UI reads")
 		fs.Bool("no-fetch", false, "deprecated; polling never downloads")
@@ -139,6 +133,7 @@ func main() {
 		policy, seen := holdFlags(fs)
 		fs.Parse(os.Args[2:])
 		c := cfg{feed: *feed, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen}
+		requireFeed(c)
 		statuses := statusStore{statePath: c.state}
 		st, err := statuses.publishPoll(pollOnce(c))
 		if err != nil {
@@ -151,7 +146,7 @@ func main() {
 		}
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
-		feed := fs.String("feed", defaultFeed(runtime.GOARCH), "update feed base URL")
+		feed := fs.String("feed", "", "update feed base URL")
 		sock := fs.String("socket", "/run/updated.sock", "unix socket for the UI")
 		cur := fs.String("current", "", "installed version (default: read deployment)")
 		state := fs.String("state", "/run/updated/status.json", "status file written by `updated poll`")
@@ -162,10 +157,13 @@ func main() {
 		stageLock := fs.String("stage-lock", "/run/updated-stage.lock", "cross-process update staging lock")
 		history := fs.String("history", defaultHistory, "installed version history")
 		livePCR := fs.Int("live-pcr", 0, "TPM PCR a live swap is measured into (0: none)")
+		loaderAuto := fs.String("loader-auto", defaultLoaderAuto, "file whose presence lets updated stage new loaders on its own")
+		neighbours := neighbourFlags(fs)
 		chSpec, chFile := channelFlags(fs)
 		policy, seen := holdFlags(fs)
 		fs.Parse(os.Args[2:])
-		c := cfg{feed: *feed, sock: *sock, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, history: *history, livePCR: *livePCR, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen}
+		c := cfg{feed: *feed, sock: *sock, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, history: *history, livePCR: *livePCR, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen, loaderAuto: *loaderAuto, neighbours: *neighbours}
+		requireFeed(c)
 		if err := otad.ReconcileSIXLaunch(*wal, otad.StageDirs{Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir}, "/var/lib/six-bridge"); err != nil {
 			fmt.Fprintf(os.Stderr, "updated: SIX launch authorization: %v\n", err)
 		}
@@ -176,14 +174,20 @@ func main() {
 	case "fetch-release":
 		fs := flag.NewFlagSet("fetch-release", flag.ExitOnError)
 		arch := fs.String("arch", otad.Arch(runtime.GOARCH), "architecture of the release")
-		feed := fs.String("feed", "", "update feed base URL (default: the stable feed of --arch)")
+		feed := fs.String("feed", "", "update feed base URL (default: the --feeds entry of --arch)")
+		feeds := fs.String("feeds", "", "feed per architecture as arch=url,arch=url")
 		out := fs.String("out", "", "directory the verified release is written to")
 		fs.Parse(os.Args[2:])
 		if *out == "" {
 			fmt.Fprintln(os.Stderr, "updated: fetch-release needs --out")
 			os.Exit(2)
 		}
-		if err := fetchRelease(*feed, *arch, *out, os.Stdout); err != nil {
+		source, err := releaseFeed(*feed, *feeds, *arch)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "updated: fetch-release: %v\n", err)
+			os.Exit(2)
+		}
+		if err := fetchRelease(source, *arch, *out, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "updated: fetch-release: %v\n", err)
 			os.Exit(1)
 		}
@@ -311,20 +315,20 @@ func stageFrom(from, wal, stageLock string, dirs otad.StageDirs, target bool, w 
 	return otad.StageFrom(ctx, wal, from, rootPub, dirs, target)
 }
 
-func goarchOf(arch string) string {
-	switch arch {
-	case "x86_64":
-		return "amd64"
-	case "aarch64":
-		return "arm64"
+func releaseFeed(feed, feeds, arch string) (string, error) {
+	if feed != "" {
+		return feed, nil
 	}
-	return arch
+	for _, part := range strings.Split(feeds, ",") {
+		name, url, ok := strings.Cut(part, "=")
+		if ok && name == arch && url != "" {
+			return url, nil
+		}
+	}
+	return "", fmt.Errorf("no feed for %s: pass --feed or --feeds %s=URL", arch, arch)
 }
 
 func fetchRelease(feed, arch, out string, w io.Writer) error {
-	if feed == "" {
-		feed = defaultFeed(goarchOf(arch))
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	last := -1
@@ -484,6 +488,16 @@ type cfg struct {
 	livePCR                    int
 	channels                   channels
 	policy, seen               string
+	loaderAuto                 string
+	neighbours                 neighbourPolicy
+}
+
+func requireFeed(c cfg) {
+	if c.feedURL() != "" {
+		return
+	}
+	fmt.Fprintln(os.Stderr, "updated: no update feed configured: pass --feed or --channels")
+	os.Exit(2)
 }
 
 // pollOnce checks the feed without downloading or staging artifacts.
@@ -872,7 +886,7 @@ func newUpdateServer(c cfg) *http.Server {
 	registerHistoryHandler(mux, c)
 	registerFirmwareHandlers(mux, c)
 	registerLiveHandlers(mux, c, &statuses)
-	registerNeighbourHandlers(mux, defaultNeighbourPolicy)
+	registerNeighbourHandlers(mux, c.neighbours)
 	mux.HandleFunc("/reboot", func(w http.ResponseWriter, r *http.Request) {
 		if !requireMethod(w, r, http.MethodPost) {
 			return
@@ -934,6 +948,6 @@ func serve(c cfg) error {
 	fmt.Fprintf(os.Stderr, "updated: serving %s (feed %s)\n", c.sock, c.feedURL())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startNeighbours(ctx, c, defaultNeighbourPolicy)
+	startNeighbours(ctx, c, c.neighbours)
 	return newUpdateServer(c).Serve(ln)
 }

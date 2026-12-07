@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,12 +33,30 @@ import (
 // the current boot (greenboot) at startup, then, if a manifest is configured, checks
 // for updates on a schedule (go-foundation's scheduler) and stages any it verifies.
 // Blocks until SIGTERM/SIGINT.
+// argList is a flag that collects one program argument per occurrence, so a
+// command reaches exec as an explicit list and never through a shell.
+type argList []string
+
+func (a *argList) String() string { return strings.Join(*a, " ") }
+
+func (a *argList) Set(v string) error {
+	*a = append(*a, v)
+	return nil
+}
+
+func counterFlags(fs *flag.FlagSet) (read, advance *argList) {
+	read, advance = &argList{}, &argList{}
+	fs.Var(read, "counter-read", "hardware counter read command (TPM2/RPMB), one argument per flag; overrides --counter")
+	fs.Var(advance, "counter-advance", "hardware counter advance command, one argument per flag (ATOM_COUNTER=target)")
+	return read, advance
+}
+
 // pickCounter selects the anti-rollback backend: the command-driven hardware
-// counter (TPM2/RPMB) when both shell commands are given, otherwise the software
-// file counter.
-func pickCounter(filePath, readCmd, advanceCmd string) otad.CounterStore {
-	if readCmd != "" && advanceCmd != "" {
-		return otad.CommandCounter{ReadCmd: readCmd, AdvanceCmd: advanceCmd}
+// counter (TPM2/RPMB) when both commands are given, otherwise the software file
+// counter.
+func pickCounter(filePath string, read, advance argList) otad.CounterStore {
+	if len(read) > 0 && len(advance) > 0 {
+		return otad.CommandCounter{ReadArgv: read, AdvanceArgv: advance}
 	}
 	return otad.FileCounter{Path: filePath}
 }
@@ -162,8 +181,7 @@ func run(args []string) int {
 		cron := fs.String("cron", "0 * * * *", "update-check cron (default hourly)")
 		revocation := fs.String("revocation", "", "root-signed revocation list URL (empty to skip)")
 		counter := fs.String("counter", defaultCounter, "anti-rollback counter file")
-		counterRead := fs.String("counter-read", "", "shell command printing the hardware counter (TPM2/RPMB); overrides --counter")
-		counterAdvance := fs.String("counter-advance", "", "shell command to advance the hardware counter (ATOM_COUNTER=target)")
+		counterRead, counterAdvance := counterFlags(fs)
 		auditPath := fs.String("audit", defaultAudit, "update-history log")
 		installed := fs.String("installed-marker", defaultInstalledMarker, "path the initramfs writes on an installed system; absent = live, atomd inert")
 		rootfsDir := fs.String("rootfs-dir", "/boot/rootfs", "where rootfs-next lands")
@@ -218,8 +236,7 @@ func run(args []string) int {
 		wal := fs.String("wal", defaultWAL, "path to deployment.json")
 		hd := fs.String("health-dir", defaultHealthDir, "directory of health-check executables")
 		counter := fs.String("counter", defaultCounter, "anti-rollback counter file")
-		counterRead := fs.String("counter-read", "", "shell command printing the hardware counter (TPM2/RPMB); overrides --counter")
-		counterAdvance := fs.String("counter-advance", "", "shell command to advance the hardware counter (ATOM_COUNTER=target)")
+		counterRead, counterAdvance := counterFlags(fs)
 		installed := fs.String("installed-marker", defaultInstalledMarker, "path the initramfs writes on an installed system; absent = live, boot-success is a no-op")
 		rootfsDir := fs.String("rootfs-dir", "/boot/rootfs", "rootfs slot dir (for promote rename + boot-state)")
 		espDir := fs.String("esp-dir", "/boot/efi/EFI/atom", "ESP slot dir (for promote rename + boot-state)")

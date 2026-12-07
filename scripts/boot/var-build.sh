@@ -12,8 +12,8 @@ echo "[var-build] creating persistent /var ext4 image (${SIZE})"
 rm -rf "${STAGE}" "${VAR}"
 mkdir -p "${STAGE}"/{home,etc-upper,etc-work,lib,cache,log,spool,tmp,run}
 chmod 1777 "${STAGE}/tmp"
-mkdir -p "${STAGE}/home/sinty"
-chmod 0777 "${STAGE}/home/sinty"
+mkdir -p "${STAGE}/home/user"
+chmod 0777 "${STAGE}/home/user"
 : > "${STAGE}/.atom-var"
 
 mke2fs -q -t ext4 -L atom-var -d "${STAGE}" "${VAR}" "${SIZE}"

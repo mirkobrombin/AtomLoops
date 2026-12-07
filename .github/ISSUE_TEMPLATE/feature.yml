@@ -29,11 +29,11 @@ body:
     attributes:
       label: Area
       options:
-        - Shell (panel, dock, overview, control center)
-        - An app
-        - Greeter / login
-        - Build / install
-        - Compositor / labwc
+        - updated (feed checks, staging, live apply)
+        - atomd (boot success, promotion, rollback)
+        - Loader / kernelcache
+        - Initramfs / boot library
+        - Signing tools (atom-sign, fw-verify)
         - Other / not sure
     validations:
       required: true

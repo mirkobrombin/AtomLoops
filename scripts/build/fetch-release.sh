@@ -3,8 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-RELEASE="v1.0.3"
-REPO="singularityos-lab/os"
+RELEASE="${RELEASE:?set RELEASE to the release tag}"
+REPO="${REPO:?set REPO to the GitHub repository publishing the release}"
 OUT_DIR="out"
 
 echo "[fetch-release] downloading release ${RELEASE} from ${REPO}"

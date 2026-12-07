@@ -27,11 +27,8 @@ func loaderTestCfg(t *testing.T) cfg {
 	if err := deployment.New("dev", "v1").Save(wal); err != nil {
 		t.Fatal(err)
 	}
-	old := loaderAutoFlag
-	loaderAutoFlag = filepath.Join(work, "loader-auto")
-	t.Cleanup(func() { loaderAutoFlag = old })
 	return cfg{current: "v1", wal: wal, espDir: esp, rootfsDir: filepath.Join(work, "rootfs"),
-		stageLock: filepath.Join(work, "stage.lock")}
+		stageLock: filepath.Join(work, "stage.lock"), loaderAuto: filepath.Join(work, "loader-auto")}
 }
 
 func loaderCall(t *testing.T, mux *http.ServeMux, method, path string) (loaderStatus, int) {
@@ -93,7 +90,7 @@ func TestAutoStageLoaderSkips(t *testing.T) {
 	if staged() {
 		t.Fatal("staged with auto off")
 	}
-	if err := setLoaderAuto(true); err != nil {
+	if err := setLoaderAuto(c.loaderAuto, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []Status{
@@ -106,5 +103,14 @@ func TestAutoStageLoaderSkips(t *testing.T) {
 		if staged() {
 			t.Fatalf("staged for %+v", s)
 		}
+	}
+}
+
+func TestLoaderAutoNeedsAFile(t *testing.T) {
+	if loaderAuto("") {
+		t.Fatal("auto on without a flag file")
+	}
+	if err := setLoaderAuto("", true); err == nil {
+		t.Fatal("enabled auto without a flag file")
 	}
 }

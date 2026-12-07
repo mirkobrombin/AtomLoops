@@ -17,7 +17,6 @@ TARGET="${1:-}"
 if [ "${TARGET}" = "--image" ]; then
     OUT="${2:-out/disk.img}"
     GENIMAGE="$(command -v genimage || true)"
-    [ -n "${GENIMAGE}" ] || GENIMAGE="${HOME}/Projects/personal/singularity-os/buildroot-build/host/bin/genimage"
     [ -x "${GENIMAGE}" ] || { echo "[atom-install] genimage not found"; exit 1; }
 
     echo "[atom-install] assembling installable disk image"

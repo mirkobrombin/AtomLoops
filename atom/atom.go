@@ -1,5 +1,5 @@
 // Package atom is the public API surface of Atom Loops that external consumers
-// build on (for example the Sinty recovery image): the signed staging and
+// build on (for example a recovery image): the signed staging and
 // verification pipeline, the deployment WAL, and slot promotion and rollback.
 // The implementation lives in the internal packages; this package re-exports the
 // stable entry points so a separate module can reuse them without vendoring.

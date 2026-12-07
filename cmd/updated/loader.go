@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -13,7 +14,7 @@ import (
 	"github.com/mirkobrombin/atomloops/internal/otad"
 )
 
-var loaderAutoFlag = "/var/lib/sinty/loader-auto"
+const defaultLoaderAuto = "/var/lib/updated/loader-auto"
 
 type loaderStatus struct {
 	otad.LoaderStatus
@@ -24,22 +25,28 @@ type loaderStatus struct {
 	Error     string        `json:"error,omitempty"`
 }
 
-func loaderAuto() bool {
-	_, err := os.Stat(loaderAutoFlag)
+func loaderAuto(flag string) bool {
+	if flag == "" {
+		return false
+	}
+	_, err := os.Stat(flag)
 	return err == nil
 }
 
-func setLoaderAuto(on bool) error {
+func setLoaderAuto(flag string, on bool) error {
+	if flag == "" {
+		return errors.New("no --loader-auto file configured")
+	}
 	if !on {
-		if err := os.Remove(loaderAutoFlag); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(flag); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(loaderAutoFlag), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(flag), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(loaderAutoFlag, []byte("1\n"), 0o644)
+	return os.WriteFile(flag, []byte("1\n"), 0o644)
 }
 
 func stageLoader(c cfg, retry bool) (string, error) {
@@ -75,7 +82,7 @@ func maybeStageRecovery(c cfg, checked Status) {
 }
 
 func maybeAutoStageLoader(c cfg, checked Status) {
-	if !loaderAuto() || checked.LoaderAvailable == 0 || checked.State != "idle" {
+	if !loaderAuto(c.loaderAuto) || checked.LoaderAvailable == 0 || checked.State != "idle" {
 		return
 	}
 	st := otad.ReadLoaderStatus(otad.StageDirs{ESP: c.espDir})
@@ -96,7 +103,7 @@ func registerLoaderHandlers(mux *http.ServeMux, c cfg, statuses *statusStore) {
 			LoaderStatus: otad.ReadLoaderStatus(otad.StageDirs{ESP: c.espDir}),
 			Boot:         otad.ReadBootInfo(otad.StageDirs{ESP: c.espDir}),
 			Available:    statuses.get().LoaderAvailable,
-			Auto:         loaderAuto(),
+			Auto:         loaderAuto(c.loaderAuto),
 		}
 	}
 	mux.HandleFunc("/loader", func(w http.ResponseWriter, r *http.Request) {
@@ -129,7 +136,7 @@ func registerLoaderHandlers(mux *http.ServeMux, c cfg, statuses *statusStore) {
 			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
 			return
 		}
-		if err := setLoaderAuto(r.URL.Query().Get("enable") == "1"); err != nil {
+		if err := setLoaderAuto(c.loaderAuto, r.URL.Query().Get("enable") == "1"); err != nil {
 			st := current()
 			st.Error = err.Error()
 			reply(w, http.StatusInternalServerError, st)

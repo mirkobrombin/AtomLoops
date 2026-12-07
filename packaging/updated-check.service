@@ -1,5 +1,5 @@
 [Unit]
-Description=Sinty OS update check (one-shot, fired by updated-check.timer)
+Description=Atom Loops update check (one-shot, fired by updated-check.timer)
 After=network-online.target
 Wants=network-online.target
 

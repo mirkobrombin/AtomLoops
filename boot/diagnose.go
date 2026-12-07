@@ -117,7 +117,7 @@ func Diagnose(f Facts) Diagnosis {
 		return Diagnosis{
 			Code:   "B01",
 			Phase:  "storage",
-			Cause:  "no partition holding a Sinty system was found",
+			Cause:  "no partition holding an installed system was found",
 			Action: "reinstall from recovery or from installation media",
 		}
 	}

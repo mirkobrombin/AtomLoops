@@ -67,7 +67,7 @@ func TestBuildManifestRoundTrip(t *testing.T) {
 	out := filepath.Join(dir, "manifest.json")
 	spec := ReleaseSpec{
 		Version: "v2", MinVersion: "v1",
-		ProductName: "Sinty OS Event Horizon", ProductVersion: "26", ProductBuild: "26A010",
+		ProductName: "Example OS Horizon", ProductVersion: "26", ProductBuild: "26A010",
 		RootFSFile: rootfs, RootFSURL: "https://x/rootfs",
 		RootFSVerityHash:   "deadbeefcafe",
 		RootFSHashTreeFile: rootfs, RootFSHashTreeURL: "https://x/rootfs.hash",
@@ -82,7 +82,7 @@ func TestBuildManifestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated manifest does not parse: %v", err)
 	}
-	if m.Version != "v2" || m.MinVersion != "v1" || m.ProductName != "Sinty OS Event Horizon" || m.ProductVersion != "26" || m.ProductBuild != "26A010" {
+	if m.Version != "v2" || m.MinVersion != "v1" || m.ProductName != "Example OS Horizon" || m.ProductVersion != "26" || m.ProductBuild != "26A010" {
 		t.Errorf("versions wrong: %+v", m)
 	}
 	// The recorded hashes must match what the daemon's own verifier computes.

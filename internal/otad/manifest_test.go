@@ -10,12 +10,12 @@ import (
 )
 
 func TestParseManifest(t *testing.T) {
-	good := `{"version":"v2","min_version":"v1","product_name":"Sinty OS Event Horizon","product_version":"26","product_build":"26A010","rootfs_url":"http://x/r","rootfs_hash":"aa","kernelcache_url":"http://x/k","kernelcache_hash":"bb"}`
+	good := `{"version":"v2","min_version":"v1","product_name":"Example OS Horizon","product_version":"26","product_build":"26A010","rootfs_url":"http://x/r","rootfs_hash":"aa","kernelcache_url":"http://x/k","kernelcache_hash":"bb"}`
 	m, err := ParseManifest([]byte(good))
 	if err != nil {
 		t.Fatalf("good manifest rejected: %v", err)
 	}
-	if m.Version != "v2" || m.RootFSURL == "" || m.ProductName != "Sinty OS Event Horizon" || m.ProductVersion != "26" || m.ProductBuild != "26A010" {
+	if m.Version != "v2" || m.RootFSURL == "" || m.ProductName != "Example OS Horizon" || m.ProductVersion != "26" || m.ProductBuild != "26A010" {
 		t.Fatalf("parsed wrong: %+v", m)
 	}
 	bad := []string{
@@ -34,16 +34,16 @@ func TestParseManifest(t *testing.T) {
 func TestParseManifestRejectsInvalidProductMetadata(t *testing.T) {
 	prefix := `{"version":"v2","rootfs_url":"x","rootfs_hash":"aa","kernelcache_url":"y","kernelcache_hash":"bb",`
 	bad := []string{
-		prefix + `"product_name":" Sinty OS Event Horizon"}`,
+		prefix + `"product_name":" Example OS Horizon"}`,
 		prefix + `"product_version":"26\npreview"}`,
 		prefix + `"product_build":"` + strings.Repeat("x", 129) + `"}`,
 		prefix + `"product_build":26010}`,
 		prefix + `"product_version":null}`,
 		prefix + `"PRODUCT_NAME":null}`,
-		prefix + `"product_name":"Sinty OS Event \u202eHorizon"}`,
+		prefix + `"product_name":"Example OS \u202eHorizon"}`,
 		prefix + `"product_build":"26A0\u200b10"}`,
-		prefix + `"product_name":"Sinty OS\u2028Event Horizon"}`,
-		prefix + `"product_name":"Sinty OS\u2029Event Horizon"}`,
+		prefix + `"product_name":"Example OS\u2028Horizon"}`,
+		prefix + `"product_name":"Example OS\u2029Horizon"}`,
 	}
 	for i, body := range bad {
 		if _, err := ParseManifest([]byte(body)); err == nil {

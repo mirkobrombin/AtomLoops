@@ -15,7 +15,7 @@ func TestDiagnose(t *testing.T) {
 		rollback bool
 	}{
 		{"no disk", Facts{}, "B01", false},
-		{"no sinty partition", Facts{Partitions: disk}, "B01", false},
+		{"no system partition", Facts{Partitions: disk}, "B01", false},
 		{"read errors", Facts{Partitions: disk, Media: broken,
 			KernelLog: "blk_update_request: I/O error, dev nvme0n1, sector 1234 op 0x0:(READ)"}, "B02", false},
 		{"read errors on another disk", Facts{Partitions: disk, Media: broken,

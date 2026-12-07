@@ -41,6 +41,29 @@ GitHub Releases. You publish the signed manifest and the artifacts it references
 the daemon fetches, re-verifies and stages them. A hostile host cannot substitute
 an image without failing verification.
 
+## Configuring the daemons
+
+`updated` and `atomd` carry no distribution defaults. Each reads extra arguments
+from `<program>.args` in `/usr/share/atomloops` and `/etc/atomloops`, one rule per
+line: a list of commands, optionally scoped to an architecture, followed by the
+arguments to add.
+
+```
+check,poll,serve@x86_64 --channels stable=https://feed.example/stable --channel-file /var/lib/updated/channel
+fetch-release --feeds x86_64=https://feed.example/stable,aarch64=https://feed.example/stable/aarch64
+skip-on-cmdline example.live=1 except export-release
+```
+
+- `check`, `poll` and `serve` refuse to run without `--feed` or `--channels`.
+- `fetch-release` takes `--feed`, or `--feeds` with one feed per architecture.
+- Sharing updates with neighbours stays off until `serve` gets `--network-kind`,
+  a file naming the current network (`home` or `work` allow sharing); `--metered`
+  and `--neighbours-off` refine it.
+- `--loader-auto` names the file whose presence lets `serve` stage new loaders on
+  its own.
+- Every command Atom Loops runs for you (hardware counters, diagnostic sources) is
+  an explicit argument list executed without a shell.
+
 ## Signing a release
 
 Release artifacts are produced with `atom-sign` and the two-level key chain. The

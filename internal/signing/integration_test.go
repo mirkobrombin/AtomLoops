@@ -121,7 +121,14 @@ func TestReleaseToPromoteEndToEnd(t *testing.T) {
 	// Greenboot the candidate to stability with the hardware counter armed.
 	hw := filepath.Join(dir, "counter")
 	os.WriteFile(hw, []byte("0"), 0o644)
-	counter := otad.CommandCounter{ReadCmd: "cat " + hw, AdvanceCmd: "echo $ATOM_COUNTER > " + hw}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter := otad.CommandCounter{
+		ReadArgv:    []string{exe, "-test.run=^TestSigningCounterHelper$", "--", "read", hw},
+		AdvanceArgv: []string{exe, "-test.run=^TestSigningCounterHelper$", "--", "advance", hw},
+	}
 	health := filepath.Join(dir, "no-health-dir") // absent = healthy
 	var lastMsg string
 	for i := 0; i < 3; i++ {
@@ -379,4 +386,27 @@ func TestMultiBundleFirmwareEndToEnd(t *testing.T) {
 	if fd.HasPendingFirmware("amdgpu") || fd.Firmware.Bundle("amdgpu").MinVersion != 0 {
 		t.Errorf("gpu should have rolled back without advancing its floor: %+v", fd.Firmware.Bundle("amdgpu"))
 	}
+}
+
+func TestSigningCounterHelper(t *testing.T) {
+	args := os.Args
+	for len(args) > 0 && args[0] != "--" {
+		args = args[1:]
+	}
+	if len(args) != 3 {
+		return
+	}
+	switch args[1] {
+	case "read":
+		b, err := os.ReadFile(args[2])
+		if err != nil {
+			os.Exit(1)
+		}
+		os.Stdout.Write(b)
+	case "advance":
+		if os.WriteFile(args[2], []byte(os.Getenv("ATOM_COUNTER")), 0o644) != nil {
+			os.Exit(1)
+		}
+	}
+	os.Exit(0)
 }

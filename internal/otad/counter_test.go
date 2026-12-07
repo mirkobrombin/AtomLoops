@@ -87,12 +87,9 @@ func TestBootSuccessReconcilesLaggedCounter(t *testing.T) {
 }
 
 func TestCommandCounter(t *testing.T) {
-	if _, err := os.Stat("/bin/sh"); err != nil {
-		t.Skip("no /bin/sh")
-	}
 	f := filepath.Join(t.TempDir(), "hwcount")
 	os.WriteFile(f, []byte("0"), 0o644)
-	c := CommandCounter{ReadCmd: "cat " + f, AdvanceCmd: "echo $ATOM_COUNTER > " + f}
+	c := counterHelper(t, f)
 
 	if v, err := c.Read(); err != nil || v != 0 {
 		t.Fatalf("read = %d, %v", v, err)
@@ -103,7 +100,7 @@ func TestCommandCounter(t *testing.T) {
 	if v, _ := c.Read(); v != 5 {
 		t.Fatalf("after advance = %d, want 5", v)
 	}
-	// Regress attempt is a no-op (monotonic), and does not run AdvanceCmd.
+	// Regress attempt is a no-op (monotonic), and does not run AdvanceArgv.
 	if err := c.Advance(3); err != nil {
 		t.Fatal(err)
 	}
@@ -120,5 +117,50 @@ func TestFileCounterAdvanceCreatesParentDir(t *testing.T) {
 	}
 	if v, err := c.Read(); err != nil || v != 7 {
 		t.Fatalf("Read after Advance: v=%d err=%v, want 7 nil", v, err)
+	}
+}
+
+func counterHelper(t *testing.T, file string) CommandCounter {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return CommandCounter{
+		ReadArgv:    []string{exe, "-test.run=^TestCounterHelperProcess$", "--", "read", file},
+		AdvanceArgv: []string{exe, "-test.run=^TestCounterHelperProcess$", "--", "advance", file},
+	}
+}
+
+func TestCounterHelperProcess(t *testing.T) {
+	args := os.Args
+	for len(args) > 0 && args[0] != "--" {
+		args = args[1:]
+	}
+	if len(args) != 3 {
+		return
+	}
+	switch args[1] {
+	case "read":
+		b, err := os.ReadFile(args[2])
+		if err != nil {
+			os.Exit(1)
+		}
+		os.Stdout.Write(b)
+	case "advance":
+		if os.WriteFile(args[2], []byte(os.Getenv("ATOM_COUNTER")), 0o644) != nil {
+			os.Exit(1)
+		}
+	}
+	os.Exit(0)
+}
+
+func TestCommandCounterWithoutCommands(t *testing.T) {
+	if _, err := (CommandCounter{}).Read(); err == nil {
+		t.Fatal("read without a command")
+	}
+	c := CommandCounter{ReadArgv: counterHelper(t, filepath.Join(t.TempDir(), "missing")).ReadArgv}
+	if _, err := c.Read(); err == nil {
+		t.Fatal("read a missing counter")
 	}
 }

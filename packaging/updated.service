@@ -1,9 +1,8 @@
 [Unit]
-Description=Sinty OS update status responder (serves /run/updated.sock for the UI)
+Description=Atom Loops update status responder (serves /run/updated.sock for the UI)
 
 [Service]
 Type=simple
-Group=singularity-session
 ExecStart=/usr/libexec/updated serve
 Restart=on-failure
 RestartSec=30

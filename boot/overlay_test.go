@@ -13,9 +13,9 @@ func TestParseOverlay(t *testing.T) {
 		version uint64
 		ok      bool
 	}{
-		{"target=/usr/lib/sinty-framework\nversion=42\n", "/usr/lib/sinty-framework", 42, true},
+		{"target=/usr/lib/example-framework\nversion=42\n", "/usr/lib/example-framework", 42, true},
 		{"version=7\ntarget=/usr/share/x", "/usr/share/x", 7, true},
-		{"target=/usr/lib/sinty-framework\n", "", 0, false},
+		{"target=/usr/lib/example-framework\n", "", 0, false},
 		{"target=/usr/lib/x\nversion=0", "", 0, false},
 		{"target=/usr/lib/x\nversion=-1", "", 0, false},
 		{"target=/etc\nversion=3", "", 0, false},
@@ -34,21 +34,21 @@ func TestParseOverlay(t *testing.T) {
 
 func TestOverlayWanted(t *testing.T) {
 	root := t.TempDir()
-	dir := filepath.Join(root, "usr/lib/sinty-framework")
+	dir := filepath.Join(root, "usr/lib/example-framework")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !overlayWanted(root, "/usr/lib/sinty-framework", 1) {
+	if !overlayWanted(root, "/usr/lib/example-framework", 1) {
 		t.Error("a target without a version file must accept a bundle")
 	}
 	os.WriteFile(filepath.Join(dir, ".overlay-version"), []byte("10\n"), 0o644)
-	if overlayWanted(root, "/usr/lib/sinty-framework", 10) {
+	if overlayWanted(root, "/usr/lib/example-framework", 10) {
 		t.Error("a bundle as old as the root must be skipped")
 	}
-	if overlayWanted(root, "/usr/lib/sinty-framework", 9) {
+	if overlayWanted(root, "/usr/lib/example-framework", 9) {
 		t.Error("a bundle older than the root must be skipped")
 	}
-	if !overlayWanted(root, "/usr/lib/sinty-framework", 11) {
+	if !overlayWanted(root, "/usr/lib/example-framework", 11) {
 		t.Error("a newer bundle must be accepted")
 	}
 	if overlayWanted(root, "/usr/lib/missing", 99) {
@@ -59,7 +59,7 @@ func TestOverlayWanted(t *testing.T) {
 		t.Error("a symlinked target must be skipped")
 	}
 	os.WriteFile(filepath.Join(dir, ".overlay-version"), []byte("garbage"), 0o644)
-	if overlayWanted(root, "/usr/lib/sinty-framework", 99) {
+	if overlayWanted(root, "/usr/lib/example-framework", 99) {
 		t.Error("an unreadable root version must fail closed")
 	}
 }
@@ -67,11 +67,11 @@ func TestOverlayWanted(t *testing.T) {
 func TestBundleDirs(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "amd"), 0o755)
-	os.MkdirAll(filepath.Join(root, "singularity-framework"), 0o755)
+	os.MkdirAll(filepath.Join(root, "example-framework"), 0o755)
 	os.WriteFile(filepath.Join(root, "stray-file"), []byte("x"), 0o644)
 	os.Symlink(filepath.Join(root, "amd"), filepath.Join(root, "link"))
 	got := bundleDirs(root)
-	want := []string{filepath.Join(root, "amd"), filepath.Join(root, "singularity-framework")}
+	want := []string{filepath.Join(root, "amd"), filepath.Join(root, "example-framework")}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("bundleDirs = %v, want %v", got, want)
 	}

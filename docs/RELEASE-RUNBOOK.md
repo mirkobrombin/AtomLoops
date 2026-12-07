@@ -116,8 +116,9 @@ keeps running the current version. Only a fully verified candidate is marked
   advanced (a faulty update never moves the floor).
 
 - Hardware anti-rollback: point the daemon at a TPM2/RPMB counter instead of the
-  software file with `--counter-read '<cmd>'` and `--counter-advance '<cmd>'`
-  (the advance command receives the target in `$ATOM_COUNTER`).
+  software file with `--counter-read` and `--counter-advance`, one flag per
+  argument (`--counter-read tool --counter-read read`). The commands run without
+  a shell; the advance command receives the target in `ATOM_COUNTER`.
 
 - Manual rollback to last_known_good:
 

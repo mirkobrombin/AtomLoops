@@ -12,12 +12,12 @@ import (
 	"time"
 )
 
-// DeviceUnlocked asks sintykey whether the owner unlocked the bootloader and
-// turned dm-verity off. It fails closed: a missing tool, an unreachable TPM
-// or either answer reading locked or on keeps verified boot.
-func DeviceUnlocked(sintykey string) bool {
-	lock, lockErr := exec.Command(sintykey, "lock-state").Output()
-	ver, verErr := exec.Command(sintykey, "verity-state").Output()
+// DeviceUnlocked asks the probe program whether the owner unlocked the
+// bootloader and turned dm-verity off. It fails closed: a missing tool, an
+// unreachable TPM or either answer reading locked or on keeps verified boot.
+func DeviceUnlocked(probe string) bool {
+	lock, lockErr := exec.Command(probe, "lock-state").Output()
+	ver, verErr := exec.Command(probe, "verity-state").Output()
 	return UnlockGrantsNoVerity(string(lock), lockErr, string(ver), verErr)
 }
 

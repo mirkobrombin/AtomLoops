@@ -44,7 +44,7 @@ func TestWriteReadStateRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "status.json")
 	want := Status{
 		State: "ready", Current: "v1", Latest: "v2", Percent: 100,
-		ProductName: "Sinty OS Event Horizon", ProductVersion: "26", ProductBuild: "26A010",
+		ProductName: "Example OS Horizon", ProductVersion: "26", ProductBuild: "26A010",
 		manifestSHA256: strings.Repeat("a", 64),
 	}
 	if err := writeState(p, want); err != nil {
@@ -79,7 +79,7 @@ func TestStatusStoreClaimsDownloadOnce(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "status.json")
 	available := Status{
 		State: "available", Current: "v1", Latest: "v2",
-		ProductName: "Sinty OS Event Horizon", ProductVersion: "26", ProductBuild: "26A010",
+		ProductName: "Example OS Horizon", ProductVersion: "26", ProductBuild: "26A010",
 		manifestSHA256: strings.Repeat("a", 64),
 	}
 	if err := writeState(statePath, available); err != nil {
@@ -256,7 +256,7 @@ func setupFeed(t *testing.T) (feed string, rootPubBytes []byte, stats *feedStats
 		t.Helper()
 		if _, err := signing.BuildManifest(manifest, signing.ReleaseSpec{
 			Version: version, MinVersion: "v1",
-			ProductName: "Sinty OS Event Horizon", ProductVersion: productVersion, ProductBuild: productBuild,
+			ProductName: "Example OS Horizon", ProductVersion: productVersion, ProductBuild: productBuild,
 			RootFSFile: rootfs, RootFSURL: srv.URL + "/rootfs.bin",
 			RootFSVerityHash:   "deadbeefcafe",
 			RootFSHashTreeFile: rootfsHT, RootFSHashTreeURL: srv.URL + "/rootfs.hash",
@@ -295,7 +295,7 @@ func TestPollOnceChecksWithoutDownload(t *testing.T) {
 	}
 
 	st := pollOnce(c)
-	if st.State != "available" || st.ProductName != "Sinty OS Event Horizon" || st.ProductVersion != "26" || st.ProductBuild != "26A010" {
+	if st.State != "available" || st.ProductName != "Example OS Horizon" || st.ProductVersion != "26" || st.ProductBuild != "26A010" {
 		t.Fatalf("poll status = %+v, want available public 26 build 26A010", st)
 	}
 	if len(st.manifestSHA256) != 64 {
@@ -541,7 +541,7 @@ func TestUnixServerChecksThenDownloadsOnlyOnPost(t *testing.T) {
 	}
 
 	available := waitState("available")
-	if available.ProductName != "Sinty OS Event Horizon" || available.ProductVersion != "26" || available.ProductBuild != "26A010" {
+	if available.ProductName != "Example OS Horizon" || available.ProductVersion != "26" || available.ProductBuild != "26A010" {
 		t.Fatalf("startup check lost product metadata: %+v", available)
 	}
 	if len(available.ConsentToken) != 64 {
