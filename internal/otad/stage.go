@@ -272,6 +272,10 @@ func stage(ctx context.Context, walPath, manifestURL, revocationURL string, root
 	}
 	cancelLoaderCandidate(dirs)
 	kPath := filepath.Join(dirs.ESP, "kernelcache-next.efi")
+	if !cur.HasPending() && cur.Kernelcache.State == deployment.KCStable {
+		os.Remove(kPath)
+		os.Remove(kPath + ".sig")
+	}
 	if _, err := FetchTo(ctx, m.KernelcacheURL, kPath); err != nil {
 		return "", err
 	}

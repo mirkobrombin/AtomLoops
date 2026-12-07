@@ -472,3 +472,40 @@ func TestStageSIXHTTPProgress(t *testing.T) {
 		t.Fatalf("selector after staging: %+v, %v", boot, err)
 	}
 }
+
+func TestStageReplacesAStaleKernelcacheThatLeavesNoRoom(t *testing.T) {
+	base, rootPub := stageServer(t, false)
+	wal := newWALFile(t)
+	dirs := StageDirs{Rootfs: filepath.Join(t.TempDir(), "rootfs"), ESP: filepath.Join(t.TempDir(), "esp")}
+	if err := os.MkdirAll(dirs.ESP, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := bytes.Repeat([]byte("s"), 1<<20)
+	if err := os.WriteFile(filepath.Join(dirs.ESP, "kernelcache-next.efi"), stale, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	budget := int64(len(stale)) + 20
+	old := freeSpace
+	freeSpace = func(dir string) (int64, error) {
+		if dir != dirs.ESP {
+			return 1 << 40, nil
+		}
+		var used int64
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil {
+				used += info.Size()
+			}
+		}
+		return budget - used, nil
+	}
+	t.Cleanup(func() { freeSpace = old })
+
+	if _, err := Stage(context.Background(), wal, base+"/manifest.json", "", rootPub, dirs); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dirs.ESP, "kernelcache-next.efi"))
+	if err != nil || bytes.Equal(got, stale) {
+		t.Fatalf("stale kernelcache not replaced: %v", err)
+	}
+}
