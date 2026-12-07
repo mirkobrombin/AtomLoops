@@ -15,11 +15,13 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
 	"github.com/mirkobrombin/atomloops/internal/abl"
 	"github.com/mirkobrombin/atomloops/internal/audit"
+	"github.com/mirkobrombin/atomloops/internal/defaults"
 	"github.com/mirkobrombin/atomloops/internal/otad"
 	"github.com/mirkobrombin/atomloops/internal/recovery"
 	"github.com/mirkobrombin/atomloops/internal/sealedlog"
@@ -129,6 +131,15 @@ func run(args []string) int {
 		return 2
 	}
 	cmd, rest := args[0], args[1:]
+	set, err := defaults.For("atomd", cmd, otad.Arch(runtime.GOARCH))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "atomd: defaults: %v\n", err)
+		return 1
+	}
+	if set.Skip {
+		return 0
+	}
+	rest = append(set.Arguments, rest...)
 	switch cmd {
 	case "init":
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)

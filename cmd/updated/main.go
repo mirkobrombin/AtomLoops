@@ -34,6 +34,7 @@ import (
 
 	_ "embed"
 
+	"github.com/mirkobrombin/atomloops/internal/defaults"
 	"github.com/mirkobrombin/atomloops/internal/otad"
 	"github.com/mirkobrombin/atomloops/internal/sealedlog"
 	"github.com/mirkobrombin/atomloops/internal/trust"
@@ -99,6 +100,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: updated check|poll|serve ...")
 		os.Exit(2)
 	}
+	set, err := defaults.For("updated", os.Args[1], otad.Arch(runtime.GOARCH))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "updated: defaults: %v\n", err)
+		os.Exit(1)
+	}
+	if set.Skip {
+		return
+	}
+	os.Args = append(append([]string{os.Args[0], os.Args[1]}, set.Arguments...), os.Args[2:]...)
 	switch os.Args[1] {
 	case "check":
 		fs := flag.NewFlagSet("check", flag.ExitOnError)
