@@ -306,6 +306,9 @@ func run(args []string) int {
 		bundle := fs.String("bundle", "", "firmware bundle name to confirm; empty applies to every pending bundle")
 		installed := fs.String("installed-marker", defaultInstalledMarker, "path the initramfs writes on an installed system; absent = live, firmware-confirm is a no-op")
 		probeOK := fs.Bool("probe-ok", false, "true if the device-probe bound the candidate firmware clean; false rolls it back")
+		probeMounts := fs.Bool("probe-mounts", false, "settle every bundle from whether its verified erofs is mounted this boot")
+		mounts := fs.String("mounts", "/proc/mounts", "mount table read by --probe-mounts")
+		mountPrefix := fs.String("mount-prefix", otad.DefaultFirmwareMountPrefix, "mount point of a bundle, followed by its name")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -314,6 +317,9 @@ func run(args []string) int {
 			return 0
 		}
 		dirs := otad.StageDirs{Firmware: *firmwareDir}
+		if *probeMounts {
+			return report(otad.FirmwareProbeConfirm(*wal, dirs, *mounts, *mountPrefix))
+		}
 		if *bundle == "" {
 			return report(otad.FirmwareBootConfirmAll(*wal, dirs, *probeOK))
 		}
