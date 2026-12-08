@@ -47,12 +47,15 @@ func (p neighbourPolicy) upload() bool {
 	if !p.network() {
 		return false
 	}
-	if p.metered != "" {
-		if _, err := os.Stat(p.metered); err == nil {
-			return false
-		}
+	return !p.meteredNow() && !p.lowBattery()
+}
+
+func (p neighbourPolicy) meteredNow() bool {
+	if p.metered == "" {
+		return false
 	}
-	return !p.lowBattery()
+	_, err := os.Stat(p.metered)
+	return err == nil
 }
 
 func (p neighbourPolicy) lowBattery() bool {

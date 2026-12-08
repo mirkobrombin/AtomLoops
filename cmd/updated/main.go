@@ -158,11 +158,12 @@ func main() {
 		history := fs.String("history", defaultHistory, "installed version history")
 		livePCR := fs.Int("live-pcr", 0, "TPM PCR a live swap is measured into (0: none)")
 		loaderAuto := fs.String("loader-auto", defaultLoaderAuto, "file whose presence lets updated stage new loaders on its own")
+		autoDownloadOff := fs.String("auto-download-off", defaultAutoDownloadOff, "file whose presence stops updated from downloading offered updates on its own")
 		neighbours := neighbourFlags(fs)
 		chSpec, chFile := channelFlags(fs)
 		policy, seen := holdFlags(fs)
 		fs.Parse(os.Args[2:])
-		c := cfg{feed: *feed, sock: *sock, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, history: *history, livePCR: *livePCR, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen, loaderAuto: *loaderAuto, neighbours: *neighbours}
+		c := cfg{feed: *feed, sock: *sock, current: *cur, state: *state, wal: *wal, rootfsDir: *rootfsDir, espDir: *espDir, firmwareDir: *firmwareDir, stageLock: *stageLock, history: *history, livePCR: *livePCR, channels: resolveChannels(fs, *chSpec, *chFile), policy: *policy, seen: *seen, loaderAuto: *loaderAuto, autoDownloadOff: *autoDownloadOff, neighbours: *neighbours}
 		requireFeed(c)
 		if err := otad.ReconcileSIXLaunch(*wal, otad.StageDirs{Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir}, "/var/lib/six-bridge"); err != nil {
 			fmt.Fprintf(os.Stderr, "updated: SIX launch authorization: %v\n", err)
@@ -489,6 +490,7 @@ type cfg struct {
 	channels                   channels
 	policy, seen               string
 	loaderAuto                 string
+	autoDownloadOff            string
 	neighbours                 neighbourPolicy
 }
 
@@ -620,6 +622,7 @@ type statusStore struct {
 	stop       context.CancelFunc
 	stopped    chan struct{}
 	watch      statusWatch
+	declined   string
 }
 
 func (s *statusStore) currentLocked() Status {
@@ -668,6 +671,11 @@ func (s *statusStore) claimDownload(consentToken string) (Status, bool) {
 	if status.State != "available" || consentToken == "" || clientStatus(status).ConsentToken != consentToken {
 		return s.currentLocked(), false
 	}
+	s.beginDownloadLocked(status)
+	return status, true
+}
+
+func (s *statusStore) beginDownloadLocked(status Status) {
 	s.advertised = Status{}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.stopped = make(chan struct{})
@@ -676,7 +684,6 @@ func (s *statusStore) claimDownload(consentToken string) (Status, bool) {
 	s.live.Percent = 0
 	s.live.Error = ""
 	s.watch.notify()
-	return status, true
 }
 
 func (s *statusStore) setProgress(done, total int64) {
@@ -812,6 +819,7 @@ func newUpdateServer(c cfg) *http.Server {
 		}
 		statuses.complete(done)
 	}
+	go watchAutoDownload(c, &statuses, download)
 
 	writeJSON := func(w http.ResponseWriter, s Status) {
 		w.Header().Set("Content-Type", "application/json")
@@ -872,16 +880,19 @@ func newUpdateServer(c cfg) *http.Server {
 		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
-		if statuses.get().State != "downloading" {
+		current := statuses.get()
+		if current.State != "downloading" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
-			json.NewEncoder(w).Encode(clientStatus(statuses.get()))
+			json.NewEncoder(w).Encode(clientStatus(current))
 			return
 		}
+		statuses.decline(current.Latest)
 		statuses.abortDownload()
 		writeJSON(w, statuses.getForClient())
 	})
 	registerLoaderHandlers(mux, c, &statuses)
+	registerAutoDownloadHandler(mux, c, &statuses)
 	registerChannelHandlers(mux, c, &statuses)
 	registerHistoryHandler(mux, c)
 	registerFirmwareHandlers(mux, c)
