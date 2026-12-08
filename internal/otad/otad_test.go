@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mirkobrombin/atomloops/internal/deployment"
 )
@@ -528,5 +529,18 @@ func TestRollbackDoesNotCommitWhenBootStateFails(t *testing.T) {
 	}
 	if after.RootFS.Pending != "v2" || after.RootFS.Current != "v1" {
 		t.Fatalf("failed boot-state write committed rollback: %+v", after.RootFS)
+	}
+}
+
+func TestSetHealthTimeout(t *testing.T) {
+	kept := healthTimeout
+	defer func() { healthTimeout = kept }()
+	SetHealthTimeout(0)
+	if healthTimeout != kept {
+		t.Fatalf("zero changed the bound to %v", healthTimeout)
+	}
+	SetHealthTimeout(2 * time.Minute)
+	if healthTimeout != 2*time.Minute {
+		t.Fatalf("bound is %v, want 2m", healthTimeout)
 	}
 }

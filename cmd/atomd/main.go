@@ -176,6 +176,7 @@ func run(args []string) int {
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		wal := fs.String("wal", defaultWAL, "path to deployment.json")
 		hd := fs.String("health-dir", defaultHealthDir, "health-check executables dir")
+		ht := fs.Duration("health-timeout", 0, "bound for each health check (0 keeps 30s)")
 		manifest := fs.String("manifest", "", "manifest URL to poll for updates (empty = greenboot only)")
 		pubkeyPath := fs.String("pubkey", "/etc/atom/root.pub", "root public key file")
 		cron := fs.String("cron", "0 * * * *", "update-check cron (default hourly)")
@@ -190,6 +191,7 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
+		otad.SetHealthTimeout(*ht)
 		return runDaemon(*wal, *hd, pickCounter(*counter, *counterRead, *counterAdvance), *auditPath, *manifest, *revocation, *pubkeyPath, *cron, *installed,
 			otad.StageDirs{Rootfs: *rootfsDir, ESP: *espDir, Firmware: *firmwareDir})
 	case "recover":
@@ -235,6 +237,7 @@ func run(args []string) int {
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		wal := fs.String("wal", defaultWAL, "path to deployment.json")
 		hd := fs.String("health-dir", defaultHealthDir, "directory of health-check executables")
+		ht := fs.Duration("health-timeout", 0, "bound for each health check (0 keeps 30s)")
 		counter := fs.String("counter", defaultCounter, "anti-rollback counter file")
 		counterRead, counterAdvance := counterFlags(fs)
 		installed := fs.String("installed-marker", defaultInstalledMarker, "path the initramfs writes on an installed system; absent = live, boot-success is a no-op")
@@ -243,6 +246,7 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
+		otad.SetHealthTimeout(*ht)
 		if !isInstalled(*installed) {
 			fmt.Printf("atomd: live/uninstalled system (no %s), boot-success is a no-op\n", *installed)
 			return 0

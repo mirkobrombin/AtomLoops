@@ -26,6 +26,14 @@ import (
 // healthTimeout bounds a single health-check script.
 var healthTimeout = 30 * time.Second
 
+// SetHealthTimeout bounds every later health check by d; a d of zero or less
+// keeps the current bound.
+func SetHealthTimeout(d time.Duration) {
+	if d > 0 {
+		healthTimeout = d
+	}
+}
+
 // Init creates a fresh WAL for a device booting rootfsVersion as its first image
 // (its own last_known_good). Used at provisioning / first boot.
 func Init(walPath, deviceID, rootfsVersion string) (string, error) {
