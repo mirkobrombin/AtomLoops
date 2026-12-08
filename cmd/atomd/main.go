@@ -11,9 +11,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strings"
@@ -243,6 +245,7 @@ func run(args []string) int {
 		installed := fs.String("installed-marker", defaultInstalledMarker, "path the initramfs writes on an installed system; absent = live, boot-success is a no-op")
 		rootfsDir := fs.String("rootfs-dir", "/boot/rootfs", "rootfs slot dir (for promote rename + boot-state)")
 		espDir := fs.String("esp-dir", "/boot/efi/EFI/atom", "ESP slot dir (for promote rename + boot-state)")
+		rebootCmd := fs.String("reboot-command", "", "command run when the booted candidate fails its health gate and is abandoned (empty: stay up)")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -252,6 +255,11 @@ func run(args []string) int {
 			return 0
 		}
 		msg, err := otad.BootSuccess(*wal, *hd, pickCounter(*counter, *counterRead, *counterAdvance), otad.StageDirs{Rootfs: *rootfsDir, ESP: *espDir})
+		if errors.Is(err, otad.ErrCandidateAbandoned) {
+			emitBootRecord(sealedlog.OtaRollback)
+			fmt.Fprintf(os.Stderr, "atomd: %v\n", err)
+			return rebootAfterAbandon(*rebootCmd)
+		}
 		code := sealedlog.OtaHealthy
 		if err != nil {
 			code = sealedlog.CodeFail
@@ -317,6 +325,20 @@ func run(args []string) int {
 		usage()
 		return 2
 	}
+}
+
+func rebootAfterAbandon(command string) int {
+	argv := strings.Fields(command)
+	if len(argv) == 0 {
+		return 1
+	}
+	emitBootRecord(sealedlog.OtaReboot)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "atomd: reboot after abandoning the candidate: %v\n", err)
+	}
+	return 1
 }
 
 func report(msg string, err error) int {

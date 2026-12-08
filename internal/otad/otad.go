@@ -140,7 +140,10 @@ func BootSuccess(walPath, healthDir string, store CounterStore, dirs StageDirs) 
 		return "stable: no candidate in flight, nothing to confirm", nil
 	}
 	if err := RunHealthChecks(healthDir); err != nil {
-		return "", fmt.Errorf("health gate failed, candidate left unconfirmed: %w", err)
+		if !runningCandidate(d) {
+			return "", fmt.Errorf("health gate failed, candidate left unconfirmed: %w", err)
+		}
+		return "", abandonCandidate(d, walPath, dirs, err)
 	}
 	cand := d.RootFS.Pending
 	// Only confirm the candidate if the RUNNING system IS the candidate. The loader
@@ -149,11 +152,7 @@ func BootSuccess(walPath, healthDir string, store CounterStore, dirs StageDirs) 
 	// and eventually promote a dead candidate. The signed UKI command line in /proc/cmdline
 	// binds both the root hash and release label to the running image.
 	bi := bootedIdentity()
-	identityConfirmed := bi.VerityHash != "" &&
-		d.RootFS.PendingHash != "" &&
-		bi.VerityHash == d.RootFS.PendingHash &&
-		bi.Version != "" &&
-		sameRelease(bi.Version, d.RootFS.Pending)
+	identityConfirmed := runningCandidate(d)
 	if !identityConfirmed {
 		d.Kernelcache.StableBoots = 0
 		reconciled := false
