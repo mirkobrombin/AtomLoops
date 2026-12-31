@@ -1,0 +1,243 @@
+package main
+
+import atomcore
+import gojson
+import std.text
+import texts
+
+const longPatience i64 = 7_200_000
+
+const bridgeDirectory = "/var/lib/six-bridge"
+
+fn usage() i32 {
+    atomcore.Note(
+        "usage: updated check|poll|serve|fetch-release|version|" +
+        "export-release|stage-from|stage-six|cancel-six|apply-live ..."
+    )
+    2
+}
+
+fn failed(command String, reason String) i32 {
+    atomcore.Note(f"updated: ${command}: ${reason}")
+    1
+}
+
+fn said(status updateStatus) i32 {
+    atomcore.Say(status.shown())
+    if status.state == "error" return 1
+    0
+}
+
+fn runCheck(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("check", 0)
+    addFeed(&command)
+    addRecord(&command)
+    if const status = command.Read(arguments) return status
+    const chosen = feedSettings(command) else {
+        return 2
+    }
+    said(check(chosen.feedAddress(), chosen.root, chosen.installed()))
+}
+
+fn runPoll(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("poll", 0)
+    addFeed(&command)
+    addRecord(&command)
+    command.Text("state", defaultState, "status file the UI reads")
+    command.Switch("no-fetch", "deprecated; polling never downloads")
+    addSlots(&command, "staging ")
+    addFirmwareSlot(&command, defaultFirmware)
+    addLock(&command)
+    addHold(&command)
+    if const status = command.Read(arguments) return status
+    const found = feedSettings(command) else {
+        return 2
+    }
+    var chosen = found
+    chosen.policy = command.Flags.Text("policy")
+    chosen.seen = command.Flags.Text("seen")
+    const state = command.Flags.Text("state")
+    const status = pollOnce(chosen)
+    if const known = readStatus(state) {
+        const better = status.state == "available" &&
+            atomcore.Newer(status.latest, known.latest)
+        if known.state == "ready" && !better return said(known)
+    }
+    writeStatus(state, status) else reason {
+        atomcore.Note(f"updated: write state ${state}: ${reason}")
+        return said(status)
+    }
+    said(status)
+}
+
+fn serveCommand() atomcore.CommandLine {
+    var command = atomcore.NewCommandLine("serve", 0)
+    addFeed(&command)
+    addRecord(&command)
+    command.Text("socket", "/run/updated.sock", "unix socket for the UI")
+    command.Text(
+        "state",
+        defaultState,
+        "status file written by `updated poll`"
+    )
+    addSlots(&command, "staging ")
+    addFirmwareSlot(&command, defaultFirmware)
+    addLock(&command)
+    command.Text("history", defaultHistory, "installed version history")
+    addRegister(&command)
+    command.Text(
+        "loader-auto",
+        "/var/lib/updated/loader-auto",
+        "file whose presence lets updated stage new loaders on its own"
+    )
+    command.Text(
+        "auto-download-off",
+        "/var/lib/updated/auto-download-off",
+        "file whose presence stops updated from downloading offered " +
+        "updates on its own"
+    )
+    addSharing(&command)
+    addHold(&command)
+    command
+}
+
+fn addRegister(&command atomcore.CommandLine) void {
+    command.Flags.Int(
+        "live-pcr",
+        0,
+        "TPM PCR a live swap is measured into (0: none)"
+    )
+}
+
+fn registerOf(command atomcore.CommandLine) i32 {
+    const register = i32.From(command.Flags.Number("live-pcr")) else 0
+    register
+}
+
+fn runServe(arguments texts.List) i32 {
+    var command = serveCommand()
+    if const status = command.Read(arguments) return status
+    const found = feedSettings(command) else {
+        return 2
+    }
+    var chosen = found
+    chosen.socket = command.Flags.Text("socket")
+    chosen.state = command.Flags.Text("state")
+    chosen.dirs = wholeSlotsOf(command)
+    chosen.stageLock = command.Flags.Text("stage-lock")
+    chosen.history = command.Flags.Text("history")
+    chosen.register = registerOf(command)
+    chosen.policy = command.Flags.Text("policy")
+    chosen.seen = command.Flags.Text("seen")
+    chosen.loaderAuto = command.Flags.Text("loader-auto")
+    chosen.downloadOff = command.Flags.Text("auto-download-off")
+    chosen.sharing = sharingOf(command)
+    var device = atomcore.NewTPMDevice(chosen.machine)
+    match atomcore.ReconcileLaunch(
+        chosen.record,
+        chosen.dirs,
+        bridgeDirectory,
+        &device
+    ) {
+        Ok: {}
+        Err(reason): atomcore.Note(
+            "updated: SIX launch authorization: " + reason
+        )
+    }
+    serve(chosen)
+}
+
+fn runVersion(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("version", 0)
+    addRecord(&command)
+    if const status = command.Read(arguments) return status
+    const record = command.Flags.Text("wal")
+    const version = atomcore.InstalledVersion(record) else reason {
+        return failed("version", reason)
+    }
+    atomcore.Say(version)
+    0
+}
+
+fn runApply(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("apply-live", 0)
+    addRecord(&command)
+    addSlots(&command, "")
+    command.Text("state", defaultState, "status file the UI reads")
+    addLock(&command)
+    command.Text("history", defaultHistory, "installed version history")
+    addRegister(&command)
+    command.Switch(
+        "check",
+        "only report whether the staged update can be applied live"
+    )
+    if const status = command.Read(arguments) return status
+    var chosen = noSettings()
+    chosen.record = command.Flags.Text("wal")
+    chosen.dirs = slotsOf(command)
+    chosen.state = command.Flags.Text("state")
+    chosen.stageLock = command.Flags.Text("stage-lock")
+    chosen.history = command.Flags.Text("history")
+    chosen.register = registerOf(command)
+    if command.Flags.On("check") return showOffer(chosen)
+    const outcome = applyLive(chosen)
+    var writer = gojson.NewWriter()
+    outcome.Write(&writer, "")
+    atomcore.Say(indented(writer))
+    if outcome.Failure == "" return 0
+    failed("apply-live", outcome.Failure)
+}
+
+fn showOffer(chosen settings) i32 {
+    const found = atomcore.FindLiveCandidate(
+        chosen.machine,
+        chosen.record,
+        chosen.dirs,
+        rootKey(),
+        atomcore.UnixNow()
+    ) else reason {
+        return failed("apply-live", reason)
+    }
+    var writer = gojson.NewWriter()
+    found.Offer.Write(&writer)
+    atomcore.Say(indented(writer))
+    if found.Offer.Eligible return 0
+    3
+}
+
+fn run(name String, arguments texts.List) i32 {
+    match name {
+        "check": runCheck(arguments)
+        "poll": runPoll(arguments)
+        "serve": runServe(arguments)
+        "fetch-release": runFetch(arguments)
+        "sync-kernel": runSync(arguments)
+        "apply-live": runApply(arguments)
+        "version": runVersion(arguments)
+        "export-release": runExport(arguments)
+        "stage-from": runStageFrom(arguments)
+        "stage-six" | "cancel-six": runTrial(name, arguments)
+        _: usage()
+    }
+}
+
+// Finds, checks, downloads and installs updates, and tells the desktop
+// about them. Nothing is trusted because of where it comes from: every
+// release is proven by a chain of signatures from the root key.
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() == 0 {
+        atomcore.Note("usage: updated check|poll|serve ...")
+        return 2
+    }
+    const name = text.Copy(words.At(0))
+    const machine = atomcore.ThisMachine()
+    const places = atomcore.SystemPlaces()
+    const given = places.For("updated", name, machine.Arch) else reason {
+        atomcore.Note("updated: defaults: " + reason)
+        return 1
+    }
+    if given.Skip return 0
+    const rest = atomcore.ArgumentsAfter(words, 1)
+    run(name, atomcore.WithDefaults(given.Arguments, rest))
+}

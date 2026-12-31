@@ -1,0 +1,351 @@
+package main
+
+import atomcore
+import foundation.worker
+import gofiles
+import linux
+import std.bytes
+import std.text
+import testfeed
+import texts
+
+const testMoment i64 = 1_790_000_000
+
+fn temporaryParent() String {
+    const place = atomcore.EnvironmentWord("TMPDIR")
+    if place != "" return place
+    "/tmp"
+}
+
+fn scratchDirectory() String {
+    const made = gofiles.MakeTemporaryDirectory(
+        temporaryParent(),
+        "updated-"
+    ) else reason {
+        panic(reason)
+    }
+    made
+}
+
+fn put(path String, content String) void {
+    putBytes(path, bytes.FromText(content))
+}
+
+fn putBytes(path String, data bytes.Bytes) void {
+    gofiles.MakeAll(atomcore.ParentOf(path), 493) else reason {
+        panic(reason)
+    }
+    gofiles.WriteFileMode(path, data, 420) else reason {
+        panic(reason)
+    }
+}
+
+fn erase(path String) void {
+    linux.RemovePath(path) else error {
+        panic(linux.Describe(error))
+    }
+}
+
+fn wordsAt(path String) String {
+    const content = atomcore.ReadText(path) else reason {
+        panic(reason)
+    }
+    content
+}
+
+fn done(result Result<void, String>) void {
+    match result {
+        Ok: {}
+        Err(reason): panic(reason)
+    }
+}
+
+fn failureOf(result Result<void, String>) String {
+    match result {
+        Ok: ""
+        Err(reason): reason + ""
+    }
+}
+
+fn counting(size u64) own bytes.Bytes {
+    var digits = ""
+    for index in 0..size {
+        const value = index % 256
+        digits += hexDigit(value / 16) + hexDigit(value % 16)
+    }
+    const data = texts.FromHex(digits) else reason {
+        panic(reason)
+    }
+    data
+}
+
+fn hexDigit(value u64) String {
+    texts.Slice("0123456789abcdef", value, value + 1)
+}
+
+fn offered(version String) updateStatus {
+    var out = newStatus("available")
+    out.latest = text.Copy(version)
+    out.manifestHash = text.Repeat("a", 64)
+    out
+}
+
+fn newRecord(path String) atomcore.Deployment {
+    const record = atomcore.NewDeployment("dev", "v1", testMoment)
+    gofiles.MakeAll(atomcore.ParentOf(path), 493) else reason {
+        panic(reason)
+    }
+    done(atomcore.SaveDeployment(record, path))
+    record
+}
+
+// A feed with a release signed as releases are, and its root key.
+struct signedFeed {
+    server own testfeed.Server
+    keys String
+    root String
+
+    // Publishes a release with the files that are always the same.
+    fn publish(self, version String, product String, build String) void {
+        const work = text.Copy(self.server.Directory)
+        const base = text.Copy(self.server.URL)
+        var source = atomcore.NewReleaseSource()
+        source.Manifest.Version = text.Copy(version)
+        source.Manifest.MinVersion = "v1"
+        source.Manifest.ProductName = "Example OS Horizon"
+        source.Manifest.ProductVersion = text.Copy(product)
+        source.Manifest.ProductBuild = text.Copy(build)
+        source.Manifest.RootFSVerityHash = "deadbeefcafe"
+        source.RootFSFile = work + "/rootfs.bin"
+        source.Manifest.RootFSURL = base + "/rootfs.bin"
+        source.RootFSHashTreeFile = work + "/rootfs.hash"
+        source.Manifest.RootFSHashTreeURL = base + "/rootfs.hash"
+        source.KernelcacheFile = work + "/kc.bin"
+        source.Manifest.KernelcacheURL = base + "/kc.bin"
+        source.KernelcacheSigFile = work + "/kc.bin.sig"
+        source.Manifest.KernelcacheSigURL = base + "/kc.bin.sig"
+        const manifest = work + "/manifest.json"
+        const now = atomcore.UnixNow()
+        done(atomcore.BuildManifest(manifest, &source, now))
+        const signed = atomcore.SignManifest(
+            self.keys + "/signing.key",
+            manifest
+        ) else reason {
+            panic(reason)
+        }
+        expect(signed == manifest + ".sig")
+    }
+
+    // Counts the requests for the images.
+    fn images(self) i32 {
+        var count = 0
+        for name in ["rootfs.bin", "rootfs.hash", "kc.bin", "kc.bin.sig"] {
+            count += self.server.Count(name)
+        }
+        count
+    }
+
+    // Lets the images stop in the middle from now on.
+    fn stall(self) void {
+        for name in ["rootfs.bin", "rootfs.hash", "kc.bin", "kc.bin.sig"] {
+            self.server.Rule(name, "stall 0 1000")
+        }
+    }
+
+    fn awaitImage(self) void {
+        for _ in 0..1000 {
+            if self.images() > 0 return
+            linux.Pause(5)
+        }
+        panic("no image was asked for")
+    }
+}
+
+fn openFeed() own signedFeed {
+    const server = testfeed.Start(temporaryParent())
+    server.PutBytes("rootfs.bin", counting(4096))
+    server.PutBytes("kc.bin", counting(2048))
+    server.PutBytes("rootfs.hash", counting(512))
+    server.PutBytes("kc.bin.sig", counting(64))
+    const keys = scratchDirectory()
+    const root = keys + "/root.key"
+    done(atomcore.GenerateKeyFiles(root, keys + "/root.pub"))
+    const year i64 = 31_536_000
+    done(atomcore.IssueCert(
+            root,
+            server.Directory + "/signing-cert.json",
+            keys + "/signing.key",
+            1,
+            year,
+            atomcore.UnixNow()
+        ))
+    const public = atomcore.ReadFile(keys + "/root.pub") else reason {
+        panic(reason)
+    }
+    const out = own signedFeed { root = texts.Hex(public) server keys }
+    out.publish("v2", "26", "26A010")
+    out
+}
+
+// Makes settings whose files are all in one new directory.
+fn placed(feed String, root String) settings {
+    const work = scratchDirectory()
+    var out = noSettings()
+    out.feed = text.Copy(feed)
+    out.root = text.Copy(root)
+    out.current = "v1"
+    out.socket = work + "/run/updated.sock"
+    out.state = work + "/run/status.json"
+    out.record = work + "/deployment.json"
+    out.dirs.Rootfs = work + "/rootfs"
+    out.dirs.ESP = work + "/EFI/atom"
+    out.dirs.Firmware = work + "/firmware"
+    out.stageLock = work + "/stage.lock"
+    out.history = work + "/history.json"
+    out.loaderAuto = work + "/loader-auto"
+    out.sharing.off = work + "/neighbours-off"
+    out.sharing.power = work + "/power"
+    out.machine.OptIn = work + "/firmware-optin"
+    put(work + "/EFI/BOOT/BOOTX64.EFI", "MZ old loader")
+    put(work + "/EFI/BOOT/BOOTAA64.EFI", "MZ old loader")
+    discard newRecord(out.record)
+    out
+}
+
+fn placedFor(feed signedFeed) settings {
+    placed(feed.server.URL, feed.root)
+}
+
+// Serves until a file named `stop` appears beside the status.
+task runUpdater($chosen settings, pause i64) void {
+    const listener = listenAt(chosen.socket) else reason {
+        panic(reason)
+    }
+    const made = newUpdater(chosen, listener) else reason {
+        panic(reason)
+    }
+    var running = made
+    running.pause = pause
+    running.look(.Startup, 0)
+    const stop = atomcore.ParentOf(chosen.state) + "/stop"
+    while atomcore.Missing(stop) {
+        running.step()
+    }
+}
+
+struct heard {
+    status i32
+    allow String
+    body String
+
+    fn state(self) updateStatus {
+        const found = statusIn(self.body) else reason {
+            panic(reason + ": " + self.body)
+        }
+        var out = found
+        // Only clients are told these, so they are never read back.
+        out.consentToken = self.word("consent_token")
+        out.tag = self.word("tag")
+        out
+    }
+
+    fn word(self, name String) String {
+        const halves = texts.Cut(self.body, f"\"${name}\":\"")
+        text.Copy(texts.Cut(halves.After, "\"").Before)
+    }
+
+    // Tells whether the body holds these words.
+    fn says(self, words String) bool {
+        text.Contains(self.body, words)
+    }
+}
+
+// Asks a program that listens on a socket and reads the whole answer.
+fn ask(socket String, method String, path String) heard {
+    const begun = atomcore.Clock()
+    const connection = linux.ConnectLocal(socket, 20_000) else error {
+        panic(linux.Describe(error))
+    }
+    const words = f"${method} ${path} HTTP/1.1\r\nHost: updated\r\n" +
+        "Connection: close\r\n\r\n"
+    linux.WriteAll(connection, bytes.FromText(words)) else error {
+        panic(linux.Describe(error))
+    }
+    var said = ""
+    while true {
+        const part = linux.ReadSome(connection, 65_536) else {
+            break
+        }
+        if atomcore.LengthOf(part) == 0 break
+        said += texts.Lossy(part)
+    }
+    linux.CloseDescriptor(connection)
+    const took = atomcore.Clock() - begun
+    if took > 300 {
+        atomcore.Note(f"${method} ${path} took ${took}")
+    }
+    const halves = texts.Cut(said, "\r\n\r\n")
+    const fields = texts.Fields(said)
+    const code = texts.ParseUnsigned(fields.At(1), 10, 16) else 0
+    const status = i32.From(code) else 0
+    const allowed = texts.Cut(halves.Before, "Allow: ")
+    heard {
+        status
+        allow = text.Copy(texts.Cut(allowed.After, "\r\n").Before)
+        body = text.Copy(halves.After)
+    }
+}
+
+// A service that runs on a thread of its own.
+struct served {
+    chosen settings
+    pool own worker.Pool
+
+    fn drop(&self) void {
+        put(atomcore.ParentOf(self.chosen.state) + "/stop", "")
+    }
+
+    fn get(self, path String) heard {
+        ask(self.chosen.socket, "GET", path)
+    }
+
+    fn post(self, path String) heard {
+        ask(self.chosen.socket, "POST", path)
+    }
+
+    fn waitFor(self, state String) updateStatus {
+        for _ in 0..500 {
+            const found = self.get("/status").state()
+            if found.state == state return found
+            linux.Pause(10)
+        }
+        panic("no " + state + ": " + self.get("/status").body)
+    }
+
+    // Looks for a while whether the state stays the same.
+    fn stays(self, state String) void {
+        for _ in 0..20 {
+            const found = self.get("/status").state()
+            if found.state != state {
+                panic("it became " + found.state)
+            }
+            linux.Pause(10)
+        }
+    }
+}
+
+fn started(chosen settings) own served {
+    startedWith(chosen, 1)
+}
+
+fn startedWith(chosen settings, pause i64) own served {
+    const pool = worker.NewPool(1)
+    const given = chosen.Clone()
+    pool.Start(spawn runUpdater($given, pause))
+    for _ in 0..1000 {
+        if atomcore.Present(chosen.socket) break
+        linux.Pause(2)
+    }
+    linux.Pause(20)
+    own served { chosen = chosen.Clone() pool }
+}

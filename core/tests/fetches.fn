@@ -1,0 +1,245 @@
+package atomcore
+
+import std.text
+import testfeed
+
+// A server, and a fetcher that does not wait long.
+struct download {
+    server own testfeed.Server
+    fetcher Fetcher
+    target String
+
+    fn at(self, name String) String {
+        self.server.URL + "/" + name
+    }
+
+    fn fetch(&self, name String) Result<i64, FetchFailure> {
+        const url = self.at(name)
+        self.fetchURL(url)
+    }
+
+    fn fetchURL(&self, url String) Result<i64, FetchFailure> {
+        var watch = Unwatched { Idle = true }
+        const target = text.Copy(self.target)
+        self.fetcher.FetchTo(url, target, &watch)
+    }
+
+    // Leaves the first part of a download behind, as from this address.
+    fn leave(self, words String, name String, tag String) void {
+        put(self.target + ".tmp", words, 420)
+        put(self.target + ".tmp.src", self.at(name) + "\n" + tag, 420)
+    }
+}
+
+fn downloads(name String, content String) own download {
+    const server = testfeed.Start(temporaryParent())
+    server.Put(name, content)
+    var fetcher = NewFetcher(emptyBench().machine)
+    fetcher.FirstPause = 1
+    fetcher.LongestPause = 2
+    fetcher.Client.Silence = 300
+    own download {
+        server
+        fetcher
+        target = JoinPath(scratchDirectory(), "rootfs.erofs")
+    }
+}
+
+fn sizeFetched(result Result<i64, FetchFailure>) i64 {
+    match result {
+        Ok(size): size
+        Err(failure): panic(failure.Text)
+    }
+}
+
+fn fetchRefusal(result Result<i64, FetchFailure>) String {
+    match result {
+        Ok(_): panic("not refused")
+        Err(failure): failure.Text + ""
+    }
+}
+
+test "a file is downloaded whole" {
+    var it = downloads("manifest", "atom loops manifest bytes")
+    expect(sizeFetched(it.fetch("manifest")) == 25)
+    expect(contentAt(it.target) == "atom loops manifest bytes")
+    expect(Missing(it.target + ".tmp"))
+}
+
+test "redirects are followed, but not forever" {
+    var it = downloads("asset", "release asset")
+    it.server.Rule("start", "to /hop 1")
+    it.server.Rule("hop", "to " + it.at("asset") + " 1")
+    it.server.Rule("loop", "to /loop 99")
+    discard sizeFetched(it.fetch("start"))
+    expect(contentAt(it.target) == "release asset")
+    const reason = fetchRefusal(it.fetch("loop"))
+    expect(text.Contains(reason, "too many redirects"))
+}
+
+test "a secure address never leads to a plain one" {
+    const from = parseAddress("https://example.org/file") else reason {
+        panic(reason)
+    }
+    const refused = refusedRedirect(from, "http://example.org/file", 0)
+    expect(text.Contains(refused, "refusing redirect"))
+    expect(refusedRedirect(from, "https://example.net/file", 0) == "")
+    expect(refusedRedirect(from, "/other", 0) == "")
+}
+
+test "a dropped connection and a bad gateway are tried again" {
+    var it = downloads("file", "third time lucky")
+    it.server.Rule("file", "drop - 1\nstatus 502 2")
+    discard sizeFetched(it.fetch("file"))
+    expect(contentAt(it.target) == "third time lucky")
+    expect(it.server.Count("file") >= 4)
+}
+
+test "a missing file is asked for once" {
+    var it = downloads("other", "x")
+    discard fetchRefusal(it.fetch("file"))
+    expect(it.server.Count("file") == 1)
+}
+
+fn longWords() String {
+    text.Repeat("0123456789abcdef", 16_384)
+}
+
+test "a cut download goes on where it stopped" {
+    const words = longWords()
+    var it = downloads("file", words)
+    it.server.Rule("file", "cut 100000 1")
+    expect(sizeFetched(it.fetch("file")) == 262_144)
+    expect(contentAt(it.target) == words)
+    const requests = it.server.Requests()
+    expect(requests.Len() == 2)
+    expect(text.Contains(requests.At(1), "|bytes=100000-|"))
+}
+
+test "a cut download goes on in another run" {
+    const words = longWords()
+    var it = downloads("file", words)
+    it.server.Rule("file", "tag \"v1\"\ncut 100000 1")
+    it.fetcher.Attempts = 1
+    discard fetchRefusal(it.fetch("file"))
+    expect(sizeNumber(it.target + ".tmp") == 100_000)
+    expect(sizeFetched(it.fetch("file")) == 262_144)
+    expect(contentAt(it.target) == words)
+    const requests = it.server.Requests()
+    expect(requests.Len() == 2)
+    expect(requests.At(1) == "/file|bytes=100000-|\"v1\"")
+    expect(Missing(it.target + ".tmp.src"))
+}
+
+test "a download that stalls is given up" {
+    var it = downloads("file", "abcdefghij")
+    it.server.Rule("file", "stall 3 9")
+    it.fetcher.Attempts = 2
+    const start = milliseconds()
+    discard fetchRefusal(it.fetch("file"))
+    expect(milliseconds() - start < 5_000)
+}
+
+test "a part of another file is thrown away" {
+    var it = downloads("v2", "new release bytes")
+    it.leave("old release", "v1", "\"v1\"")
+    discard sizeFetched(it.fetch("v2"))
+    expect(contentAt(it.target) == "new release bytes")
+    expect(it.server.Requests().At(0) == "/v2||")
+}
+
+test "a file that changed on the server is taken again" {
+    var it = downloads("file", "rebuilt image with other bytes")
+    it.server.Rule("file", "tag \"v2\"")
+    it.leave("stale", "file", "\"v1\"")
+    discard sizeFetched(it.fetch("file"))
+    expect(contentAt(it.target) == "rebuilt image with other bytes")
+}
+
+test "a server that ignores the condition does not mix two files" {
+    var it = downloads("file", "rebuilt image with other bytes")
+    it.server.Rule("file", "tag \"v2\"\ndeaf - 1")
+    it.leave("stale", "file", "\"v1\"")
+    discard sizeFetched(it.fetch("file"))
+    expect(contentAt(it.target) == "rebuilt image with other bytes")
+}
+
+test "a file that is gone leaves no part behind" {
+    var it = downloads("other", "x")
+    it.leave("partial", "file", "")
+    discard fetchRefusal(it.fetch("file"))
+    expect(Missing(it.target + ".tmp"))
+}
+
+test "a release that does not fit is refused before it is written" {
+    var it = downloads("file", longWords())
+    it.fetcher.FreeBytes = 4_096
+    const reason = fetchRefusal(it.fetch("file"))
+    expect(text.Contains(reason, NoSpace()))
+    expect(sizeNumber(it.target + ".tmp") <= 0)
+    expect(Missing(it.target))
+}
+
+test "the part already here needs no more room" {
+    const words = text.Repeat("p", 65_536)
+    var it = downloads("file", words)
+    it.server.Rule("file", "tag \"v1\"")
+    it.leave(text.Repeat("p", 61_440), "file", "\"v1\"")
+    it.fetcher.FreeBytes = 8_192
+    discard sizeFetched(it.fetch("file"))
+    expect(contentAt(it.target) == words)
+}
+
+test "the part already here stays when room runs short" {
+    var it = downloads("file", text.Repeat("k", 65_536))
+    it.server.Rule("file", "tag \"v1\"")
+    it.leave(text.Repeat("k", 16_384), "file", "\"v1\"")
+    it.fetcher.FreeBytes = 1_024
+    const reason = fetchRefusal(it.fetch("file"))
+    expect(text.Contains(reason, NoSpace()))
+    expect(sizeNumber(it.target + ".tmp") == 16_384)
+}
+
+test "a lack of room is said in plain sizes" {
+    const target = JoinPath(scratchDirectory(), "rootfs-next.erofs")
+    const free i64 = 1_073_741_824
+    const large = ensureSpaceWith(free, target, 1_677_721_600)
+    const reason = failureOf(large)
+    expect(text.StartsWith(reason, NoSpace()))
+    expect(text.Contains(reason, "needs 1.6 GB, 1.0 GB free"))
+    expect(failureOf(ensureSpaceWith(free, target, 536_870_912)) == "")
+}
+
+test "the progress of a download is shown in a file" {
+    var it = downloads("file", "x")
+    const path = JoinPath(scratchDirectory(), "progress")
+    it.fetcher.ProgressFile = text.Copy(path)
+    it.fetcher.Expected = 400
+    var watch = Unwatched { Idle = true }
+    it.fetcher.report(100, -1, &watch)
+    expect(contentAt(path) == "25\n")
+    it.fetcher.report(300, 800, &watch)
+    expect(contentAt(path) == "37\n")
+    it.fetcher.report(800, 800, &watch)
+    expect(contentAt(path) == "99\n")
+}
+
+test "an image in parts is joined in order" {
+    var it = downloads("a", text.Repeat("a", 70_000))
+    it.server.Put("b", text.Repeat("b", 30_000))
+    it.server.Put("c", "tail")
+    var parts = wordsOf(it.at("a") + "|" + it.at("b") + "|" + it.at("c"))
+    var watch = Unwatched { Idle = true }
+    const target = text.Copy(it.target)
+    const joined = it.fetcher.fetchParts(parts, target, &watch)
+    expect(failureOf(joined) == "")
+    const whole = text.Repeat("a", 70_000) + text.Repeat("b", 30_000) + "tail"
+    expect(contentAt(it.target) == whole)
+    const left = directoryNames(ParentOf(it.target))
+    expect(left.Len() == 1)
+    parts.Append(it.at("missing"))
+    const second = it.target + "2"
+    const failed = it.fetcher.fetchParts(parts, second, &watch)
+    expect(failureOf(failed) != "")
+    expect(Missing(second))
+}

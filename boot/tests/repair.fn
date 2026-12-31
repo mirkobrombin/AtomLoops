@@ -1,0 +1,162 @@
+package bootkit
+
+import std.fs
+import std.text
+import texts
+
+fn fsckOutput(name String) String {
+    const content = fs.ReadTextSync(
+        "tests/testdata/fsck-f2fs-" + name + ".txt",
+        1048576
+    ) else {
+        panic("missing fsck fixture " + name)
+    }
+    content
+}
+
+fn verdictOf(name String, exit i32) String {
+    verdictName(ClassifyF2FSCheck(fsckOutput(name), exit).Verdict)
+}
+
+test "fsck output is sorted into clean, accounting, risky and unrepairable" {
+    expect(verdictOf("clean", 0) == "clean")
+    expect(verdictOf("accounting", 1) == "accounting")
+    expect(verdictOf("risky", 255) == "needs-user")
+    expect(verdictOf("accounting-after", 0) == "clean")
+    expect(verdictOf("sit-only", 1) == "accounting")
+    expect(verdictOf("no-checkpoint", 255) == "unrepairable")
+    expect(verdictOf("no-superblock", 255) == "unrepairable")
+    expect(verdictOf("clean", 1) == "needs-user")
+}
+
+test "the failed checks are listed in order" {
+    const accounting = ClassifyF2FSCheck(fsckOutput("accounting"), 1)
+    expect(accounting.Failed.Len() == 2)
+    expect(
+        accounting.Failed.At(
+            0
+        ) == "valid_node_count matching with CP (de lookup)"
+    )
+    expect(
+        accounting.Failed.At(
+            1
+        ) == "valid_node_count matching with CP (nat lookup)"
+    )
+    const table = ClassifyF2FSCheck(fsckOutput("sit-only"), 1)
+    expect(table.Failed.Len() == 3)
+    expect(table.Failed.At(0) == "SIT valid block bitmap checking")
+    expect(table.Failed.At(1) == "free segment_count matched with CP")
+    expect(table.Failed.At(2) == "other corrupted bugs")
+}
+
+test "damage that could cost files is left to the user" {
+    const node = "[ASSERT] (sanity_check_nid: 429)  --> nid[0xa] " +
+        "nat_entry->ino[0x0] " +
+        "footer.ino[0xa]\n"
+    const mixed = ClassifyF2FSCheck(fsckOutput("sit-only") + node, 1)
+    expect(verdictName(mixed.Verdict) == "needs-user")
+    const summary = "[ASSERT] (fsck_chk_curseg_info:3163)  --> Incorrect " +
+        "curseg [4]: " +
+        "segno [0x43c] type(SSA) [0]\n" +
+        "[FSCK] other corrupted bugs                           [Fail]\n"
+    expect(verdictName(ClassifyF2FSCheck(summary, 1).Verdict) == "needs-user")
+    expect(
+        verdictName(
+            ClassifyF2FSCheck("Invalid SB CRC offset\n", 255).Verdict
+        ) == "needs-user"
+    )
+}
+
+// Replays recorded fsck outputs and remembers every call.
+struct scriptedRunner implements Runner {
+    outputs texts.List
+    calls texts.List
+
+    fn Run(&self, program String, arguments [String]) ranProgram {
+        var call = text.Copy(program)
+        for argument in arguments {
+            call += " " + argument
+        }
+        const name = self.outputs.At(self.calls.Len())
+        self.calls.Append($call)
+        var exit = 0
+        if name == "accounting" {
+            exit = 1
+        }
+        if name == "risky" {
+            exit = 255
+        }
+        ranProgram { exitCode = exit output = fsckOutput(name) }
+    }
+}
+
+fn script(first String, second String, third String) scriptedRunner {
+    var outputs = texts.NewList()
+    outputs.Append(text.Copy(first))
+    if second != "" {
+        outputs.Append(text.Copy(second))
+        outputs.Append(text.Copy(third))
+    }
+    scriptedRunner { outputs = outputs calls = texts.NewList() }
+}
+
+test "accounting damage is fixed and confirmed by a second check" {
+    var runner = script("accounting", "clean", "accounting-after")
+    const repair = RepairF2FS("/dev/vda2", &runner)
+    expect(repair.Fixed)
+    expect(verdictName(repair.Verdict) == "accounting")
+    expect(runner.calls.Len() == 3)
+    expect(runner.calls.At(1) == "/sbin/fsck.f2fs -f -y /dev/vda2")
+}
+
+test "a repair whose recheck still fails does not count as fixed" {
+    var runner = script("accounting", "clean", "accounting")
+    const repair = RepairF2FS("/dev/vda2", &runner)
+    expect(!repair.Fixed)
+}
+
+test "risky damage is never touched" {
+    var runner = script("risky", "", "")
+    const repair = RepairF2FS("/dev/vda2", &runner)
+    expect(!repair.Fixed)
+    expect(verdictName(repair.Verdict) == "needs-user")
+    expect(runner.calls.Len() == 1)
+    expect(runner.calls.At(0) == "/sbin/fsck.f2fs --dry-run -f /dev/vda2")
+}
+
+test "a long output keeps both of its ends in the report" {
+    var long = "first"
+    var count = 0
+    while count < 4096 {
+        long += text.Repeat("x", 64)
+        count += 1
+    }
+    long += "last"
+    const repair = Repair {
+        Device = "/dev/vda2"
+        Verdict = .Accounting
+        Failed = texts.NewList()
+        Before = ""
+        Fix = long
+        After = ""
+        Fixed = true
+    }
+    const report = repair.Report("SINTYREPAIR")
+    expect(text.ByteLen(report) < 131072)
+    expect(
+        text.Contains(
+            report,
+            "SINTYREPAIR dev=/dev/vda2 verdict=accounting fixed=true"
+        )
+    )
+    expect(text.Contains(report, "first"))
+    expect(text.Contains(report, "last"))
+    expect(text.Contains(report, "bytes left out"))
+}
+
+test "a program that asks a question is answered no" {
+    var runner = SystemRunner {}
+    const ran = runner.Run("/bin/sh", ["-c", "read a && printf %s \"$a\""])
+    expect(ran.exitCode == 0)
+    expect(ran.output == "n")
+}

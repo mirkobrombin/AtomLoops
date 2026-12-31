@@ -1,0 +1,266 @@
+package loader
+
+// The parts of the UEFI tables the loader calls. Fields it never uses are kept
+// as addresses, so that the others stay in their place. A table that names
+// another gives a plain address, which the caller turns into the right kind.
+@layout(c)
+struct systemTable {
+    header [24]u8
+    vendor *void
+    revision u32
+    inputHandle *void
+    input *void
+    outputHandle *void
+    output *void
+    errorHandle *void
+    errorOutput *void
+    runtime *void
+    boot *void
+    entryCount usize
+    entries *void
+}
+
+@layout(c)
+struct configurationEntry {
+    kind [16]u8
+    table *u8
+}
+
+@layout(c)
+struct bootServices {
+    header [24]u8
+    raising [2]usize
+    allocatePages extern c fn(u32, u32, usize, *u64) usize
+    freePages extern c fn(u64, usize) usize
+    unusedMemory [3]usize
+    createEvent extern c fn(u32, usize, *void, *void, **void) usize
+    setTimer extern c fn(*void, u32, u64) usize
+    unusedEvents [3]usize
+    checkEvent extern c fn(*void) usize
+    unusedInstall [3]usize
+    handleProtocol extern c fn(*void, *const u8, **void) usize
+    unusedLookup [5]usize
+    loadImage extern c fn(u8, *void, *void, *void, usize, **void) usize
+    startImage extern c fn(*void, *usize, *void) usize
+    unusedImages [4]usize
+    stall extern c fn(usize) usize
+    unusedControl [7]usize
+    locateHandleBuffer extern c fn(
+        u32,
+        *const u8,
+        *void,
+        *usize,
+        ***void
+    ) usize
+    locateProtocol extern c fn(*const u8, *void, **void) usize
+}
+
+@layout(c)
+struct runtimeServices {
+    header [24]u8
+    getTime extern c fn(*u8, *void) usize
+    unusedTime [7]usize
+    setVariable extern c fn(*const u16, *const u8, u32, usize, *u8) usize
+}
+
+@layout(c)
+struct textOutput {
+    reset usize
+    print extern c fn(*void, *const u16) usize
+    test usize
+    queryMode extern c fn(*void, usize, *usize, *usize) usize
+    setMode usize
+    setAttribute usize
+    clear extern c fn(*void) usize
+    setCursor extern c fn(*void, usize, usize) usize
+    enableCursor usize
+    mode *i32
+}
+
+@layout(c)
+struct textInput {
+    reset usize
+    read extern c fn(*void, *u8) usize
+}
+
+@layout(c)
+struct loadedImage {
+    revision u32
+    parent *void
+    system *void
+    device *void
+}
+
+@layout(c)
+struct fileSystem {
+    revision u64
+    openVolume extern c fn(*void, **void) usize
+}
+
+@layout(c)
+struct file {
+    revision u64
+    open extern c fn(*void, **void, *const u16, u64, u64) usize
+    close extern c fn(*void) usize
+    delete extern c fn(*void) usize
+    read extern c fn(*void, *usize, *u8) usize
+    write extern c fn(*void, *usize, *u8) usize
+    getPosition extern c fn(*void, *u64) usize
+    setPosition extern c fn(*void, u64) usize
+    getInfo usize
+    setInfo usize
+    flush extern c fn(*void) usize
+}
+
+@layout(c)
+struct graphics {
+    queryMode usize
+    setMode usize
+    blit extern c fn(
+        *void,
+        *u8,
+        u32,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize
+    ) usize
+    mode *void
+}
+
+@layout(c)
+struct graphicsMode {
+    maximum u32
+    current u32
+    details *void
+    detailsSize usize
+    base u64
+    size usize
+}
+
+@layout(c)
+struct graphicsDetails {
+    version u32
+    width u32
+    height u32
+    format u32
+    masks [4]u32
+    stride u32
+}
+
+@layout(c)
+struct blockDevice {
+    revision u64
+    media *void
+    reset usize
+    read extern c fn(*void, u32, u64, usize, *u8) usize
+    write extern c fn(*void, u32, u64, usize, *u8) usize
+    flush extern c fn(*void) usize
+}
+
+@layout(c)
+struct blockMedia {
+    identifier u32
+    removable u8
+    present u8
+    partition u8
+    readOnly u8
+    caching u8
+    blockSize u32
+}
+
+@layout(c)
+struct randomSource {
+    information usize
+    fill extern c fn(*void, *void, usize, *u8) usize
+}
+
+@layout(c)
+struct trustedModule {
+    capability usize
+    eventLog usize
+    extend extern c fn(*void, u64, u64, u64, *u8) usize
+    submit extern c fn(*void, u32, *u8, u32, *u8) usize
+}
+
+// The identifiers below are written as UEFI keeps them in memory, with the
+// first three fields little-endian.
+fn loadedImageKind() [16]u8 {
+    [
+        161, 49, 27, 91, 98, 149, 210, 17,
+        142, 63, 0, 160, 201, 105, 114, 59
+    ]
+}
+
+fn fileSystemKind() [16]u8 {
+    [
+        34, 91, 78, 150, 89, 100, 210, 17,
+        142, 57, 0, 160, 201, 105, 114, 59
+    ]
+}
+
+fn graphicsKind() [16]u8 {
+    [
+        222, 169, 66, 144, 220, 35, 56, 74,
+        150, 251, 122, 222, 208, 128, 81, 106
+    ]
+}
+
+fn blockDeviceKind() [16]u8 {
+    [
+        33, 91, 78, 150, 89, 100, 210, 17,
+        142, 57, 0, 160, 201, 105, 114, 59
+    ]
+}
+
+fn devicePathKind() [16]u8 {
+    [
+        145, 110, 87, 9, 63, 109, 210, 17,
+        142, 57, 0, 160, 201, 105, 114, 59
+    ]
+}
+
+fn keyboardKind() [16]u8 {
+    [
+        52, 117, 158, 221, 98, 119, 152, 70,
+        140, 20, 245, 133, 23, 166, 37, 170
+    ]
+}
+
+fn randomKind() [16]u8 {
+    [
+        165, 188, 82, 49, 222, 234, 61, 67,
+        134, 46, 192, 28, 220, 41, 31, 68
+    ]
+}
+
+fn trustedModuleKind() [16]u8 {
+    [
+        108, 118, 127, 96, 85, 116, 190, 66,
+        147, 11, 228, 215, 109, 178, 114, 15
+    ]
+}
+
+fn loaderVariables() [16]u8 {
+    [
+        130, 176, 103, 74, 76, 10, 207, 65,
+        182, 199, 68, 11, 41, 187, 140, 79
+    ]
+}
+
+fn logVariables() [16]u8 {
+    [
+        29, 94, 28, 106, 142, 91, 47, 76,
+        157, 78, 83, 73, 88, 79, 83, 1
+    ]
+}
+
+fn deviceTreeKind() [16]u8 {
+    [
+        213, 33, 182, 177, 156, 241, 165, 65,
+        131, 11, 217, 21, 44, 105, 170, 224
+    ]
+}

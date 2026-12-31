@@ -1,0 +1,121 @@
+package bootkit
+
+import std.format
+import std.fs
+import texts
+
+fn chipNames(first String, second String) texts.List {
+    var out = texts.NewList()
+    if first != "" {
+        out.Append(first + "")
+    }
+    if second != "" {
+        out.Append(second + "")
+    }
+    out
+}
+
+fn specOf(
+    name String,
+    chips texts.List,
+    low String,
+    high String,
+    optional bool
+) FirmwareSpec {
+    FirmwareSpec {
+        Name = name + ""
+        URL = ""
+        Hash = ""
+        VerityHash = ""
+        HashTreeURL = ""
+        HashTreeHash = ""
+        Version = 1
+        MinVersion = 0
+        Chips = CopyNames(chips)
+        KernelMin = low + ""
+        KernelMax = high + ""
+        OptIn = optional
+        CriticalDevices = texts.NewList()
+    }
+}
+
+fn specAtIndex(index i32) FirmwareSpec {
+    if index == 0 return specOf("wifi", texts.NewList(), "", "", false)
+    if index == 1 return specOf("nv", chipNames("nvidia", ""), "", "", false)
+    if index == 2 {
+        return specOf("nvk", chipNames("nvidia", ""), "6.12", "6.12.99", false)
+    }
+    if index == 3 {
+        return specOf("amdk", chipNames("amd", "1002:73bf"), "7.0", "", false)
+    }
+    if index == 4 return specOf("opt", texts.NewList(), "", "", true)
+    specOf("pci", chipNames("8086:2725", ""), "", "6.18-rc2", false)
+}
+
+fn chipsetAt(index i32) texts.List {
+    if index == 0 return texts.NewList()
+    if index == 1 return chipNames("nvidia", "")
+    if index == 2 return chipNames("amd", "")
+    chipNames("nvidia", "amd")
+}
+
+fn kernelAt(index i32) String {
+    if index == 0 return ""
+    if index == 1 return "6.12.3"
+    if index == 2 return "6.12.100"
+    if index == 3 return "7.3.5"
+    if index == 4 return "6.18-rc1"
+    if index == 5 return "6.18"
+    "SIX-0.1-DEVELOPMENT"
+}
+
+// Builds the same table the reference tool printed: every bundle against
+// every set of chips and every kernel.
+fn hardwareTable() String {
+    var opted = texts.NewList()
+    opted.Append("opt")
+    var out = ""
+    var spec = 0
+    while spec < 6 {
+        const bundle = specAtIndex(spec)
+        var chips = 0
+        while chips < 4 {
+            var kernel = 0
+            while kernel < 7 {
+                const fits = bundle.MatchesHardware(
+                    chipsetAt(chips),
+                    kernelAt(kernel)
+                )
+                out += bundle.Name + " " + format.I32(
+                    chips
+                ) + " \"" + kernelAt(kernel) + "\" " +
+                    format.Bool(
+                    fits
+                ) + " " + format.Bool(
+                    bundle.Wanted(texts.NewList())
+                ) + " " +
+                    format.Bool(bundle.Wanted(opted)) + "\n"
+                kernel += 1
+            }
+            chips += 1
+        }
+        spec += 1
+    }
+    out
+}
+
+test "bundles are matched to chips and kernels as the reference matches them" {
+    const wanted = fs.ReadTextSync(
+        "tests/testdata/hardware.txt",
+        1048576
+    ) else {
+        panic("no reference table")
+    }
+    expect(hardwareTable() == wanted)
+}
+
+test "the owner's optional bundles are read one a line" {
+    const opted = OptedIn("tests/testdata/hardware.txt")
+    expect(opted.Len() > 0)
+    expect(OptedIn("tests/testdata/absent").Len() == 0)
+}

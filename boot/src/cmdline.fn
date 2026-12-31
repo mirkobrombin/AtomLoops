@@ -1,0 +1,87 @@
+package bootkit
+
+import std.fs
+import std.text
+import texts
+
+// The kernel command line.
+struct Cmdline {
+    line String
+
+    // Returns the value of `key=value`, or nothing when key is absent. The
+    // first occurrence wins.
+    fn Value(self, key String) String {
+        const prefix = key + "="
+        const all = texts.Fields(self.line)
+        var index = 0
+        while index < all.Len() {
+            const word = all.At(index)
+            if text.StartsWith(word, prefix) {
+                return text.Copy(
+                    Slice(word, text.ByteLen(prefix), text.ByteLen(word))
+                )
+            }
+            index += 1
+        }
+        ""
+    }
+
+    // Returns the whole line as the kernel gave it.
+    fn Text(self) String {
+        text.Copy(self.line)
+    }
+
+    // Reports whether the bare word, or `word=1`, is on the command line.
+    fn Has(self, wanted String) bool {
+        const enabled = wanted + "=1"
+        const all = texts.Fields(self.line)
+        var index = 0
+        while index < all.Len() {
+            if all.Is(index, wanted) || all.Is(index, enabled) return true
+            index += 1
+        }
+        false
+    }
+}
+
+// Reads /proc/cmdline.
+fn ReadCmdline() Cmdline {
+    const line = fs.ReadTextSync("/proc/cmdline", 65536) else {
+        return Cmdline { line = "" }
+    }
+    Cmdline { line = line }
+}
+
+// Reports whether hash is a sha256 root hash in hex.
+fn ValidRootHash(hash String) bool {
+    if text.ByteLen(hash) != 64 return false
+    var index u64 = 0
+    while index < 64 {
+        if !hexDigit(ByteAt(hash, index)) return false
+        index += 1
+    }
+    true
+}
+
+// Applies the unlock rule: verity may be skipped only when both reads
+// succeeded and report the device unlocked and verity off.
+fn UnlockGrantsNoVerity(
+    lock Option<String>,
+    verity Option<String>
+) bool {
+    match lock {
+        None: false
+        Some(lockState): match verity {
+            None: false
+            Some(verityState): {
+                text.Contains(lockState, "locked=false") &&
+                    text.Contains(verityState, "verity=off")
+            }
+        }
+    }
+}
+
+// Reports whether the typed line is the exact debug shell phrase.
+fn DebugShellConfirmed(line String) bool {
+    trimLineEnd(line) == "OPEN DEBUG SHELL"
+}

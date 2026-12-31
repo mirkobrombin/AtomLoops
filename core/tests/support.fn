@@ -1,0 +1,54 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import texts
+
+fn scratchDirectory() String {
+    const made = gofiles.MakeTemporaryDirectory(
+        temporaryParent(),
+        "atomcore-"
+    ) else reason {
+        panic(reason)
+    }
+    made
+}
+
+fn put(path String, content String, mode u32) void {
+    makeAll(ParentOf(path))
+    const data = bytes.FromText(content)
+    gofiles.WriteFileMode(path, data, mode) else reason {
+        panic(reason)
+    }
+}
+
+fn makeAll(path String) void {
+    gofiles.MakeAll(path, 493) else reason {
+        panic(reason)
+    }
+}
+
+fn erase(path String) void {
+    linux.RemovePath(path) else {
+        panic("not removed")
+    }
+}
+
+fn wordsOf(value String) texts.List {
+    texts.Split(value, 124)
+}
+
+fn failureOf(result Result<void, String>) String {
+    match result {
+        Ok: ""
+        Err(reason): reason + ""
+    }
+}
+
+fn directoryNames(path String) texts.List {
+    const names = gofiles.ReadNames(path) else {
+        panic("no such directory")
+    }
+    names
+}

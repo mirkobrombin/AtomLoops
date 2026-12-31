@@ -1,0 +1,84 @@
+package main
+
+import atomcore
+import linux
+import std.bytes
+import std.text
+import texts
+
+const stub = "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+
+fn littleAt(data bytes.Bytes, start u64, count u64) u64 {
+    var out u64 = 0
+    var index = count
+    while index > 0 {
+        index -= 1
+        const next = data.At(start + index) else {
+            return 0
+        }
+        out = out * 256 + u64.From(next)
+    }
+    out
+}
+
+// Reads the address an EFI program was linked for.
+fn imageBase(program bytes.Bytes) u64 {
+    const header = littleAt(program, 60, 4)
+    littleAt(program, header + 48, 8)
+}
+
+// Names a section to add: its file and where it is loaded.
+fn addSection(
+    &words texts.List,
+    name String,
+    file String,
+    address u64
+) void {
+    const place = texts.FormatUnsigned(address, 16)
+    words.Append("--add-section")
+    words.Append(f"${name}=${file}")
+    words.Append("--change-section-vma")
+    words.Append(f"${name}=0x${place}")
+}
+
+fn joinWithStub(kernel String, line String) Result<void, String> {
+    atomcore.Say("[kernelcache] ukify not found, using systemd-stub")
+    const base = imageBase(atomcore.ReadFile(stub)?)
+    writeText("out/cmdline.txt", line)?
+    var words = texts.NewList()
+    words.Append("objcopy")
+    addSection(&words, ".cmdline", "out/cmdline.txt", base + 0x110000)
+    addSection(&words, ".linux", kernel, base + 0x200000)
+    addSection(&words, ".initrd", initramfs, base + 0x2000000)
+    words.Append(text.Copy(stub))
+    words.Append(text.Copy(kernelcache))
+    run(words)
+}
+
+fn joinWithUkify(kernel String, line String) Result<void, String> {
+    var words = texts.Fields("ukify build")
+    words.Append("--linux=" + kernel)
+    words.Append("--initrd=" + initramfs)
+    words.Append("--cmdline=" + line)
+    words.Append("--output=" + kernelcache)
+    run(words)
+}
+
+fn makeKernelcache() Result<void, String> {
+    demand(initramfs, "run atom-build initramfs")?
+    var kernel = atomcore.EnvironmentWord("ATOM_KERNEL")
+    if kernel == "" {
+        kernel = distributionRoot + "/boot/vmlinuz-6.12.82_1"
+    }
+    demand(kernel, "set ATOM_KERNEL")?
+    const hash = texts.TrimSpace(atomcore.ReadText(rootHashFile)?)
+    const line = f"console=ttyS0 console=tty0 ATOM_ROOT_HASH=${hash} ro"
+    atomcore.Say("[kernelcache] kernel: " + kernel)
+    atomcore.Say("[kernelcache] root hash: " + hash)
+    if linux.FindProgram("ukify") == "" {
+        joinWithStub(kernel, line)?
+    } else {
+        joinWithUkify(kernel, line)?
+    }
+    show("kernelcache", kernelcache)
+}

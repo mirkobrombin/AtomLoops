@@ -1,0 +1,572 @@
+package atomcore
+
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Gives the blocks no neighbour could give.
+contract BlockSource {
+    // Reads a range of the system image from the server.
+    fn Range(
+        &self,
+        offset i64,
+        count i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, String>
+}
+
+// Says how a system image is taken from neighbours.
+struct PeerFetcher {
+    // Limits the neighbours asked at once.
+    Most usize
+    // Limits how long one block may take, in milliseconds.
+    BlockTimeout i64
+}
+
+// Returns the usual way.
+fn NewPeerFetcher() PeerFetcher {
+    PeerFetcher { Most = 3 BlockTimeout = 20_000 }
+}
+
+// Tells where the blocks came from.
+struct PeerHarvest {
+    // Counts the blocks neighbours gave.
+    FromPeers i32
+    // Counts the blocks the server gave.
+    FromServer i32
+    // Lists the neighbours that were given up.
+    Dropped texts.List
+}
+
+const linkClosed = 0
+
+const linkDialing = 1
+
+const linkGreeting = 2
+
+const linkReady = 3
+
+const linkWaiting = 4
+
+// One neighbour that blocks are asked of.
+struct peerLink {
+    place String
+    descriptor i32
+    state i32
+    dropped bool
+    slow i32
+    block u64
+    tried u64
+    deadline i64
+    memory own nativeMemory
+    have usize
+
+    fn drop(&self) void {
+        self.shut()
+    }
+
+    fn shut(&self) void {
+        if self.descriptor >= 0 {
+            linux.CloseDescriptor(self.descriptor)
+        }
+        self.descriptor = -1
+        self.state = linkClosed
+        self.have = 0
+    }
+
+    // Reads what came. Returns -1 when the other side is gone, 0 when
+    // nothing waits.
+    fn receive(&self) isize {
+        const place = self.memory.at(self.have)
+        const room = self.memory.size - self.have
+        var answer isize = 0
+        // SAFETY: the kernel writes at most `room` bytes at `place`.
+        unsafe {
+            answer = syscall("read", self.descriptor, place, room)
+        }
+        if answer > 0 {
+            const more = usize.From(answer) else 0
+            self.have += more
+            return answer
+        }
+        const quiet = answer < 0 &&
+            (kernelError(answer) == 11 || kernelError(answer) == 4)
+        const gone isize = -1
+        const none isize = 0
+        none if quiet else gone
+    }
+
+    fn say(self, words bytes.Bytes) bool {
+        const sent = linux.WriteSome(self.descriptor, words) else {
+            return false
+        }
+        sent == LengthOf(words)
+    }
+
+    // Returns how many bytes the frame at the front has, or 0 while its
+    // head is not here yet.
+    fn frameSize(self) usize {
+        if self.have < 5 return 0
+        const head = self.memory.copied(0, 5)
+        5 + usize.From(bigAt(head, 1, 4))
+    }
+}
+
+struct wantedBlock {
+    index u64
+    // Marks the neighbours that failed to give it, one bit each.
+    tried u64
+}
+
+fn bitOf(link usize) u64 {
+    var bit u64 = 1
+    for _ in 0..link {
+        bit = bit * 2
+    }
+    bit
+}
+
+struct harvest {
+    release String
+    size u64
+    hashes texts.List
+    file i32
+    path String
+    patience i64
+    links array.Array<own peerLink>
+    returned array.Array<wantedBlock>
+    next u64
+    count u64
+    done u64
+    poller own linux.Poller
+    result PeerHarvest
+
+    fn hashOf(self, index u64) String {
+        const at = i32.From(index) else 0
+        text.Copy(self.hashes.At(at))
+    }
+
+    fn giveUp(&self, link usize) void {
+        self.close(link)
+        if self.links[link].dropped return
+        self.links[link].dropped = true
+        self.result.Dropped.Append(text.Copy(self.links[link].place))
+    }
+
+    fn close(&self, link usize) void {
+        const descriptor = self.links[link].descriptor
+        if descriptor >= 0 {
+            match self.poller.Forget(descriptor) {
+                Ok: {}
+                // Closing the descriptor ends the watch as well.
+                Err(_): {}
+            }
+        }
+        self.links[link].shut()
+    }
+
+    // Takes note that a neighbour did not give its block.
+    fn failed(&self, link usize, refused bool) void {
+        self.returned.Push(wantedBlock {
+            index = self.links[link].block
+            tried = self.triedBy(link)
+        })
+        self.close(link)
+        self.links[link].slow += 1
+        if refused || self.links[link].slow >= 2 {
+            self.giveUp(link)
+        }
+    }
+
+    fn triedBy(self, link usize) u64 {
+        self.links[link].tried | bitOf(link)
+    }
+
+    // Tells whether some neighbour can still be asked for a block.
+    fn hopeful(self, block wantedBlock) bool {
+        for link in 0..self.links.Len() {
+            if self.links[link].dropped continue
+            if (block.tried & bitOf(link)) == 0 return true
+        }
+        false
+    }
+
+    // Chooses the next block for a neighbour.
+    fn choose(&self, link usize) Option<wantedBlock> {
+        for index in 0..self.returned.Len() {
+            const block = self.returned[index]
+            if (block.tried & bitOf(link)) != 0 continue
+            return .Some(self.returned.Remove(index))
+        }
+        if self.next >= self.count return .None
+        self.next += 1
+        .Some(wantedBlock { index = self.next - 1 tried = 0 })
+    }
+
+    // Gives every neighbour without work a block to bring.
+    fn employ(&self) void {
+        for link in 0..self.links.Len() {
+            if self.links[link].dropped continue
+            const state = self.links[link].state
+            if state != linkClosed && state != linkReady continue
+            const block = self.choose(link) else {
+                continue
+            }
+            self.links[link].block = block.index
+            self.links[link].tried = block.tried
+            self.links[link].deadline = milliseconds() + self.patience
+            if state == linkClosed {
+                self.dial(link)
+            } else {
+                self.ask(link)
+            }
+        }
+    }
+
+    fn dial(&self, link usize) void {
+        const place = text.Copy(self.links[link].place)
+        const descriptor = linux.ConnectInternet(place) else {
+            self.failed(link, false)
+            return
+        }
+        self.links[link].descriptor = descriptor
+        self.links[link].state = linkDialing
+        const token = u64.From(link)
+        watched(self.poller, descriptor, token) else {
+            self.failed(link, false)
+            return
+        }
+        self.poller.WatchWritable(descriptor, token, true) else {
+            self.failed(link, false)
+            return
+        }
+    }
+
+    fn greet(&self, link usize) void {
+        const descriptor = self.links[link].descriptor
+        linux.ConnectOutcome(descriptor) else {
+            self.failed(link, false)
+            return
+        }
+        const token = u64.From(link)
+        self.poller.WatchWritable(descriptor, token, false) else {
+            self.failed(link, false)
+            return
+        }
+        self.links[link].state = linkGreeting
+        if !self.links[link].say(helloFrame(self.release)) {
+            self.failed(link, false)
+        }
+    }
+
+    fn ask(&self, link usize) void {
+        self.links[link].state = linkWaiting
+        self.links[link].have = 0
+        if !self.links[link].say(blockFrame(self.links[link].block)) {
+            self.failed(link, false)
+        }
+    }
+
+    // Reads what a neighbour sent.
+    fn hear(&self, link usize) Result<void, String> {
+        const state = self.links[link].state
+        if state == linkDialing {
+            self.greet(link)
+            return .Ok
+        }
+        const none isize = 0
+        if self.links[link].receive() < none {
+            if state == linkReady {
+                self.close(link)
+            } else {
+                self.failed(link, false)
+            }
+            return .Ok
+        }
+        const size = self.links[link].frameSize()
+        const limit = self.links[link].memory.size
+        if size > limit || state == linkReady {
+            self.failed(link, false)
+            return .Ok
+        }
+        if size == 0 || self.links[link].have < size return .Ok
+        const kind = u64.From(self.links[link].memory.byte(0))
+        if state == linkGreeting {
+            if kind != peerAccept {
+                self.failed(link, true)
+                return .Ok
+            }
+            self.ask(link)
+            return .Ok
+        }
+        self.accept(link, kind, size)
+    }
+
+    // Checks a block and writes it to its place.
+    fn accept(
+        &self,
+        link usize,
+        kind u64,
+        size usize
+    ) Result<void, String> {
+        const index = self.links[link].block
+        const named = if size >= 9 {
+            bigAt(self.links[link].memory.copied(5, 4), 0, 4)
+        } else {
+            self.count
+        }
+        if kind != peerData || named != index {
+            self.failed(link, kind == peerRefuse)
+            return .Ok
+        }
+        const data = self.links[link].memory.copied(9, size - 9)
+        if HexSum(data) != self.hashOf(index) {
+            self.returned.Push(wantedBlock {
+                index
+                tried = self.triedBy(link)
+            })
+            self.giveUp(link)
+            return .Ok
+        }
+        const place = self.links[link].memory.at(9)
+        putAt(self.file, index * self.size, place, size - 9) else error {
+            return .Err(gofiles.PathFailure("write", self.path, error))
+        }
+        self.links[link].state = linkReady
+        self.links[link].have = 0
+        self.done += 1
+        self.result.FromPeers += 1
+        .Ok
+    }
+
+    // Asks the server for one block that no neighbour can give.
+    fn rescue(
+        &self,
+        &source BlockSource,
+        &watch Watch
+    ) Result<bool, String> {
+        const index = self.orphan() else {
+            return .Ok(false)
+        }
+        const offset = i64.From(index * self.size) else 0
+        const count = i64.From(self.size) else 0
+        const data = source.Range(offset, count, &watch)?
+        if HexSum(data) != self.hashOf(index) {
+            return .Err(
+                "peers: the server sent a block that does not match the " +
+                f"release (block ${index})"
+            )
+        }
+        writeAt(self.file, index * self.size, data) else error {
+            return .Err(gofiles.PathFailure("write", self.path, error))
+        }
+        self.done += 1
+        self.result.FromServer += 1
+        .Ok(true)
+    }
+
+    fn orphan(&self) Option<u64> {
+        for index in 0..self.returned.Len() {
+            const block = self.returned[index]
+            if self.hopeful(block) continue
+            return .Some(self.returned.Remove(index).index)
+        }
+        const fresh = wantedBlock { index = self.next tried = 0 }
+        if self.next >= self.count || self.hopeful(fresh) return .None
+        self.next += 1
+        .Some(fresh.index)
+    }
+
+    fn expire(&self) void {
+        const now = milliseconds()
+        for link in 0..self.links.Len() {
+            const state = self.links[link].state
+            if state == linkClosed || state == linkReady continue
+            if now > self.links[link].deadline {
+                self.failed(link, false)
+            }
+        }
+    }
+
+    // Handles what neighbours sent, waiting for it when there is nothing
+    // else to do.
+    fn listen(&self, limit i64) Result<void, String> {
+        var pause = limit
+        for _ in 0..64 {
+            const ready = self.poller.Wait(pause) else {
+                return .Ok
+            }
+            if ready.TimedOut return .Ok
+            pause = 0
+            self.hear(usize.From(ready.Token))?
+        }
+        .Ok
+    }
+
+    fn run(
+        &self,
+        &source BlockSource,
+        &watch Watch
+    ) Result<void, String> {
+        while self.done < self.count {
+            if watch.Stopped() return .Err(stoppedWords)
+            self.employ()
+            const rescued = self.rescue(&source, &watch)?
+            if self.done >= self.count return .Ok
+            self.listen(0 if rescued else 200)?
+            self.expire()
+        }
+        .Ok
+    }
+}
+
+// Writes memory at a place of a file.
+fn putAt(
+    descriptor i32,
+    offset u64,
+    address *u8,
+    count usize
+) Result<void, linux.Error> {
+    var written isize = 0
+    // SAFETY: the caller owns `count` bytes at the address.
+    unsafe {
+        written = syscall("pwrite64", descriptor, address, count, offset)
+    }
+    if written < 0 return .Err(.Other(kernelError(written)))
+    const whole = isize.From(count) else 0
+    if written != whole return .Err(.Other(5))
+    .Ok
+}
+
+// Puts a list in an order nobody can guess, and keeps its first ones.
+fn drawn(places texts.List, most usize) texts.List {
+    var left = places.Copy()
+    var out = texts.NewList()
+    for _ in 0..most {
+        if left.Len() == 0 break
+        const count = u64.From(left.Len()) else 1
+        const place = i32.From(anyBelow(count)) else 0
+        out.Append(text.Copy(left.At(place)))
+        left = left.WithoutAt(place)
+    }
+    out
+}
+
+// Draws a number below a limit.
+fn anyBelow(limit u64) u64 {
+    const drawn = linux.RandomBytes(6) else {
+        return 0
+    }
+    littleAt(drawn, 0, 6) % limit
+}
+
+methods PeerFetcher {
+    // Takes the blocks of a system image from neighbours into a file, and
+    // from the server when none of them can give one.
+    fn Fetch(
+        self,
+        release String,
+        plan BlockPlan,
+        places texts.List,
+        path String,
+        &source BlockSource,
+        &watch Watch
+    ) Result<PeerHarvest, String> {
+        const poller = linux.NewPoller() else error {
+            return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+        }
+        const size = u64.From(plan.Size) else 0
+        const count = u64.From(plan.Hashes.Len()) else 0
+        const file = openWhole(path)?
+        var links = array.New<own peerLink>()
+        const chosen = drawn(places, self.Most)
+        for index in 0..chosen.Len() {
+            links.Push(own peerLink {
+                place = text.Copy(chosen.At(index))
+                descriptor = -1
+                state = linkClosed
+                dropped = false
+                slow = 0
+                block = 0
+                tried = 0
+                deadline = 0
+                memory = memoryOf(usize.From(size + 9))
+                have = 0
+            })
+        }
+        var work = harvest {
+            release = text.Copy(release)
+            size
+            hashes = plan.Hashes.Copy()
+            file = file.descriptor
+            path = text.Copy(path)
+            patience = self.BlockTimeout
+            links
+            returned = array.New<wantedBlock>()
+            next = 0
+            count
+            done = 0
+            poller
+            result = PeerHarvest {
+                FromPeers = 0
+                FromServer = 0
+                Dropped = texts.NewList()
+            }
+        }
+        work.run(&source, &watch)?
+        .Ok(PeerHarvest {
+            FromPeers = work.result.FromPeers
+            FromServer = work.result.FromServer
+            Dropped = work.result.Dropped.Copy()
+        })
+    }
+}
+
+// Asks a neighbour for the newest release it has.
+fn AskPeerRelease(place String, limit i64) Result<Proof, String> {
+    const deadline = milliseconds() + limit
+    var watch = Unwatched { Idle = true }
+    const host = hostOf(place)
+    const port = f"${portOf(place)}"
+    const descriptor = dial(host, port, deadline, &watch)?
+    const connection = own openFile { descriptor }
+    linux.WriteAll(connection.descriptor, helloFrame("")) else error {
+        return .Err("write: " + linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    const memory = memoryOf(usize.From(maxPeerRelease + 5))
+    var link = own peerLink {
+        place = ""
+        descriptor = -1
+        state = linkGreeting
+        dropped = false
+        slow = 0
+        block = 0
+        tried = 0
+        deadline
+        memory
+        have = 0
+    }
+    waitOnSocket(connection.descriptor)?
+    link.descriptor = connection.descriptor
+    const answer = wholeFrame(&link)
+    // The connection closes it.
+    link.descriptor = -1
+    answer
+}
+
+fn wholeFrame(&link peerLink) Result<Proof, String> {
+    const none isize = 0
+    while milliseconds() < link.deadline {
+        if link.receive() < none return .Err("unexpected EOF")
+        const size = link.frameSize()
+        if size > link.memory.size return .Err(badPeerFrame)
+        if size == 0 || link.have < size continue
+        const kind = u64.From(link.memory.byte(0))
+        if kind != peerRelease return .Err(peerRefused)
+        return DecodeProof(link.memory.copied(5, size - 5))
+    }
+    .Err("no data arrived in time")
+}

@@ -7,10 +7,10 @@ Thanks for your interest in contributing!
 ```bash
 git clone https://github.com/mirkobrombin/AtomLoops
 cd atomloops
-go build ./...
-go test ./...
-# the UEFI loader (needs zig 0.16):
-cd loader && sh build.sh
+foundationc test core          # any library or program, by directory
+foundationc lint core
+foundationc build atom-build -o out/atom-build
+out/atom-build loader x86_64   # the UEFI loader (needs clang and lld)
 ```
 
 ## Guidelines

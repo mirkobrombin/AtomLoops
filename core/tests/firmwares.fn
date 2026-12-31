@@ -1,0 +1,507 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+// A signed manifest with its proof, and the key that vouches for it.
+struct anchor {
+    proof Proof
+    root own bytes.Bytes
+}
+
+fn signedAnchor(letter String, withFirmware bool) anchor {
+    const root = keyFrom("root " + letter)
+    const signer = keyFrom("signer " + letter)
+    const cert = certFor(signer, "2099-01-01T00:00:00Z")
+    var release = NewManifest()
+    release.Version = "v2"
+    release.MinVersion = "v1"
+    release.RootFSURL = "http://x/r"
+    release.RootFSHash = "aa"
+    release.KernelcacheURL = "http://x/k"
+    release.KernelcacheHash = "bb"
+    if withFirmware {
+        release.Firmware.URL = "http://x/fw"
+        release.Firmware.Hash = "cc"
+        release.Firmware.VerityHash = "feedface00112233"
+        release.Firmware.HashTreeURL = "http://x/fw.hash"
+        release.Firmware.HashTreeHash = "dd"
+        release.Firmware.Version = 5
+    }
+    const written = release.Encode() else reason {
+        panic(reason)
+    }
+    anchor {
+        proof = Proof {
+            Manifest = bytes.FromText(written)
+            Signature = signedBy(signer, written)
+            Cert = bytes.FromText(cert)
+            CertSignature = signedBy(root, cert)
+        }
+        root = CopyOf(root.Public)
+    }
+}
+
+fn keep(place String, slot String, from anchor) void {
+    WriteFirmwareAnchor(place, slot, from.proof) else reason {
+        panic(reason)
+    }
+}
+
+fn bundleKept(place String, from anchor) Result<FirmwareBundleSpec, String> {
+    VerifiedFirmwareBundle(
+        place,
+        "active",
+        from.root,
+        testNow,
+        "default",
+        "x86_64"
+    )
+}
+
+fn vouchedBy(place String, from anchor) bool {
+    match bundleKept(place, from) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+test "the anchor of a firmware bundle proves its image" {
+    const place = scratchDirectory()
+    const from = signedAnchor("a", true)
+    keep(place, "active", from)
+    const bundle = bundleKept(place, from) else reason {
+        panic(reason)
+    }
+    expect(bundle.VerityHash == "feedface00112233")
+    expect(bundle.Version == 5)
+    expect(!vouchedBy(place, signedAnchor("b", true)))
+}
+
+test "a changed, empty or missing anchor proves nothing" {
+    const place = scratchDirectory()
+    const from = signedAnchor("a", true)
+    expect(!vouchedBy(place, from))
+    keep(place, "active", from)
+    const path = slotPath(place, anchorNames().At(0), "active")
+    put(path, contentAt(path) + " ", 420)
+    expect(!vouchedBy(place, from))
+    const without = signedAnchor("a", false)
+    keep(place, "active", without)
+    expect(!vouchedBy(place, without))
+}
+
+test "an anchor is put in use and taken back" {
+    const place = scratchDirectory()
+    const old = signedAnchor("old", true)
+    const fresh = signedAnchor("new", true)
+    keep(place, "active", old)
+    keep(place, "next", fresh)
+    expect(failureOf(ActivateFirmwareAnchor(place)) == "")
+    expect(vouchedBy(place, fresh))
+    expect(!vouchedBy(place, old))
+    expect(failureOf(RollbackFirmwareAnchor(place)) == "")
+    expect(vouchedBy(place, old))
+}
+
+test "a firmware image goes in use and back with its anchor" {
+    const place = scratchDirectory()
+    const old = signedAnchor("old", true)
+    const fresh = signedAnchor("new", true)
+    put(JoinPath(place, "firmware-active.img"), "OLD-IMG", 420)
+    put(JoinPath(place, "firmware-active.hash"), "OLD-HASH", 420)
+    keep(place, "active", old)
+    put(JoinPath(place, "firmware-next.img"), "NEW-IMG", 420)
+    put(JoinPath(place, "firmware-next.hash"), "NEW-HASH", 420)
+    keep(place, "next", fresh)
+    expect(failureOf(ActivateFirmwareSlot(place)) == "")
+    const image = JoinPath(place, "firmware-active.img")
+    expect(contentAt(image) == "NEW-IMG")
+    expect(contentAt(image + ".bak") == "OLD-IMG")
+    expect(vouchedBy(place, fresh))
+    expect(!vouchedBy(place, old))
+    expect(failureOf(RollbackFirmwareSlot(place)) == "")
+    expect(contentAt(image) == "OLD-IMG")
+    expect(vouchedBy(place, old))
+}
+
+test "nothing goes in use without a staged image" {
+    expect(failureOf(ActivateFirmwareSlot(scratchDirectory())) != "")
+}
+
+test "the slot goes before the ending of a file name" {
+    const image = slotPath("/d", "firmware|.img", "next")
+    expect(image == "/d/firmware-next.img")
+    const tree = slotPath("/d", "firmware|.hash", "next")
+    expect(tree == "/d/firmware-next.hash")
+}
+
+// Makes a computer that tries version 5 of a bundle, in use already.
+fn tryingBundle(threshold i64) bench {
+    const it = benchRunning("v1")
+    var record = it.record()
+    var bundle = record.Firmware.Named("default")
+    bundle.StableThreshold = threshold
+    record.Firmware.Put($bundle)
+    expect(record.DeployFirmware("default", 5, "feedface00112233"))
+    saved(record, it.wal)
+    const place = JoinPath(it.dirs.Firmware, "default")
+    put(JoinPath(place, "firmware-active.img"), "NEW-IMG", 420)
+    put(JoinPath(place, "firmware-active.img.bak"), "OLD-IMG", 420)
+    put(JoinPath(place, "firmware-active.hash"), "NEW-HASH", 420)
+    put(JoinPath(place, "firmware-active.hash.bak"), "OLD-HASH", 420)
+    keep(place, "active", signedAnchor("a", true))
+    const names = slotNames("active")
+    for index in 0..names.Len() {
+        put(JoinPath(place, names.At(index) + ".bak"), "OLD-ANCHOR", 420)
+    }
+    it
+}
+
+fn activeImage(it bench) String {
+    contentAt(JoinPath(it.dirs.Firmware, "default/firmware-active.img"))
+}
+
+fn backupGone(it bench) bool {
+    Missing(JoinPath(it.dirs.Firmware, "default/firmware-active.img.bak"))
+}
+
+test "a bundle that does not work goes back" {
+    const it = tryingBundle(2)
+    const said = FirmwareBootConfirm(
+        it.wal,
+        it.dirs,
+        "default",
+        false,
+        testNow
+    )
+    discard saidOf(said)
+    expect(activeImage(it) == "OLD-IMG")
+    expect(!it.record().HasPendingFirmware("default"))
+}
+
+test "a bundle that works stays, without its backup" {
+    const it = tryingBundle(1)
+    const said = FirmwareBootConfirm(
+        it.wal,
+        it.dirs,
+        "default",
+        true,
+        testNow
+    )
+    discard saidOf(said)
+    expect(activeImage(it) == "NEW-IMG")
+    expect(backupGone(it))
+}
+
+test "no bundle on trial needs no confirmation" {
+    const it = benchRunning("v1")
+    makeAll(it.dirs.Firmware)
+    const said = FirmwareBootConfirmAll(it.wal, it.dirs, true, testNow)
+    expect(saidOf(said) == "no firmware candidate in flight")
+}
+
+test "only erofs mounts count as firmware" {
+    const path = JoinPath(scratchDirectory(), "mounts")
+    put(
+        path,
+        "/dev/loop3 /var/.fw-default erofs ro,relatime 0 0\n" +
+        "tmpfs /var/.fw-other tmpfs rw 0 0\nshort line\n",
+        420
+    )
+    const mounted = MountedErofs(path) else reason {
+        panic(reason)
+    }
+    expect(mounted.Len() == 1)
+    expect(mounted.Contains("/var/.fw-default"))
+}
+
+fn probed(it bench, line String) ProbeReport {
+    const mounts = it.path("mounts")
+    put(mounts, line, 420)
+    const report = FirmwareProbeConfirm(
+        it.wal,
+        it.dirs,
+        mounts,
+        FirmwareMountPrefix,
+        testNow
+    ) else reason {
+        panic(reason)
+    }
+    report
+}
+
+test "a mounted bundle proves itself" {
+    const it = tryingBundle(1)
+    discard probed(it, "/dev/loop3 /var/.fw-default erofs ro 0 0\n")
+    expect(!it.record().HasPendingFirmware("default"))
+    expect(backupGone(it))
+    expect(activeImage(it) == "NEW-IMG")
+}
+
+test "a bundle that is not mounted goes back" {
+    const it = tryingBundle(1)
+    discard probed(it, "tmpfs /var/.fw-default tmpfs rw 0 0\n")
+    expect(activeImage(it) == "OLD-IMG")
+}
+
+test "a computer without bundles has nothing to prove" {
+    const it = emptyBench()
+    const report = FirmwareProbeConfirm(
+        it.path("missing.json"),
+        it.dirs,
+        "/nonexistent",
+        FirmwareMountPrefix,
+        testNow
+    ) else reason {
+        panic(reason)
+    }
+    expect(report.Text == "no firmware bundles")
+    expect(report.Failure == "")
+}
+
+test "the status shows the firmware on trial" {
+    const it = tryingBundle(2)
+    const words = saidOf(DeploymentStatus(it.wal))
+    expect(text.Contains(words, "firmware[default]"))
+    expect(text.Contains(words, "pending v5"))
+}
+
+fn firmwareFeed(optional bool) own feed {
+    var from = openFeed()
+    if optional {
+        var bundle = from.bundle("extra")
+        bundle.OptIn = true
+        from.release.FirmwareBundles.Push($bundle)
+    } else {
+        from.release.Firmware = from.bundle("")
+    }
+    from.publish()
+    from
+}
+
+test "a release brings its firmware along" {
+    const from = firmwareFeed(false)
+    const it = benchRunning("v1")
+    expect(text.Contains(saidOf(it.stage(from)), "default v5"))
+    const place = JoinPath(it.dirs.Firmware, "default")
+    expect(Present(JoinPath(place, "firmware-active.img")))
+    const bundle = VerifiedFirmwareBundle(
+        place,
+        "active",
+        from.root.Public,
+        testNow,
+        "default",
+        "x86_64"
+    ) else reason {
+        panic(reason)
+    }
+    expect(bundle.VerityHash == "abcdef0123456789")
+    expect(bundle.Version == 5)
+    const record = it.record()
+    expect(record.HasPendingFirmware("default"))
+    expect(record.Firmware.Named("default").PendingVersion == 5)
+    expect(record.RootFS.Pending == "v2")
+}
+
+test "firmware already installed is not staged again" {
+    const from = firmwareFeed(false)
+    const it = benchRunning("v1")
+    var record = it.record()
+    var bundle = record.Firmware.Named("default")
+    bundle.CurrentVersion = 5
+    bundle.MinVersion = 5
+    record.Firmware.Put($bundle)
+    saved(record, it.wal)
+    expect(!text.Contains(saidOf(it.stage(from)), "default v5"))
+    const place = JoinPath(it.dirs.Firmware, "default")
+    expect(Missing(JoinPath(place, "firmware-next.img")))
+    const after = it.record()
+    expect(!after.HasPendingFirmware("default"))
+    expect(after.RootFS.Pending == "v2")
+}
+
+test "optional firmware is chosen by name" {
+    const path = JoinPath(scratchDirectory(), "atom/firmware-optin")
+    expect(OptedIn(path).Len() == 0)
+    expect(failureOf(SetOptIn(path, "b", true)) == "")
+    expect(failureOf(SetOptIn(path, "a", true)) == "")
+    expect(failureOf(SetOptIn(path, "b", true)) == "")
+    expect(contentAt(path) == "a\nb\n")
+    expect(failureOf(SetOptIn(path, "a", false)) == "")
+    const left = OptedIn(path)
+    expect(left.Len() == 1)
+    expect(left.Contains("b"))
+    const bad = wordsOf("|x/y|x\ny")
+    for index in 0..bad.Len() {
+        expect(failureOf(SetOptIn(path, bad.At(index), true)) != "")
+    }
+}
+
+test "optional firmware is wanted only when chosen" {
+    const asked = wordsOf("chosen")
+    expect(NewFirmwareBundle("base").Wanted(asked))
+    var chosen = NewFirmwareBundle("chosen")
+    chosen.OptIn = true
+    expect(chosen.Wanted(asked))
+    var other = NewFirmwareBundle("other")
+    other.OptIn = true
+    expect(!other.Wanted(asked))
+}
+
+test "an optional bundle nobody chose is left out" {
+    const from = firmwareFeed(true)
+    const it = benchRunning("v1")
+    discard saidOf(it.stage(from))
+    expect(Missing(JoinPath(it.dirs.Firmware, "extra")))
+    expect(!it.record().Firmware.Has("extra"))
+}
+
+fn bundleStaged(it bench, from feed, name String) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.StageFirmwareBundle(it.errand(from), name, &watch)
+}
+
+test "a chosen bundle is staged and removed on its own" {
+    const from = firmwareFeed(true)
+    const it = benchRunning("v1")
+    discard refusalOf(bundleStaged(it, from, "missing"))
+    expect(failureOf(SetOptIn(it.machine.OptIn, "extra", true)) == "")
+    discard saidOf(bundleStaged(it, from, "extra"))
+    expect(it.record().HasPendingFirmware("extra"))
+    const place = JoinPath(it.dirs.Firmware, "extra")
+    expect(Present(place))
+    expect(failureOf(RemoveFirmwareBundle(it.wal, it.dirs, "extra")) == "")
+    expect(!it.record().Firmware.Has("extra"))
+    expect(Missing(place))
+    const bad = wordsOf("|..|a/b")
+    for index in 0..bad.Len() {
+        const outcome = RemoveFirmwareBundle(it.wal, it.dirs, bad.At(index))
+        expect(failureOf(outcome) != "")
+    }
+}
+
+test "the optional bundles of a release are offered" {
+    var record = NewDeployment("dev-1", "v1", testNow)
+    var state = record.Firmware.Named("chosen")
+    state.CurrentVersion = 2
+    state.PendingVersion = 3
+    record.Firmware.Put($state)
+    var release = NewManifest()
+    release.FirmwareBundles.Push(NewFirmwareBundle("base"))
+    var chosen = NewFirmwareBundle("chosen")
+    chosen.Version = 3
+    chosen.OptIn = true
+    chosen.KernelMin = "7.0"
+    chosen.KernelMax = "7.0"
+    release.FirmwareBundles.Push($chosen)
+    var offered = NewFirmwareBundle("offered")
+    offered.Version = 4
+    offered.OptIn = true
+    release.FirmwareBundles.Push($offered)
+    var elsewhere = NewFirmwareBundle("elsewhere")
+    elsewhere.OptIn = true
+    elsewhere.Chips = wordsOf("amd")
+    release.FirmwareBundles.Push($elsewhere)
+    const offers = optInOffers(
+        release,
+        record,
+        texts.NewList(),
+        "7.1",
+        wordsOf("chosen")
+    )
+    expect(offers.Len() == 2)
+    expect(offers[0].Name == "chosen")
+    expect(offers[0].Version == 3)
+    expect(offers[0].Chosen)
+    expect(offers[0].InstalledVersion == 2)
+    expect(offers[0].Pending)
+    expect(!offers[0].FitsKernel)
+    expect(offers[1].Name == "offered")
+    expect(offers[1].Version == 4)
+    expect(!offers[1].Chosen)
+    expect(!offers[1].Pending)
+    expect(offers[1].FitsKernel)
+}
+
+fn chipFor(class String, vendor String) String {
+    const place = scratchDirectory()
+    const device = JoinPath(place, "bus/pci/devices/0000:01:00.0")
+    put(JoinPath(device, "class"), class + "\n", 420)
+    put(JoinPath(device, "vendor"), vendor + "\n", 420)
+    const found = DetectGPUChips(place)
+    if found.Len() == 0 return ""
+    text.Copy(found.At(0))
+}
+
+test "graphics chips are recognised" {
+    expect(chipFor("0x030000", "0x10de") == "nvidia")
+    expect(chipFor("0x030000", "0x1002") == "amd")
+    expect(chipFor("0x030000", "0x8086") == "")
+    expect(chipFor("0x040300", "0x10de") == "")
+}
+
+fn driver(name String, chip String, kernel String) FirmwareBundleSpec {
+    var out = NewFirmwareBundle(name)
+    if chip != "" {
+        out.Chips = wordsOf(chip)
+    }
+    out.KernelMin = text.Copy(kernel)
+    out.KernelMax = text.Copy(kernel)
+    out
+}
+
+test "a bundle fits a chip and a kernel" {
+    const nvidia = driver("nvidia", "nvidia", "7.1.3")
+    expect(nvidia.MatchesHardware(wordsOf("nvidia"), "7.1.3"))
+    expect(!nvidia.MatchesHardware(wordsOf("nvidia"), "6.19.14"))
+    expect(!nvidia.MatchesHardware(wordsOf("amd"), "7.1.3"))
+    expect(!nvidia.MatchesHardware(texts.NewList(), "7.1.3"))
+    const amd = driver("amdgpu", "amd", "")
+    expect(amd.MatchesHardware(wordsOf("amd"), "7.1.3"))
+    const any = driver("any", "", "")
+    expect(any.MatchesHardware(texts.NewList(), "7.1.3"))
+}
+
+fn gated(kernel String, bundle FirmwareBundleSpec, chip String) bool {
+    const it = emptyBench()
+    var release = NewManifest()
+    release.KernelRelease = text.Copy(kernel)
+    release.FirmwareBundles.Push(bundle.Clone())
+    const outcome = release.CoupledKernelCheck(it.machine, wordsOf(chip))
+    failureOf(outcome) != ""
+}
+
+test "a new kernel waits for the driver of the graphics chip" {
+    const old = driver("nvidia", "nvidia", "1.0.0")
+    expect(!gated("", old, "nvidia"))
+    const fitting = driver("nvidia", "nvidia", "9.9.9-target")
+    expect(!gated("9.9.9-target", fitting, "nvidia"))
+    expect(gated("9.9.9-target", old, "nvidia"))
+    expect(!gated("9.9.9-target", old, "amd"))
+    expect(!gated("9.9.9-target", driver("amdgpu", "amd", ""), "nvidia"))
+    expect(!gated("7.3.5", old, "nvidia"))
+}
+
+test "an optional driver holds the kernel back only when chosen" {
+    const it = emptyBench()
+    var release = NewManifest()
+    release.KernelRelease = "99.0"
+    var bundle = driver("drv", "amd", "1.0")
+    bundle.OptIn = true
+    release.FirmwareBundles.Push($bundle)
+    const free = release.CoupledKernelCheck(it.machine, wordsOf("amd"))
+    expect(failureOf(free) == "")
+    expect(failureOf(SetOptIn(it.machine.OptIn, "drv", true)) == "")
+    const held = release.CoupledKernelCheck(it.machine, wordsOf("amd"))
+    expect(failureOf(held) != "")
+}
+
+test "kernel versions compare by number" {
+    expect(compareKernels("7.1.3", "7.1.3") == 0)
+    expect(compareKernels("7.1.3", "7.1.2") == 1)
+    expect(compareKernels("6.19.14", "7.1.3") == -1)
+    expect(compareKernels("7.1.10", "7.1.3") == 1)
+}

@@ -1,0 +1,165 @@
+package loader
+
+// Shows a line. The screen stays silent unless something is wrong, so that the
+// picture painted at the start remains.
+fn show(m machine, value String) void {
+    var wide [256]u16 = [0; 256]
+    discard widen(&wide, 0, value)
+    printWide(m, &wide)
+}
+
+fn printWide(m machine, &wide [u16]) void {
+    // SAFETY: the text ends with a zero and lives through the call.
+    unsafe {
+        const output = pointerCast<*textOutput>((*m.system).output)
+        if isNull(output) return
+        const write = (*output).print
+        discard write(output, wide.pointer)
+    }
+}
+
+// Records a step of this start, and shows it when asked to.
+fn note(&m machine, value String) void {
+    const end = putText(m.trace, m.traced, value)
+    m.traced = end if end < m.trace.size else m.trace.size
+    if m.verbose {
+        show(m, value)
+    }
+}
+
+// Shows every step recorded so far, for machines without a serial port.
+fn showTrace(&m machine) void {
+    show(m, "\r\n--- loader debug log ---\r\n")
+    var at usize = 0
+    while at < m.traced {
+        var wide [201]u16 = [0; 201]
+        var index usize = 0
+        while index < 200 && at < m.traced {
+            wide[index] = u16.From(byteAt(m.trace, at))
+            index += 1
+            at += 1
+        }
+        printWide(m, &wide)
+    }
+    show(m, "\r\n--- end log (booting) ---\r\n")
+}
+
+// Clears the screen and puts the cursor near its centre.
+fn centerCursor(m machine) void {
+    // SAFETY: the console is a live table of the firmware.
+    unsafe {
+        const output = pointerCast<*textOutput>((*m.system).output)
+        if isNull(output) return
+        const clean = (*output).clear
+        discard clean(output)
+        const current = usize.From(*((*output).mode + 1)) else {
+            return
+        }
+        var columns usize = 0
+        var rows usize = 0
+        const query = (*output).queryMode
+        const wide = addressOf(columns)
+        if !success(query(output, current, wide, addressOf(rows))) return
+        const place = (*output).setCursor
+        const column = (columns - 24) / 2 if columns > 24 else 0
+        discard place(output, column, rows / 2 if rows > 2 else 0)
+    }
+}
+
+// A key as the firmware reports it.
+struct stroke {
+    present bool
+    letter u64
+    held u64
+}
+
+fn noStroke() stroke {
+    stroke { present = false letter = 0 held = 0 }
+}
+
+// Reads a waiting key from the console, or from the keyboard that also tells
+// which modifiers are held.
+fn strokeOf(source *void) stroke {
+    if isNull(source) return noStroke()
+    var data [16]u8 = [0; 16]
+    // SAFETY: both kinds of keyboard start with reset and read, and the
+    // longer record takes twelve bytes.
+    unsafe {
+        const input = pointerCast<*textInput>(source)
+        const read = (*input).read
+        const place = addressOf(data[0])
+        if !success(read(input, place)) return noStroke()
+    }
+    const key = regionOf(&data)
+    stroke {
+        present = true
+        letter = little(key, 2, 2)
+        held = little(key, 4, 4)
+    }
+}
+
+fn plainKeyboard(m machine) *void {
+    var input = noHandle()
+    // SAFETY: the system table is live.
+    unsafe {
+        input = (*m.system).input
+    }
+    input
+}
+
+// Reports whether Ctrl, Shift and D are held together.
+fn asksForTrace(key stroke) bool {
+    const valid = key.held >> 31 == 1
+    const shift = (key.held & 3) != 0
+    const control = (key.held & 12) != 0
+    const letter = key.letter == 100 || key.letter == 68 || key.letter == 4
+    valid && shift && control && letter
+}
+
+// Waits for a key until the timer ends. The firmware keeps the keys pressed
+// before this call. Any key opens the chooser, except the one that shows the
+// recorded steps.
+fn keyPressed(&m machine, timer *void) bool {
+    const plain = plainKeyboard(m)
+    if isNull(plain) return false
+    const full = located(m, keyboardKind())
+    const missing = isNull(full)
+    const source = plain if missing else full
+    var waited = 0
+    while waited < 2000 {
+        const key = strokeOf(source)
+        if key.present {
+            if !asksForTrace(key) return true
+            m.verbose = true
+            showTrace(&m)
+        }
+        if elapsed(m, timer) return false
+        pause(m, 10000)
+        waited += 10
+    }
+    false
+}
+
+// Offers the slots and returns the one chosen. The choice is for this start
+// only.
+fn choose(m machine) usize {
+    show(m, "[chooser] 1=active  2=prev  3=recovery\r\n")
+    const full = located(m, keyboardKind())
+    var tries = 0
+    while tries < 240 {
+        const letter = letterFrom(m, full)
+        if letter == 49 || letter == 13 || letter == 10 return activeSlot
+        if letter == 50 return previousSlot
+        if letter == 51 return recoverySlot
+        pause(m, 50000)
+        tries += 1
+    }
+    show(m, "[chooser] no choice, starting active\r\n")
+    activeSlot
+}
+
+fn letterFrom(m machine, full *void) u64 {
+    const key = strokeOf(full)
+    if key.letter != 0 return key.letter
+    strokeOf(plainKeyboard(m)).letter
+}

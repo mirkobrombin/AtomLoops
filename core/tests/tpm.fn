@@ -1,0 +1,247 @@
+package atomcore
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+const testHandle u64 = 2164326401
+const nullHandle u64 = 1073741831
+
+// Opens a simulated TPM that no other test uses, when ATOM_TEST_TPM names
+// the directory with the sockets of the simulators.
+fn simulated(number i32) Option<TPMDevice> {
+    const directory = EnvironmentWord("ATOM_TEST_TPM")
+    if directory == "" return .None
+    var device = TPMDevice {
+        Path = f"${directory}/${number}.sock"
+        descriptor = -1
+        parent = 0
+        object = 0
+    }
+    device.Open() else reason {
+        panic(reason)
+    }
+    .Some(device)
+}
+
+fn digestOf(words String) String {
+    HexSum(bytes.FromText(words))
+}
+
+fn emptyPolicy() LaunchPolicy {
+    LaunchPolicy {
+        PCR7 = ZeroRegister()
+        PCR8 = ZeroRegister()
+        PCR9 = ZeroRegister()
+        PCR10 = ZeroRegister()
+        PCR11 = ZeroRegister()
+    }
+}
+
+fn extendLive(&device TPMDevice, register u64, digest String) void {
+    var body = newWords()
+    body.u32(1)
+    body.u16(11)
+    body.hex(digest)
+    match device.asked(386, register, 0, body.done()) {
+        Ok(_): {}
+        Err(reason): panic("extend: " + reason)
+    }
+}
+
+// Starts a policy session, or one that only computes the digest.
+fn startSession(&device TPMDevice, kind u64) u64 {
+    var body = newWords()
+    body.sized(bytes.FromText("0123456789abcdef"))
+    body.u16(0)
+    body.u8(kind)
+    body.u16(16)
+    body.u16(11)
+    const data = body.done()
+    match device.command(374, nullHandle, nullHandle, false, data) {
+        Ok(found): {
+            var answer = found
+            const session = answer.number(4) else {
+                panic("short StartAuthSession response")
+            }
+            var selection = newWords()
+            selection.u16(0)
+            selection.put(registerSelection())
+            const chosen = selection.done()
+            match device.command(383, session, 0, false, chosen) {
+                Ok(_): {}
+                Err(why): panic("policy: " + why.text)
+            }
+            session
+        }
+        Err(why): panic("session: " + why.text)
+    }
+}
+
+// Returns the secret in hexadecimal, or nothing when the registers do not
+// hold what they should.
+fn unsealed(&device TPMDevice) String {
+    const session = startSession(&device, 1)
+    var whole = newWords()
+    whole.u16(32770)
+    whole.u32(27)
+    whole.u32(350)
+    whole.u32(testHandle)
+    whole.u32(9)
+    whole.u32(session)
+    whole.u16(0)
+    whole.u8(0)
+    whole.u16(0)
+    var secret = ""
+    match device.transmit(whole.done()) {
+        Ok(found): {
+            var answer = found
+            const size = answer.number(4) else {
+                panic("short Unseal response")
+            }
+            discard size
+            const data = answer.sized() else reason {
+                panic(reason)
+            }
+            secret = hexOf(data)
+        }
+        Err(_): device.flush(session)
+    }
+    secret
+}
+
+fn heldName(&device TPMDevice) String {
+    match device.Name(testHandle) {
+        Ok(held): text.Copy(held.Name)
+        Err(reason): panic(reason)
+    }
+}
+
+fn prepared(&device TPMDevice, policy LaunchPolicy) String {
+    match device.Prepare(policy) {
+        Ok(name): name
+        Err(reason): panic(reason)
+    }
+}
+
+fn refusal(outcome Result<void, String>) String {
+    match outcome {
+        Ok: ""
+        Err(reason): reason + ""
+    }
+}
+
+test "the secret opens only on the predicted boot" {
+    if const found = simulated(1) {
+        var device = found
+        const zero = ZeroRegister()
+        const policy = LaunchPolicy {
+            PCR7 = ZeroRegister()
+            PCR8 = ExtendRegister(zero, digestOf("kernelcache"))
+            PCR9 = ExtendRegister(zero, digestOf("manifest"))
+            PCR10 = ExtendRegister(zero, digestOf("chain"))
+            PCR11 = ExtendRegister(zero, digestOf("launch"))
+        }
+        const name = prepared(&device, policy)
+        expect(refusal(device.Persist(testHandle)) == "")
+        device.release()
+        expect(heldName(&device) == name)
+        expect(unsealed(&device) == "")
+
+        extendLive(&device, 8, digestOf("kernelcache"))
+        extendLive(&device, 9, digestOf("manifest"))
+        extendLive(&device, 10, digestOf("chain"))
+        extendLive(&device, 11, digestOf("launch"))
+        const secret = hexOf(bytes.FromText(LaunchSecret))
+        expect(unsealed(&device) == secret)
+
+        extendLive(&device, 9, digestOf("manifest"))
+        expect(unsealed(&device) == "")
+        device.Close()
+    }
+}
+
+test "an object of somebody else is left alone" {
+    if const found = simulated(2) {
+        var device = found
+        const foreign = device.createPrimary() else reason {
+            panic(reason)
+        }
+        expect(refusal(device.evict(foreign, testHandle)) == "")
+        device.flush(foreign)
+        const before = heldName(&device)
+        expect(before != "")
+
+        const name = prepared(&device, emptyPolicy())
+        expect(refusal(device.Persist(testHandle)) == OccupiedHandle)
+        expect(refusal(device.Remove(testHandle, name)) == ForeignObject)
+        expect(refusal(device.Remove(testHandle, "")) == ForeignObject)
+        expect(heldName(&device) == before)
+        device.Close()
+    }
+}
+
+test "our object is never replaced and is removed by its name" {
+    if const found = simulated(3) {
+        var device = found
+        const first = prepared(&device, emptyPolicy())
+        expect(refusal(device.Persist(testHandle)) == "")
+        device.release()
+        const next = emptyPolicy() with { PCR9 = digestOf("next release") }
+        const second = prepared(&device, next)
+        expect(second != first)
+        expect(refusal(device.Persist(testHandle)) == OccupiedHandle)
+        device.release()
+        expect(heldName(&device) == first)
+
+        expect(refusal(device.Remove(testHandle, first)) == "")
+        expect(heldName(&device) == "")
+        expect(refusal(device.Remove(testHandle, first)) == "")
+        device.Close()
+    }
+}
+
+test "the policy digest is the one the TPM computes" {
+    if const found = simulated(4) {
+        var device = found
+        extendLive(&device, 9, digestOf("nine"))
+        const nine = ExtendRegister(ZeroRegister(), digestOf("nine"))
+        const policy = emptyPolicy() with { PCR9 = nine }
+        const session = startSession(&device, 3)
+        const empty = bytes.FromText("")
+        match device.command(393, session, 0, false, empty) {
+            Ok(found): {
+                var answer = found
+                const digest = answer.sized() else reason {
+                    panic(reason)
+                }
+                expect(hexOf(digest) == hexOf(policy.Digest()))
+            }
+            Err(why): panic(why.text)
+        }
+        device.Close()
+    }
+}
+
+// A read right after a command has to wait for the response.
+test "the TPM is opened to wait for its answers" {
+    var device = TPMDevice {
+        Path = "/dev/ptmx"
+        descriptor = -1
+        parent = 0
+        object = 0
+    }
+    device.Open() else reason {
+        panic(reason)
+    }
+    const path = f"/proc/self/fdinfo/${device.descriptor}"
+    const halves = texts.Cut(TextOrNothing(path), "flags:")
+    const rest = texts.Cut(halves.After, "\n")
+    const line = texts.TrimSpace(rest.Before)
+    const size = text.ByteLen(line)
+    expect(size > 4)
+    const digit = texts.ByteAt(line, size - 4)
+    expect(digit == 48 || digit == 50)
+    linux.CloseDescriptor(device.descriptor)
+}

@@ -1,0 +1,22 @@
+package main
+
+import texts
+
+fn optionsFrom(words String) options {
+    const found = readOptions(texts.Fields(words)) else {
+        panic("the options were refused")
+    }
+    found
+}
+
+test "without options the device is locked" {
+    const usual = optionsFrom("")
+    expect(usual.unlockProbe == "")
+    expect(usual.rescueShell == "/bin/sh")
+    const chosen = optionsFrom(
+        "--unlock-probe /usr/bin/keyprobe --rescue-shell /usr/bin/rescue"
+    )
+    expect(chosen.unlockProbe == "/usr/bin/keyprobe")
+    expect(chosen.rescueShell == "/usr/bin/rescue")
+    expect(readOptions(texts.Fields("--unknown")).IsNone())
+}

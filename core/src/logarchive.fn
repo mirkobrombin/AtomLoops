@@ -1,0 +1,140 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+// The boots that left the ring, one file each, with their blocks copied as
+// they were: the chain and the encryption survive.
+struct LogArchive {
+    // Names the directory.
+    Directory String
+    // Limits its bytes: the oldest boots go first. 0 sets no limit.
+    Limit u64
+
+    fn path(self, boot u64) String {
+        const signed = i64.From(boot) else 0
+        const number = paddedNumber(signed, 8)
+        JoinPath(self.Directory, f"boot-${number}.slog")
+    }
+
+    fn has(self, header LogHeader) Result<bool, String> {
+        const path = self.path(header.Boot)
+        if Missing(path) return .Ok(false)
+        const kept = blocksOf(ReadFile(path)?)
+        .Ok(kept.Has(header.Sequence))
+    }
+
+    // Keeps one block, unless it is already there.
+    fn Put(self, header LogHeader, raw bytes.Bytes) Result<void, String> {
+        if self.has(header)? return .Ok
+        MakeDirectories(self.Directory)?
+        const path = self.path(header.Boot)
+        const flags = linux.CreateFlag() | linux.AppendFlag() |
+            linux.WriteOnlyFlag()
+        const file = openWith(path, flags)?
+        linux.WriteAll(file.descriptor, raw) else error {
+            return .Err(gofiles.PathFailure("write", path, error))
+        }
+        file.sync(path)
+    }
+
+    // Copies the boots older than the newest `keep` ones, then deletes
+    // what is over the limit.
+    fn Migrate(self, entries LogEntries, keep usize) Result<void, String> {
+        const boots = entries.Boots()
+        const count = boots.Len()
+        if count > keep {
+            const first = if keep == 0 {
+                boots[count - 1] + 1
+            } else {
+                boots[count - keep]
+            }
+            for entry in entries.All {
+                if entry.Header.Boot >= first continue
+                self.Put(entry.Header, entry.Raw)?
+            }
+        }
+        self.Prune()
+    }
+
+    // Returns the names of the files, the oldest boot first.
+    fn names(self) Result<texts.List, String> {
+        var out = texts.NewList()
+        const found = gofiles.ReadNames(self.Directory) else {
+            if Missing(self.Directory) return .Ok(out)
+            return .Err("open " + self.Directory + ": cannot be read")
+        }
+        const sorted = found.Sorted()
+        for index in 0..sorted.Len() {
+            if text.EndsWith(sorted.At(index), ".slog") {
+                out.Append(JoinPath(self.Directory, sorted.At(index)))
+            }
+        }
+        .Ok(out)
+    }
+
+    // Deletes the oldest boots until the rest fits in the limit.
+    fn Prune(self) Result<void, String> {
+        if self.Limit == 0 return .Ok
+        const names = self.names()?
+        var total u64 = 0
+        for index in 0..names.Len() {
+            total += sizeOrZero(names.At(index))
+        }
+        for index in 0..names.Len() {
+            if total <= self.Limit break
+            const path = names.At(index)
+            const size = sizeOrZero(path)
+            linux.RemovePath(path) else error {
+                return .Err(gofiles.PathFailure("remove", path, error))
+            }
+            total -= size
+        }
+        .Ok
+    }
+
+    // Reads every block of every boot, in the order of their sequence.
+    fn Read(self) Result<LogEntries, String> {
+        var out = NoLogEntries()
+        const names = self.names()?
+        for index in 0..names.Len() {
+            const kept = blocksOf(ReadFile(names.At(index))?)
+            for entry in kept.All {
+                out.All.Push(entry.Clone())
+            }
+        }
+        out.Sort()
+        .Ok(out)
+    }
+}
+
+fn sizeOrZero(path String) u64 {
+    const size = fileSize(path) else {
+        return 0
+    }
+    size
+}
+
+fn blocksOf(data bytes.Bytes) LogEntries {
+    var out = NoLogEntries()
+    const count = LengthOf(data) / LogBlockSize
+    for index in 0..count {
+        const start = index * LogBlockSize
+        const raw = data.Slice(start, start + LogBlockSize) else {
+            continue
+        }
+        const header = ParseLogHeader(raw) else {
+            continue
+        }
+        out.All.Push(LogEntry {
+            Header = header
+            Hash = LogBlockHash(raw)
+            Raw = raw
+        })
+    }
+    out
+}

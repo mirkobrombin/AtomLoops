@@ -1,0 +1,875 @@
+package atomcore
+
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Installs releases: into the slots of this computer, or of another one.
+struct Stager {
+    // Downloads the files.
+    Fetcher Fetcher
+    // Fetches system images from neighbours.
+    Carrier own Carrier
+    // Keeps the authorization to start SIX.
+    Launch own LaunchDevice
+}
+
+// Makes a stager as the update daemon uses it, without neighbours.
+fn NewStager(machine Machine) Stager {
+    Stager {
+        Fetcher = NewFetcher(machine)
+        Carrier = own NoCarrier { Idle = true }
+        Launch = own TPMDevice {
+            Path = text.Copy(machine.TPM)
+            descriptor = -1
+            parent = 0
+            object = 0
+        }
+    }
+}
+
+const sixTrialMark = "six-bridge-trial"
+
+fn checkOptIn(bridge String) Result<void, String> {
+    const path = JoinPath(bridge, "enabled")
+    if Present(path) return .Ok
+    .Err(f"stage: SIX opt-in is unavailable: stat ${path}: " +
+        "no such file or directory")
+}
+
+fn stableRecord(record Deployment) bool {
+    if record.HasPending() || record.Kernelcache.State != stableState() {
+        return false
+    }
+    record.RootFS.Current != "" &&
+        record.RootFS.Current == record.RootFS.LastKnownGood
+}
+
+// Refuses a trial of SIX unless the installed system is settled: it is
+// what a failed trial goes back to.
+fn checkTrial(errand Errand, manifest Manifest) Result<void, String> {
+    if !text.StartsWith(manifest.KernelRelease, "SIX-") {
+        return .Err("stage: signed release does not carry a SIX kernel")
+    }
+    const record = LoadDeployment(errand.WAL)?
+    if !stableRecord(record) {
+        return .Err("stage: wait for the installed update to become stable")
+    }
+    if sameRelease(manifest.Version, record.RootFS.Current) {
+        return .Err(
+            f"stage: SIX release ${manifest.Version} is already installed"
+        )
+    }
+    if errand.Dirs.Rootfs == "" || errand.Dirs.ESP == "" {
+        return .Err("stage: SIX requires installed rootfs and ESP slots")
+    }
+    const state = ReadBootState(bootStatePath(errand.Dirs)) else reason {
+        return .Err("stage: read installed boot state: " + reason)
+    }
+    if state.Target != "active" || state.Trial || state.Attempts != 0 {
+        return .Err("stage: another boot trial is armed")
+    }
+    .Ok
+}
+
+// Makes room for an update: a trial of SIX stays, and a candidate that
+// runs well becomes the installed release.
+fn makeRoom(errand Errand) Result<void, String> {
+    const record = LoadDeployment(errand.WAL)?
+    const pending = text.Copy(record.RootFS.Pending)
+    const rootfs = text.Copy(errand.Dirs.Rootfs)
+    if record.HasPending() && rootfs != "" && plainVersion(pending) {
+        const kept = keptDirectory(rootfs, pending)
+        if exists(JoinPath(kept, sixTrialMark))? {
+            return .Err(errand.Machine.pendingUpdate(record, "SIX trial"))
+        }
+    }
+    match promoteRunningCandidate(
+        errand.Machine,
+        errand.WAL,
+        errand.Dirs,
+        errand.Now
+    ) {
+        Ok(_): .Ok
+        Err(reason): .Err("stage: promote the running candidate: " + reason)
+    }
+}
+
+// Reports whether to go on with an errand; a trial of SIX is made once.
+fn admitted(errand Errand, manifest Manifest) Result<bool, String> {
+    if errand.Bridge != "" {
+        checkOptIn(errand.Bridge)?
+        if exists(JoinPath(errand.Bridge, "attempted"))? return .Ok(false)
+        checkTrial(errand, manifest)?
+        return .Ok(true)
+    }
+    if !errand.Foreign {
+        makeRoom(errand)?
+    }
+    .Ok(true)
+}
+
+fn checkRelease(
+    errand Errand,
+    manifest Manifest,
+    record Deployment
+) Result<void, String> {
+    if OlderRelease(manifest.Version, record.RootFS.Current) {
+        return .Err(
+            f"stage: ${manifest.Version} is below installed " +
+            f"${record.RootFS.Current} -- refused (anti-rollback)"
+        )
+    }
+    if errand.Foreign return .Ok
+    const machine = errand.Machine.Clone()
+    manifest.CoupledKernelCheck(machine, machine.GPUChips()) else reason {
+        return .Err("stage: " + reason)
+    }
+    .Ok
+}
+
+// Turns the addresses of a release into those of a copy in a directory.
+fn localize(&manifest Manifest, directory String) void {
+    manifest.RootFSURL = localAddress(
+        manifest.RootFSURL,
+        directory,
+        "rootfs.erofs"
+    )
+    manifest.RootFSHashTreeURL = localAddress(
+        manifest.RootFSHashTreeURL,
+        directory,
+        "rootfs.hash"
+    )
+    manifest.KernelcacheURL = localAddress(
+        manifest.KernelcacheURL,
+        directory,
+        "kernelcache.efi"
+    )
+    manifest.KernelcacheSigURL = localAddress(
+        manifest.KernelcacheSigURL,
+        directory,
+        "kernelcache.efi.sig"
+    )
+    manifest.LoaderURL = localAddress(
+        manifest.LoaderURL,
+        directory,
+        "loader.efi"
+    )
+    manifest.LoaderSigURL = localAddress(
+        manifest.LoaderSigURL,
+        directory,
+        "loader.efi.sig"
+    )
+    manifest.RecoveryURL = localAddress(
+        manifest.RecoveryURL,
+        directory,
+        "kernelcache-recovery.efi"
+    )
+    manifest.RecoverySigURL = localAddress(
+        manifest.RecoverySigURL,
+        directory,
+        "kernelcache-recovery.efi.sig"
+    )
+    manifest.Firmware.URL = localAddress(
+        manifest.Firmware.URL,
+        directory,
+        "firmware.img"
+    )
+    manifest.Firmware.HashTreeURL = localAddress(
+        manifest.Firmware.HashTreeURL,
+        directory,
+        "firmware.hash"
+    )
+    const place = JoinPath(directory, "firmware")
+    var bundles = array.New<FirmwareBundleSpec>()
+    for bundle in manifest.FirmwareBundles {
+        var copy = bundle.Clone()
+        copy.URL = localAddress(
+            copy.URL,
+            place,
+            bundle.Name + ".img"
+        )
+        copy.HashTreeURL = localAddress(
+            copy.HashTreeURL,
+            place,
+            bundle.Name + ".hash"
+        )
+        bundles.Push($copy)
+    }
+    manifest.FirmwareBundles = bundles
+}
+
+fn localAddress(url String, directory String, name String) String {
+    if url == "" return ""
+    fileScheme + JoinPath(directory, name)
+}
+
+// What is known of an update while it is staged.
+struct staging {
+    errand Errand
+    signed SignedRelease
+    bundles array.Array<FirmwareBundleSpec>
+
+    fn image(self, name String) String {
+        JoinPath(self.errand.Dirs.Rootfs, name)
+    }
+
+    fn boot(self, name String) String {
+        JoinPath(self.errand.Dirs.ESP, name)
+    }
+
+    // Marks the candidate in the record, in memory.
+    fn deploy(self, &next Deployment) Result<void, String> {
+        next.Deploy(self.signed.Manifest.Version)
+        next.RootFS.PendingHash = text.Copy(
+            self.signed.Manifest.RootFSVerityHash
+        )
+        for bundle in self.bundles {
+            const taken = next.DeployFirmware(
+                bundle.Name,
+                bundle.Version,
+                bundle.VerityHash
+            )
+            if !taken {
+                const name = texts.Quoted(bundle.Name)
+                return .Err(
+                    f"stage: firmware bundle ${name} v${bundle.Version} " +
+                    "is below its anti-rollback floor -- refused"
+                )
+            }
+        }
+        .Ok
+    }
+
+    // Keeps the proof of the release beside its image.
+    fn keep(self, record Deployment) Result<void, String> {
+        const version = text.Copy(self.signed.Manifest.Version)
+        const rootfs = text.Copy(self.errand.Dirs.Rootfs)
+        var others = texts.NewList()
+        others.Append(text.Copy(record.RootFS.Current))
+        others.Append(text.Copy(record.RootFS.LastKnownGood))
+        others.Append(text.Copy(record.RootFS.Pending))
+        keepProof(rootfs, version, others, self.signed.Proof) else reason {
+            return .Err(
+                f"stage ${version}: keeping its signed manifest: ${reason}"
+            )
+        }
+        if self.errand.Bridge == "" return .Ok
+        const mark = JoinPath(keptDirectory(rootfs, version), sixTrialMark)
+        const hash = text.Copy(self.signed.Manifest.KernelcacheHash)
+        writeMarker(mark, oneLine("kernelcache=" + hash))
+    }
+
+    // Makes sure that all the files are on the disk.
+    fn commitFiles(self) Result<void, String> {
+        var places = oneLine(self.errand.Dirs.Rootfs)
+        places.Append(text.Copy(self.errand.Dirs.Firmware))
+        places.Append(text.Copy(self.errand.Dirs.ESP))
+        for index in 0..places.Len() {
+            const place = places.At(index)
+            if place == "" || !Present(place) continue
+            commitDirectory(place) else reason {
+                return .Err(
+                    f"staged ${self.signed.Manifest.Version} but " +
+                    f"committing ${place} failed: ${reason}"
+                )
+            }
+        }
+        .Ok
+    }
+
+    // Notes the trial in the state directory of SIX, once the user did not
+    // change idea meanwhile.
+    fn markTrial(self) Result<void, String> {
+        const bridge = text.Copy(self.errand.Bridge)
+        if bridge == "" return .Ok
+        checkOptIn(bridge)?
+        const hash = text.Copy(self.signed.Manifest.KernelcacheHash)
+        const verity = text.Copy(self.signed.Manifest.RootFSVerityHash)
+        writeMarker(JoinPath(bridge, "staged"), oneLine(hash))?
+        var lines = oneLine("version=" + self.signed.Manifest.Version)
+        lines.Append("verity=" + verity)
+        lines.Append("kernelcache=" + hash)
+        writeMarker(JoinPath(bridge, "attempted"), lines)?
+        commitDirectory(bridge)
+    }
+
+    // Writes the record, then has the loader try the candidate.
+    fn arm(self, record Deployment) Result<void, String> {
+        const wal = text.Copy(self.errand.WAL)
+        const staged = "staged " + self.signed.Manifest.Version + " but "
+        SaveDeployment(record, wal)?
+        commitDirectory(ParentOf(wal)) else reason {
+            return .Err(
+                staged + "committing the deployment state failed: " + reason
+            )
+        }
+        SyncBootState(wal, self.errand.Dirs) else reason {
+            return .Err(staged + "arming boot-state failed: " + reason)
+        }
+        .Ok
+    }
+
+    fn activateBundles(self) Result<void, String> {
+        for bundle in self.bundles {
+            const place = JoinPath(self.errand.Dirs.Firmware, bundle.Name)
+            ActivateFirmwareSlot(place) else reason {
+                const name = texts.Quoted(bundle.Name)
+                return .Err(
+                    f"staged ${self.signed.Manifest.Version} but activating " +
+                    f"firmware bundle ${name} failed: ${reason}"
+                )
+            }
+        }
+        .Ok
+    }
+
+    fn summary(self) String {
+        var what = "rootfs + kernelcache fetched + verified"
+        if !self.bundles.IsEmpty() {
+            var names = texts.NewList()
+            for bundle in self.bundles {
+                names.Append(f"${bundle.Name} v${bundle.Version}")
+            }
+            what = "rootfs + kernelcache + firmware [" +
+                texts.Join(names, ", ") + "] fetched + verified"
+        }
+        f"staged ${self.signed.Manifest.Version} (${what}); reboot to try it"
+    }
+}
+
+// Picks the firmware bundles this computer needs with the kernel the
+// update brings, past the version already refused.
+fn wantedBundles(
+    errand Errand,
+    manifest Manifest,
+    record Deployment
+) array.Array<FirmwareBundleSpec> {
+    const chips = errand.Machine.GPUChips()
+    const asked = OptedIn(errand.Machine.OptIn)
+    var kernel = text.Copy(manifest.KernelRelease)
+    if kernel == "" {
+        kernel = errand.Machine.RunningKernel()
+    }
+    var out = array.New<FirmwareBundleSpec>()
+    for bundle in manifest.Bundles() {
+        if !bundle.Wanted(asked) continue
+        if !bundle.MatchesHardware(chips, kernel) continue
+        if record.Firmware.Has(bundle.Name) {
+            const state = record.Firmware.Named(bundle.Name)
+            if bundle.Version <= state.MinVersion continue
+        }
+        out.Push(bundle.Clone())
+    }
+    out
+}
+
+methods Stager {
+    fn file(
+        &self,
+        url String,
+        path String,
+        hash String,
+        &watch Watch
+    ) Result<void, String> {
+        self.Fetcher.fetchChecked(url, path, hash, &watch)
+    }
+
+    // Installs the release of an errand: fetches and checks everything
+    // into the slots of the candidate, then has the next start try it.
+    // Until the last file is good nothing changes for the installed
+    // system.
+    fn Stage(
+        &self,
+        errand Errand,
+        &watch Watch
+    ) Result<String, String> {
+        const work = gofiles.MakeTemporaryDirectory(
+            temporaryParent(),
+            "atomd-stage-"
+        )?
+        const said = self.stageIn(errand, work, &watch)
+        forgetTree(work)
+        said
+    }
+
+    fn stageIn(
+        &self,
+        errand Errand,
+        work String,
+        &watch Watch
+    ) Result<String, String> {
+        const arch = text.Copy(errand.Machine.Arch)
+        const found = self.Fetcher.signedRelease(
+            errand,
+            work,
+            arch,
+            &watch
+        )?
+        var signed = found
+        if errand.Directory != "" {
+            localize(&signed.Manifest, errand.Directory)
+        }
+        if !admitted(errand, signed.Manifest)? return .Ok("")
+        const record = LoadDeployment(errand.WAL)?
+        checkRelease(errand, signed.Manifest, record)?
+        self.stageRoot(errand, signed, &watch)?
+        self.stageKernel(errand, signed.Manifest, record, &watch)?
+        const bundles = self.stageFirmware(errand, signed, &watch)?
+        const image = JoinPath(errand.Dirs.ESP, "kernelcache-next.efi")
+        runKernelHooks(
+            errand.Machine,
+            "staged",
+            image,
+            signed.Manifest.KernelcacheHash,
+            signed.Manifest.Version
+        )?
+        const about = staging {
+            errand = errand.Clone()
+            signed
+            bundles
+        }
+        self.commitStaging(about, work, &watch)
+    }
+
+    fn commitStaging(
+        &self,
+        about staging,
+        work String,
+        &watch Watch
+    ) Result<String, String> {
+        const record = LoadDeployment(about.errand.WAL)?
+        const loaded = LoadDeployment(about.errand.WAL)?
+        var next = loaded
+        about.deploy(&next)?
+        about.keep(record)?
+        about.commitFiles()?
+        const launching = self.authorize(about, work, &watch)?
+        about.markTrial()?
+        about.arm(next)?
+        if launching {
+            commitLaunch(about.errand.Bridge)?
+        }
+        about.activateBundles()?
+        self.Carrier.Offer(
+            about.signed.Manifest,
+            about.signed.Proof,
+            about.image("rootfs-next.erofs")
+        )
+        .Ok(about.summary())
+    }
+
+    // Has the TPM give the secret of SIX to the kernel of the release, when
+    // the release says what that kernel measures.
+    fn authorize(
+        &self,
+        about staging,
+        work String,
+        &watch Watch
+    ) Result<bool, String> {
+        if about.errand.Bridge == "" return .Ok(false)
+        const fixture = self.fixture(about, work, &watch)? else {
+            return .Ok(false)
+        }
+        prepareLaunch(
+            about.errand,
+            about.signed.Manifest,
+            fixture,
+            &self.Launch
+        )?
+        .Ok(true)
+    }
+
+    fn fixture(
+        &self,
+        about staging,
+        work String,
+        &watch Watch
+    ) Result<Option<LaunchFixture>, String> {
+        var path = JoinPath(work, launchPolicyFile)
+        if about.errand.Directory != "" {
+            path = JoinPath(about.errand.Directory, launchPolicyFile)
+            if !exists(path)? return .Ok(.None)
+        } else {
+            const url = besideManifest(
+                about.errand.Manifest,
+                launchPolicyFile
+            )
+            self.Fetcher.fetchFile(url, path, &watch) else {
+                return .Ok(.None)
+            }
+        }
+        const data = ReadFile(path)?
+        .Ok(.Some(parseFixture(data, about.signed.Manifest)?))
+    }
+
+    fn stageRoot(
+        &self,
+        errand Errand,
+        signed SignedRelease,
+        &watch Watch
+    ) Result<void, String> {
+        MakeDirectories(errand.Dirs.Rootfs)?
+        const image = JoinPath(errand.Dirs.Rootfs, "rootfs-next.erofs")
+        const local = errand.Directory != ""
+        var size i64 = 0
+        if const plan = planOf(signed.Manifest) {
+            const count = i64.From(plan.Hashes.Len())
+            size = plan.Size * count
+            if !local {
+                ensureSpace(errand.Machine, image, size) else reason {
+                    return .Err("stage: " + reason)
+                }
+            }
+        }
+        if errand.Bridge != "" {
+            self.Fetcher.ProgressFile = JoinPath(errand.Bridge, "progress")
+            self.Fetcher.Expected = size
+        }
+        const fetched = self.fetchRoot(signed, image, local, &watch)
+        self.Fetcher.ProgressFile = ""
+        fetched?
+        VerifySHA256(image, signed.Manifest.RootFSHash) else reason {
+            forget(image)
+            return .Err(reason)
+        }
+        self.stageTree(errand, signed.Manifest, &watch) else reason {
+            forget(image)
+            return .Err(reason)
+        }
+        .Ok
+    }
+
+    // Fetches the hash tree of the image. Without it the new image would
+    // be checked against the old tree and not start.
+    fn stageTree(
+        &self,
+        errand Errand,
+        manifest Manifest,
+        &watch Watch
+    ) Result<void, String> {
+        if manifest.RootFSHashTreeURL == "" {
+            return .Err(
+                "stage: manifest carries no rootfs hash tree -- refusing " +
+                "(candidate would not boot)"
+            )
+        }
+        const path = JoinPath(errand.Dirs.Rootfs, "rootfs-next.hash")
+        self.file(
+            manifest.RootFSHashTreeURL,
+            path,
+            manifest.RootFSHashTreeHash,
+            &watch
+        )
+    }
+
+    fn fetchRoot(
+        &self,
+        signed SignedRelease,
+        image String,
+        local bool,
+        &watch Watch
+    ) Result<void, String> {
+        if !local && self.carried(signed, image, &watch) return .Ok
+        if signed.Manifest.RootFSParts.Len() > 0 {
+            return self.Fetcher.fetchParts(
+                signed.Manifest.RootFSParts,
+                image,
+                &watch
+            )
+        }
+        self.Fetcher.fetchFile(signed.Manifest.RootFSURL, image, &watch)
+    }
+
+    // Asks the neighbours for the image. Whatever goes wrong the server has
+    // it too.
+    fn carried(
+        &self,
+        signed SignedRelease,
+        image String,
+        &watch Watch
+    ) bool {
+        if !self.Carrier.Ready() return false
+        if planOf(signed.Manifest).IsNone() return false
+        self.Carrier.FetchRootFS(
+            signed.Manifest,
+            signed.Proof,
+            image,
+            &watch
+        ) else reason {
+            Note(
+                f"otad: neighbours could not carry " +
+                f"${signed.Manifest.Version}, the server takes over: " +
+                reason
+            )
+            forget(image)
+            return false
+        }
+        true
+    }
+
+    fn stageKernel(
+        &self,
+        errand Errand,
+        manifest Manifest,
+        record Deployment,
+        &watch Watch
+    ) Result<void, String> {
+        MakeDirectories(errand.Dirs.ESP)?
+        cancelLoaderCandidate(errand.Dirs)
+        const image = JoinPath(errand.Dirs.ESP, "kernelcache-next.efi")
+        const signature = image + ".sig"
+        const settled = record.Kernelcache.State == stableState()
+        if !record.HasPending() && settled {
+            forget(image)
+            forget(signature)
+        }
+        self.file(
+            manifest.KernelcacheURL,
+            image,
+            manifest.KernelcacheHash,
+            &watch
+        )?
+        self.kernelProof(errand, manifest, signature, &watch) else reason {
+            forget(image)
+            return .Err(reason)
+        }
+        .Ok
+    }
+
+    // Fetches what the loader checks the kernel image with, and the image
+    // for the family of this board.
+    fn kernelProof(
+        &self,
+        errand Errand,
+        manifest Manifest,
+        signature String,
+        &watch Watch
+    ) Result<void, String> {
+        if manifest.KernelcacheSigURL == "" {
+            return .Err(
+                "stage: manifest carries no kernelcache signature -- " +
+                "refusing (loader would not chain it)"
+            )
+        }
+        self.file(
+            manifest.KernelcacheSigURL,
+            signature,
+            manifest.KernelcacheSigHash,
+            &watch
+        )?
+        self.stageFamily(errand, manifest, &watch) else reason {
+            forget(signature)
+            return .Err(reason)
+        }
+        .Ok
+    }
+
+    fn stageFamily(
+        &self,
+        errand Errand,
+        manifest Manifest,
+        &watch Watch
+    ) Result<void, String> {
+        const esp = text.Copy(errand.Dirs.ESP)
+        forgetFamilies(esp)
+        const name = errand.Machine.Family()
+        if name == "" return .Ok
+        const family = manifest.Family(name) else {
+            return .Ok
+        }
+        if family.SigURL == "" {
+            return .Err(
+                f"stage: the ${name} kernelcache carries no signature -- " +
+                "refusing"
+            )
+        }
+        const image = familyFile(esp, "next", f".${name}.efi")
+        self.file(family.URL, image, family.Hash, &watch)?
+        self.file(
+            family.SigURL,
+            image + ".sig",
+            family.SigHash,
+            &watch
+        )
+    }
+
+    fn stageFirmware(
+        &self,
+        errand Errand,
+        signed SignedRelease,
+        &watch Watch
+    ) Result<array.Array<FirmwareBundleSpec>, String> {
+        if signed.Manifest.HasFirmware() && errand.Dirs.Firmware == "" {
+            return .Err(
+                "stage: manifest has a firmware track but no firmware dir " +
+                "configured"
+            )
+        }
+        const record = LoadDeployment(errand.WAL)?
+        const bundles = wantedBundles(errand, signed.Manifest, record)
+        for bundle in bundles {
+            self.stageBundle(errand, signed.Proof, bundle, &watch)?
+        }
+        .Ok(bundles)
+    }
+
+    fn stageBundle(
+        &self,
+        errand Errand,
+        proof Proof,
+        bundle FirmwareBundleSpec,
+        &watch Watch
+    ) Result<void, String> {
+        const place = JoinPath(errand.Dirs.Firmware, bundle.Name)
+        MakeDirectories(place)?
+        const image = JoinPath(place, "firmware-next.img")
+        self.file(bundle.URL, image, bundle.Hash, &watch)?
+        if bundle.VerityHash != "" {
+            const tree = JoinPath(place, "firmware-next.hash")
+            self.file(
+                bundle.HashTreeURL,
+                tree,
+                bundle.HashTreeHash,
+                &watch
+            ) else reason {
+                forget(image)
+                return .Err(reason)
+            }
+        }
+        WriteFirmwareAnchor(place, "next", proof) else reason {
+            forget(image)
+            const name = texts.Quoted(bundle.Name)
+            return .Err(
+                f"stage: persist firmware anchor for ${name}: ${reason}"
+            )
+        }
+        .Ok
+    }
+
+    // Installs a release only when its manifest is still the one an
+    // earlier check found.
+    fn StageExpected(
+        &self,
+        errand Errand,
+        &watch Watch
+    ) Result<String, String> {
+        if errand.Expected == "" {
+            return .Err("stage: missing checked manifest digest")
+        }
+        self.Stage(errand, &watch)
+    }
+
+    // Installs a release kept in a directory, with the same checks as one
+    // from a feed.
+    fn StageFrom(
+        &self,
+        errand Errand,
+        directory String,
+        &watch Watch
+    ) Result<String, String> {
+        const place = absolutePath(directory)
+        var local = errand.Clone()
+        local.Manifest = fileScheme + JoinPath(place, "manifest.json")
+        local.Revocation = ""
+        local.Directory = place
+        self.Stage(local, &watch)
+    }
+
+    // Installs a release with the SIX kernel for one trial.
+    fn StageSIX(
+        &self,
+        errand Errand,
+        &watch Watch
+    ) Result<String, String> {
+        if errand.Bridge == "" {
+            return .Err("stage: SIX bridge state directory is required")
+        }
+        var trial = errand.Clone()
+        if const place = localRelease(errand.Manifest) {
+            trial.Directory = place
+        }
+        const progress = JoinPath(errand.Bridge, "progress")
+        forget(progress)
+        const said = self.Stage(trial, &watch)
+        forget(progress)
+        said
+    }
+
+    // Takes a trial of SIX back while the usual system still runs.
+    fn CancelSIX(&self, errand Errand) Result<String, String> {
+        const bridge = text.Copy(errand.Bridge)
+        if bridge == "" || errand.Dirs.ESP == "" {
+            return .Err("cancel SIX: missing bridge or ESP directory")
+        }
+        if exists(JoinPath(bridge, "enabled"))? return .Ok("")
+        ReconcileLaunch(
+            errand.WAL,
+            errand.Dirs,
+            bridge,
+            &self.Launch
+        ) else reason {
+            return .Err(
+                "cancel SIX: reconcile the launch authorization: " + reason
+            )
+        }
+        const record = LoadDeployment(errand.WAL)?
+        const attempt = readKeyFile(JoinPath(bridge, "attempted"))
+        const same = record.RootFS.Pending == attempt.Get("version") &&
+            record.RootFS.PendingHash == attempt.Get("verity")
+        if !record.HasPending() || !same return .Ok("")
+        const image = JoinPath(errand.Dirs.ESP, "kernelcache-next.efi")
+        VerifySHA256(image, attempt.Get("kernelcache")) else reason {
+            return .Err("cancel SIX: verify staged kernelcache: " + reason)
+        }
+        if !untried(errand.Machine, record) {
+            return .Err(
+                "cancel SIX: the original system is not running with an " +
+                "unconfirmed SIX trial"
+            )
+        }
+        const journal = beginLaunchCancel(bridge)?
+        const said = RollbackDeployment(errand.WAL, errand.Dirs)?
+        commitDirectory(ParentOf(errand.WAL))?
+        if const begun = journal {
+            finishLaunchCancel(bridge, begun, &self.Launch)?
+        }
+        .Ok(said)
+    }
+}
+
+// Reports whether the usual system runs and the trial never started.
+fn untried(machine Machine, record Deployment) bool {
+    const running = machine.Booted()
+    if !sameRelease(running.Version, record.RootFS.LastKnownGood) {
+        return false
+    }
+    const trial = running.VerityHash != "" &&
+        running.VerityHash == record.RootFS.PendingHash
+    !trial && record.Kernelcache.StableBoots == 0 &&
+        !record.HasAnyPendingFirmware()
+}
+
+fn planOf(manifest Manifest) Option<BlockPlan> {
+    match manifest.RootFSBlockPlan() {
+        Ok(plan): .Some(plan)
+        Err(_): .None
+    }
+}
+
+// Returns the directory of a manifest that is a file of this computer.
+fn localRelease(url String) Option<String> {
+    if !text.StartsWith(url, fileScheme + "/") return .None
+    if !text.EndsWith(url, "/manifest.json") return .None
+    const size = text.ByteLen(fileScheme)
+    .Some(ParentOf(texts.Slice(url, size, text.ByteLen(url))))
+}
+
+fn absolutePath(path String) String {
+    if text.StartsWith(path, "/") return texts.CleanPath(path)
+    const here = linux.ReadLink("/proc/self/cwd") else ""
+    texts.CleanPath(here + "/" + path)
+}

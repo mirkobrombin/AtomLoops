@@ -1,0 +1,173 @@
+package main
+
+import atomcore
+import crypto
+import std.array
+import std.text
+import texts
+
+fn padded(value String, width u64) String {
+    var out = text.Copy(value)
+    while text.ByteLen(out) < width {
+        out += " "
+    }
+    out
+}
+
+fn threeDigits(value u64) String {
+    const digits = texts.FormatUnsigned(value, 10)
+    text.Repeat("0", 3 - text.ByteLen(digits)) + digits
+}
+
+// Writes a moment in milliseconds since 1970 as `2026-12-31 09:30:00.125`.
+fn moment(milliseconds u64, known bool) String {
+    if !known return "-"
+    const seconds = i64.From(milliseconds / 1_000) else 0
+    const stamp = atomcore.Timestamp(seconds)
+    const halves = texts.Cut(texts.Cut(stamp, "Z").Before, "T")
+    f"${halves.Before} ${halves.After}.${threeDigits(milliseconds % 1_000)}"
+}
+
+fn shownValues(record atomcore.LogRecord) String {
+    var out = ""
+    for index in 0..record.Count {
+        out += f" ${record.Values[index]}"
+    }
+    if record.Code != atomcore.LogBlob return out
+    const lines = texts.Split(
+        withoutLastLines(texts.Lossy(record.Blob)),
+        10
+    )
+    for index in 0..lines.Len() {
+        out += "\n      | " + lines.At(index)
+    }
+    out
+}
+
+fn withoutLastLines(value String) String {
+    var end = text.ByteLen(value)
+    while end > 0 && texts.ByteAt(value, end - 1) == 10 {
+        end -= 1
+    }
+    texts.Slice(value, 0, end)
+}
+
+fn showPayload(
+    payload atomcore.LogPayload,
+    dictionary atomcore.LogDictionary
+) void {
+    var at = payload.Base
+    for record in payload.Records {
+        at += record.Delta
+        const when = moment(at, payload.Base != 0)
+        const name = padded(dictionary.Component(record.Component), 12)
+        const event = dictionary.Event(record.Component, record.Code)
+        atomcore.Say(f"   ${when} ${name} ${event}${shownValues(record)}")
+    }
+}
+
+fn openedPayload(
+    key crypto.X25519Key,
+    entry atomcore.LogEntry
+) Result<atomcore.LogPayload, String> {
+    const plain = atomcore.OpenLogBlock(key, entry.Raw)?
+    atomcore.DecodeLogPayload(plain)
+}
+
+fn gathered(
+    ring String,
+    archive String
+) Result<atomcore.LogEntries, String> {
+    const cold = atomcore.LogArchive {
+        Directory = text.Copy(archive)
+        Limit = 0
+    }
+    const kept = cold.Read() else {
+        atomcore.NoLogEntries()
+    }
+    var entries = kept
+    if atomcore.Missing(ring) return .Ok(entries)
+    const opened = atomcore.ReadLogRing(ring)?
+    const hot = opened.Scan()?
+    for entry in hot.All {
+        if entries.Has(entry.Header.Sequence) continue
+        entries.All.Push(entry.Clone())
+    }
+    entries.Sort()
+    .Ok(entries)
+}
+
+fn byBoot(left atomcore.LogEntry, right atomcore.LogEntry) i32 {
+    if left.Header.Boot < right.Header.Boot return -1
+    if left.Header.Boot > right.Header.Boot return 1
+    if left.Header.Sequence < right.Header.Sequence return -1
+    1 if left.Header.Sequence > right.Header.Sequence else 0
+}
+
+fn checkEntries(entries atomcore.LogEntries) void {
+    for one in entries.Verify() {
+        atomcore.Say(f"!! chain: seq ${one.Sequence}: ${one.Reason}")
+    }
+    var counter = atomcore.NewLogCounter(atomcore.ThisMachine())
+    const value = counter.Read() else {
+        return
+    }
+    if entries.RolledBack(value) {
+        atomcore.Say(
+            f"!! the log is older than the TPM counter ${value}: " +
+            "it was replaced"
+        )
+    }
+}
+
+fn firstBoot(entries atomcore.LogEntries, wanted i64) u64 {
+    const count = usize.From(wanted) else 0
+    const boots = entries.Boots()
+    if count == 0 || boots.Len() <= count return 0
+    boots[boots.Len() - count]
+}
+
+// Opens the log with the key of its reader and prints it.
+fn showLog(
+    arguments texts.List,
+    dictionary atomcore.LogDictionary
+) Result<void, String> {
+    var command = atomcore.NewCommandLine("read", 1)
+    command.Text(
+        "ring",
+        atomcore.JoinPath(defaultState, ringName),
+        "ring file"
+    )
+    command.Text("cold", defaultArchive, "archive")
+    command.Text(
+        "key",
+        userKeyPath(),
+        "reader private key in hex, - for stdin"
+    )
+    command.Flags.Int("boots", 0, "only the newest N boots, 0 for all")
+    if const _ = command.Read(arguments) return .Err("bad arguments")
+    const key = readKey(command.Flags.Text("key"))?
+    const found = gathered(
+        command.Flags.Text("ring"),
+        command.Flags.Text("cold")
+    )?
+    var entries = found
+    checkEntries(entries)
+    array.Sort(&entries.All, byBoot)
+    const from = firstBoot(entries, command.Flags.Number("boots"))
+    var last u64 = 0
+    for entry in entries.All {
+        if entry.Header.Boot < from continue
+        if entry.Header.Boot != last {
+            last = entry.Header.Boot
+            atomcore.Say(f"== boot ${last}")
+        }
+        match openedPayload(key, entry) {
+            Ok(payload): showPayload(payload, dictionary)
+            Err(reason): atomcore.Say(
+                f"   seq ${entry.Header.Sequence}: ${reason}"
+            )
+        }
+    }
+    .Ok
+}

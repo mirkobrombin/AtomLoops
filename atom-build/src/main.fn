@@ -1,0 +1,93 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+const usageText = """
+usage: atom-build <command>
+
+images, made in out/:
+  esp                       the boot partition
+  initramfs                 the first file system of a boot
+  system                    the partition that holds the root image
+  var [SIZE]                the partition that holds what changes
+  verity                    the hash tree of the root image
+  kernelcache               kernel, initramfs and command line in one file
+  fetch                     a published release, then all of the above
+  install --image [FILE]    a whole disk in a file
+  install DEVICE            a real disk, which is erased
+
+programs:
+  loader ARCH [KEY]         the program the firmware starts, for a root key
+  root-key KEY PACKAGE      puts a root key into a package before its build
+
+trials:
+  mock DIRECTORY            an update without a server
+  qemu <terminal|gui|spice> [PORT]
+
+repository:
+  disclosure FILE           checks the commits of a pull request
+"""
+
+fn wrongUsage() i32 {
+    atomcore.Note(texts.TrimSpace(usageText))
+    2
+}
+
+fn ended(name String, result Result<void, String>) i32 {
+    match result {
+        Ok: {
+            atomcore.Say(f"[${name}] done")
+            0
+        }
+        Err(reason): {
+            atomcore.Note(f"[${name}] ${reason}")
+            1
+        }
+    }
+}
+
+// Returns an argument, or the text used when it was not given.
+fn argumentOr(words texts.List, index i32, otherwise String) String {
+    if index >= words.Len() return text.Copy(otherwise)
+    text.Copy(words.At(index))
+}
+
+fn runCommand(name String, rest texts.List) Result<void, String> {
+    match name {
+        "esp": makeEsp()
+        "initramfs": makeInitramfs()
+        "system": makeSystem()
+        "var": makeVar(argumentOr(rest, 0, "512M"))
+        "verity": makeVerity()
+        "kernelcache": makeKernelcache()
+        "fetch": fetchRelease()
+        "install": install(rest)
+        "loader": makeLoader(
+            argumentOr(rest, 0, "x86_64"),
+            argumentOr(rest, 1, "")
+        )
+        "root-key": putRootKey(
+            argumentOr(rest, 0, ""),
+            argumentOr(rest, 1, "")
+        )
+        "mock": mockUpdate(argumentOr(rest, 0, ""))
+        "qemu": startMachine(
+            argumentOr(rest, 0, "terminal"),
+            argumentOr(rest, 1, "5930")
+        )
+        "disclosure": checkPullRequest(argumentOr(rest, 0, ""))
+        _: .Err("no such command")
+    }
+}
+
+// Builds the images and programs of a release, tries them in a virtual
+// machine and checks the repository. It works from the top directory.
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() == 0 return wrongUsage()
+    const name = text.Copy(words.At(0))
+    if name == "help" || name == "--help" return wrongUsage()
+    ended(name, runCommand(name, atomcore.ArgumentsAfter(words, 1)))
+}

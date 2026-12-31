@@ -1,0 +1,367 @@
+// Package testfeed serves the files of a directory over HTTP to tests, and
+// misbehaves on request the way real servers and networks do.
+package testfeed
+
+import foundation.worker
+import gofiles
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// Follows a file name to say how the server treats it. Each line of such a
+// file is a rule, and a number at its end says how often it applies; rules
+// apply in the order they are written.
+const RuleSuffix = ".rule"
+
+const logName = ".requests"
+
+const stopName = ".stop"
+
+// Reads a whole file, or nothing when it is not there.
+fn contentOf(path String) Option<own bytes.Bytes> {
+    const descriptor = linux.OpenFile(path, linux.ReadOnlyFlag(), 0) else {
+        return .None
+    }
+    const size = linux.DescriptorSize(descriptor) else 0
+    const data = linux.ReadAt(descriptor, 0, size) else {
+        linux.CloseDescriptor(descriptor)
+        return .None
+    }
+    linux.CloseDescriptor(descriptor)
+    .Some(data)
+}
+
+fn missing(path String) bool {
+    match linux.Status(path) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+fn wordsIn(path String) String {
+    const data = contentOf(path) else {
+        return ""
+    }
+    const words = data.Text() else ""
+    words
+}
+
+fn put(path String, words String) void {
+    const data = bytes.FromText(words)
+    gofiles.WriteFileMode(path, data, 420) else reason {
+        panic(reason)
+    }
+}
+
+fn numberFrom(words String) u64 {
+    const number = texts.ParseUnsigned(words, 10, 63) else 0
+    number
+}
+
+// What a client asked for.
+struct asked {
+    path String
+    range String
+    condition String
+}
+
+fn headerIn(lines texts.List, name String) String {
+    for index in 1..lines.Len() {
+        const halves = texts.Cut(lines.At(index), ":")
+        if texts.Lower(halves.Before) == name {
+            return texts.TrimSpace(halves.After)
+        }
+    }
+    ""
+}
+
+fn askedOn(connection i32) Option<asked> {
+    var words = ""
+    while !text.Contains(words, "\r\n\r\n") {
+        const came = linux.ReadSome(connection, 8_192) else {
+            return .None
+        }
+        const more = came.Text() else ""
+        if more == "" return .None
+        words += more
+    }
+    const lines = texts.Lines(words)
+    const parts = texts.Fields(lines.At(0))
+    if parts.Len() < 2 return .None
+    const address = texts.Cut(parts.At(1), "?")
+    .Some(asked {
+        path = text.Copy(address.Before)
+        range = headerIn(lines, "range")
+        condition = headerIn(lines, "if-range")
+    })
+}
+
+// Tells how one request is treated.
+struct treatment {
+    // Names what happens; empty for the usual one.
+    deed String
+    // Holds what it needs.
+    value String
+    // Holds the tag of the file.
+    tag String
+}
+
+// Takes the first rule that still applies and counts it.
+fn treatmentOf(path String) treatment {
+    var out = treatment { deed = "" value = "" tag = "" }
+    const file = path + RuleSuffix
+    const rules = texts.Split(texts.TrimSpace(wordsIn(file)), 10)
+    var left = ""
+    for index in 0..rules.Len() {
+        const parts = texts.Fields(rules.At(index))
+        if parts.Len() == 0 continue
+        const line = rules.At(index)
+        if parts.At(0) == "tag" {
+            out.tag = text.Copy(parts.At(1))
+            left += line + "\n"
+            continue
+        }
+        if out.deed != "" || parts.Len() < 3 {
+            left += line + "\n"
+            continue
+        }
+        out.deed = text.Copy(parts.At(0))
+        out.value = text.Copy(parts.At(1))
+        const count = numberFrom(parts.At(2))
+        if count > 1 {
+            const rest = format.U64(count - 1)
+            left += f"${out.deed} ${out.value} ${rest}\n"
+        }
+    }
+    if out.deed != "" {
+        put(file, left)
+    }
+    out
+}
+
+fn sendAll(connection i32, data bytes.Bytes) void {
+    match linux.WriteAll(connection, data) {
+        Ok: {}
+        // The client went away.
+        Err(_): {}
+    }
+}
+
+fn say(connection i32, words String) void {
+    sendAll(connection, bytes.FromText(words))
+}
+
+fn sliceOf(data bytes.Bytes, start u64, end u64) own bytes.Bytes {
+    const part = data.Slice(start, end) else {
+        panic("a rule names bytes the file does not have")
+    }
+    part
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else 0
+    size
+}
+
+fn headOf(status String, size u64, more String) String {
+    "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
+        format.U64(size) + "\r\n" + more + "\r\n"
+}
+
+// Waits until the client leaves or the server is stopped.
+fn hold(connection i32, directory String) void {
+    linux.DoNotWait(connection) else {
+        return
+    }
+    while missing(directory + "/" + stopName) {
+        linux.Pause(5)
+        match linux.ReadSome(connection, 64) {
+            Ok(_): {
+                return
+            }
+            Err(error): {
+                if !linux.NothingYet(error) return
+            }
+        }
+    }
+}
+
+fn plain(
+    connection i32,
+    request asked,
+    how treatment,
+    data bytes.Bytes
+) void {
+    const size = lengthOf(data)
+    const tag = "ETag: " + how.tag + "\r\n"
+    const more = "" if how.tag == "" else tag
+    const start = numberFrom(
+        texts.Cut(texts.Cut(request.range, "=").After, "-").Before
+    )
+    const deaf = how.deed == "deaf"
+    const same = request.condition == "" || request.condition == how.tag
+    if request.range == "" || (!same && !deaf) {
+        say(connection, headOf("200 OK", size, more))
+        sendAll(connection, data)
+        return
+    }
+    if start >= size {
+        const whole = f"Content-Range: bytes */${size}\r\n"
+        say(connection, headOf("416 Unsatisfied", 0, whole + more))
+        return
+    }
+    const last = size - 1
+    const place = f"Content-Range: bytes ${start}-${last}/${size}\r\n"
+    const head = headOf("206 Partial Content", size - start, place + more)
+    say(connection, head)
+    sendAll(connection, sliceOf(data, start, size))
+}
+
+fn answer(connection i32, directory String, request asked) void {
+    const path = directory + request.path
+    const how = treatmentOf(path)
+    const tag = "ETag: " + how.tag + "\r\n"
+    const more = "" if how.tag == "" else tag
+    if how.deed == "drop" return
+    if how.deed == "status" {
+        say(connection, headOf(how.value + " Refused", 0, more))
+        return
+    }
+    if how.deed == "to" {
+        const target = "Location: " + how.value + "\r\n"
+        say(connection, headOf("302 Found", 0, target))
+        return
+    }
+    const data = contentOf(path) else {
+        say(connection, headOf("404 Not Found", 0, ""))
+        return
+    }
+    if how.deed != "cut" && how.deed != "stall" {
+        plain(connection, request, how, data)
+        return
+    }
+    const count = numberFrom(how.value)
+    say(connection, headOf("200 OK", lengthOf(data), more))
+    sendAll(connection, sliceOf(data, 0, count))
+    if how.deed == "stall" {
+        hold(connection, directory)
+    }
+}
+
+fn converse(connection i32, directory String) void {
+    const request = askedOn(connection) else {
+        return
+    }
+    const line = f"${request.path}|${request.range}|${request.condition}\n"
+    const file = directory + "/" + logName
+    put(file, wordsIn(file) + line)
+    answer(connection, directory, request)
+}
+
+task serveFolder(listener i32, $directory String) void {
+    const poller = linux.NewPoller() else {
+        panic("no poller")
+    }
+    poller.Watch(listener, 1) else {
+        panic("no watch")
+    }
+    while missing(directory + "/" + stopName) {
+        const ready = poller.Wait(20) else {
+            continue
+        }
+        if ready.TimedOut continue
+        const came = linux.Accept(listener) else {
+            continue
+        }
+        converse(came.Descriptor, directory)
+        linux.CloseDescriptor(came.Descriptor)
+    }
+    linux.CloseDescriptor(listener)
+}
+
+// A server for the files of one directory. It ends with the value.
+struct Server {
+    // Holds the address of the directory, without a slash at its end.
+    URL String
+    // Names the directory.
+    Directory String
+    pool own worker.Pool
+
+    fn drop(&self) void {
+        put(self.Directory + "/" + stopName, "")
+    }
+
+    // Serves these words under a name.
+    fn Put(self, name String, words String) void {
+        put(self.Directory + "/" + name, words)
+    }
+
+    // Serves these bytes under a name.
+    fn PutBytes(self, name String, data bytes.Bytes) void {
+        const path = self.Directory + "/" + name
+        gofiles.WriteFileMode(path, data, 420) else reason {
+            panic(reason)
+        }
+    }
+
+    // Says how a file is treated, one rule a line:
+    // `status CODE TIMES`, `to URL TIMES`, `drop - TIMES` closes without
+    // an answer, `cut BYTES TIMES` closes in the middle, `stall BYTES
+    // TIMES` stops in the middle, `deaf - TIMES` ignores the condition of
+    // a range, and `tag TAG` names the version of the file.
+    fn Rule(self, name String, rules String) void {
+        put(self.Directory + "/" + name + RuleSuffix, rules + "\n")
+    }
+
+    // Returns the requests that came, each as `path|range|if-range`.
+    fn Requests(self) texts.List {
+        const words = wordsIn(self.Directory + "/" + logName)
+        var out = texts.NewList()
+        const lines = texts.Split(words, 10)
+        for index in 0..lines.Len() {
+            const line = lines.At(index)
+            if line != "" {
+                out.Append(text.Copy(line))
+            }
+        }
+        out
+    }
+
+    // Counts the requests for a file.
+    fn Count(self, name String) i32 {
+        const all = self.Requests()
+        var count = 0
+        for index in 0..all.Len() {
+            if text.StartsWith(all.At(index), "/" + name + "|") {
+                count += 1
+            }
+        }
+        count
+    }
+
+    // Forgets the requests that came.
+    fn Forget(self) void {
+        put(self.Directory + "/" + logName, "")
+    }
+}
+
+// Serves a new, empty directory below another one, on a free port of this
+// computer.
+fn Start(parent String) own Server {
+    const made = gofiles.MakeTemporaryDirectory(parent, "testfeed-")
+    const directory = made else reason {
+        panic(reason)
+    }
+    const listener = linux.ListenInternet("127.0.0.1:0") else error {
+        panic(linux.Describe(error))
+    }
+    const place = linux.LocalAddress(listener) else error {
+        panic(linux.Describe(error))
+    }
+    const pool = worker.NewPool(1)
+    const served = text.Copy(directory)
+    pool.Start(spawn serveFolder(listener, $served))
+    own Server { URL = "http://" + place Directory = directory pool }
+}

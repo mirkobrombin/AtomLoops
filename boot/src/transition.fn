@@ -1,0 +1,184 @@
+package bootkit
+
+import std.format
+import std.parse
+import std.text
+
+// Returns the number a release name ends with, which is also the version
+// of its kernel image.
+fn ReleaseNumber(version String) Option<i64> {
+    const size = text.ByteLen(version)
+    var start = size
+    while start > 0 && ByteAt(version, start - 1) >= 48 &&
+        ByteAt(version, start - 1) <= 57 {
+        start -= 1
+    }
+    if start == size return .None
+    const number = parse.I64(Slice(version, start, size)) else {
+        return .None
+    }
+    .Some(number)
+}
+
+fn twoDigits(value u64) String {
+    if value < 10 return "0" + format.U64(value)
+    format.U64(value)
+}
+
+fn fourDigits(value u64) String {
+    var out = format.U64(value)
+    while text.ByteLen(out) < 4 {
+        out = "0" + out
+    }
+    out
+}
+
+// Writes a moment, given in seconds since 1970, as UTC in RFC 3339.
+fn Timestamp(seconds u64) String {
+    const days = seconds / 86400
+    const rest = seconds % 86400
+    const shifted = days + 719468
+    const era = shifted / 146097
+    const dayOfEra = shifted % 146097
+    const yearOfEra = (
+        dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096
+    ) / 365
+    const dayOfYear = dayOfEra - (
+        yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100
+    )
+    const shiftedMonth = (dayOfYear * 5 + 2) / 153
+    const day = dayOfYear - (shiftedMonth * 153 + 2) / 5 + 1
+    var month = shiftedMonth + 3
+    var year = yearOfEra + era * 400
+    if month > 12 {
+        month -= 12
+        year += 1
+    }
+    fourDigits(year) + "-" + twoDigits(month) + "-" + twoDigits(day) + "T" +
+        twoDigits(rest / 3600) + ":" + twoDigits(rest % 3600 / 60) + ":" +
+        twoDigits(rest % 60) + "Z"
+}
+
+fn stableState() String {
+    "stable"
+}
+
+fn updatingState() String {
+    "updating"
+}
+
+methods Deployment {
+    // Stages a release: it boots next, with a full budget of attempts.
+    fn Deploy(&self, version String) void {
+        self.RootFS.Pending = text.Copy(version)
+        self.RootFS.BootAttempts = self.RootFS.MaxAttempts
+        const number = ReleaseNumber(version)
+        match number {
+            None: {}
+            Some(found): {
+                self.Kernelcache.PendingVersion = found
+            }
+        }
+        self.Kernelcache.State = updatingState()
+        self.Kernelcache.StableBoots = 0
+    }
+
+    fn promote(&self, now u64) void {
+        self.RootFS.LastKnownGood = text.Copy(self.RootFS.Current)
+        self.RootFS.LastKnownGoodAt = Timestamp(now)
+        self.RootFS.Pending = ""
+        self.RootFS.PendingHash = ""
+        self.RootFS.BootAttempts = 0
+        self.Kernelcache.PendingVersion = 0
+        self.Kernelcache.StableBoots = 0
+        self.Kernelcache.State = stableState()
+        self.AntiRollback.CounterValue = self.Kernelcache.CurrentVersion
+        self.AntiRollback.LastUpdated = Timestamp(now)
+    }
+
+    // Counts a good boot of the pending release and reports whether that
+    // made it the installed one for good.
+    fn RecordGoodBoot(&self, identityConfirmed bool, now u64) bool {
+        if !self.HasPending() return false
+        if self.RootFS.Current != self.RootFS.Pending {
+            self.RootFS.Rollback = text.Copy(self.RootFS.Current)
+            self.RootFS.Current = text.Copy(self.RootFS.Pending)
+            self.Kernelcache.CurrentVersion = self.Kernelcache.PendingVersion
+        }
+        self.Kernelcache.StableBoots += 1
+        self.RootFS.BootAttempts = self.RootFS.MaxAttempts
+        const boots = self.Kernelcache.StableBoots
+        const stable = boots >= self.Kernelcache.StableThreshold
+        if identityConfirmed && stable {
+            self.promote(now)
+            return true
+        }
+        false
+    }
+
+    // Makes the running pending release the installed one at once.
+    fn PromoteRunning(&self, now u64) void {
+        if self.HasPending() {
+            self.promote(now)
+        }
+    }
+
+    // Returns the release the next boot starts.
+    fn BootVersion(self) String {
+        if self.HasPending() return text.Copy(self.RootFS.Pending)
+        text.Copy(self.RootFS.Current)
+    }
+
+    // Takes one attempt off the pending release and reports whether none
+    // is left.
+    fn DecrementBootAttempt(&self) bool {
+        if !self.HasPending() return false
+        if self.RootFS.BootAttempts > 0 {
+            self.RootFS.BootAttempts -= 1
+        }
+        self.RootFS.BootAttempts <= 0
+    }
+
+    // Goes back to the last release known to work, dropping the pending one.
+    fn Rollback(&self) void {
+        if self.RootFS.LastKnownGood != "" {
+            self.RootFS.Current = text.Copy(self.RootFS.LastKnownGood)
+        }
+        if self.RootFS.LastKnownGood == "" && self.RootFS.Rollback != "" {
+            self.RootFS.Current = text.Copy(self.RootFS.Rollback)
+        }
+        const number = ReleaseNumber(self.RootFS.Current)
+        match number {
+            None: {}
+            Some(found): {
+                self.Kernelcache.CurrentVersion = found
+            }
+        }
+        self.RootFS.Pending = ""
+        self.RootFS.PendingHash = ""
+        self.RootFS.BootAttempts = 0
+        self.Kernelcache.PendingVersion = 0
+        self.Kernelcache.StableBoots = 0
+        self.Kernelcache.State = stableState()
+    }
+
+    // Stages a version of a firmware bundle and reports whether it is above
+    // the floor the bundle may not go below.
+    fn DeployFirmware(&self, name String, version i64, hash String) bool {
+        var bundle = self.Firmware.Named(name)
+        if version <= bundle.MinVersion return false
+        bundle.PendingVersion = version
+        bundle.PendingHash = text.Copy(hash)
+        bundle.State = updatingState()
+        bundle.ProbeConfirms = 0
+        self.Firmware.Put($bundle)
+        true
+    }
+
+    // Reports whether the pending release ran out of attempts with nothing
+    // to go back to.
+    fn NeedsRecovery(self) bool {
+        self.HasPending() && self.RootFS.BootAttempts <= 0 &&
+            self.RootFS.LastKnownGood == ""
+    }
+}

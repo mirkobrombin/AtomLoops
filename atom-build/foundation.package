@@ -1,0 +1,14 @@
+format foundation.package/v1
+name atombuild
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+test_source tests
+dependency atomcore ^1.0.0 path ../core
+dependency flate ^0.1.1 registry foundation
+dependency gofiles ^0.1.3 registry foundation
+dependency gojson ^0.1.0 registry foundation
+dependency linux ^0.2.21 registry foundation
+dependency texts ^0.1.15 registry foundation

@@ -1,0 +1,612 @@
+package atomcore
+
+import linux
+import std.array
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// Why a transfer failed, where that changes what to do next.
+enum FailureKind {
+    // Asking again may help or may not.
+    Other
+    // The file does not fit on the disk.
+    NoSpace
+    // The server sent the request somewhere it must not go.
+    Redirect
+    // Whoever asked gave it up.
+    Stopped
+}
+
+// A transfer that failed.
+struct FetchFailure {
+    // Says what went wrong.
+    Text String
+    // Tells the failures that need care apart.
+    Kind FailureKind
+    // Holds the status of the answer that was refused, or 0.
+    Status i32
+
+    // Reports whether asking again a little later may help.
+    fn Passing(self) bool {
+        if self.Status != 0 return retryable(self.Status)
+        match self.Kind {
+            Stopped: false
+            _: true
+        }
+    }
+}
+
+fn failure(words String) FetchFailure {
+    const kind FailureKind = .Stopped if words == stoppedWords else .Other
+    FetchFailure { Text = text.Copy(words) Kind = kind Status = 0 }
+}
+
+// How the end of an answer is known.
+enum bodyEnd {
+    Counted
+    Chunked
+    Closed
+}
+
+// The head of an answer.
+struct answerHead {
+    status i32
+    headers texts.List
+    // Counts the bytes that follow, or -1 when the server did not say.
+    length i64
+    end bodyEnd
+    // Tells that the connection can carry another request after it.
+    reusable bool
+
+    fn header(self, name String) String {
+        const wanted = texts.Lower(name)
+        for index in 0..self.headers.Len() {
+            const halves = texts.Cut(self.headers.At(index), ":")
+            if texts.Lower(halves.Before) != wanted continue
+            return texts.TrimSpace(halves.After)
+        }
+        ""
+    }
+
+    // Returns what tells this version of the file from another: a strong
+    // entity tag, or the time it changed.
+    fn validator(self) String {
+        const tag = self.header("ETag")
+        if tag != "" && !text.StartsWith(tag, "W/") return tag
+        self.header("Last-Modified")
+    }
+}
+
+fn statusOf(line String) Result<i32, String> {
+    const halves = texts.Cut(line, " ")
+    const known = text.StartsWith(line, "HTTP/1.")
+    const number = partNumber(texts.Cut(halves.After, " ").Before) else 0
+    const status = i32.From(number) else 0
+    if !known || status < 100 || status > 999 {
+        return .Err("malformed HTTP response " + texts.Quoted(line))
+    }
+    .Ok(status)
+}
+
+fn withoutBody(status i32) bool {
+    status < 200 || status == 204 || status == 304
+}
+
+fn headOf(status i32, line String, headers texts.List) answerHead {
+    var head = answerHead {
+        status
+        headers = headers.Copy()
+        length = -1
+        end = .Closed
+        reusable = !text.StartsWith(line, "HTTP/1.0")
+    }
+    if texts.Lower(head.header("Connection")) == "close" {
+        head.reusable = false
+    }
+    const coded = texts.Lower(head.header("Transfer-Encoding"))
+    const counted = partNumber(head.header("Content-Length")) else -1
+    if withoutBody(status) {
+        head.length = 0
+        head.end = .Counted
+        return head
+    }
+    if coded == "chunked" {
+        head.end = .Chunked
+        return head
+    }
+    if counted >= 0 {
+        head.length = counted
+        head.end = .Counted
+        return head
+    }
+    head.reusable = false
+    head
+}
+
+fn readHead(
+    &link wire,
+    deadline i64,
+    &watch Watch
+) Result<answerHead, String> {
+    while true {
+        const line = link.line(deadline, &watch)?
+        const status = statusOf(line)?
+        var headers = texts.NewList()
+        while true {
+            const header = link.line(deadline, &watch)?
+            if header == "" break
+            if headers.Len() > 256 return .Err("too many headers")
+            headers.Append($header)
+        }
+        // What comes before the answer itself.
+        if status >= 100 && status < 200 continue
+        return .Ok(headOf(status, line, headers))
+    }
+    .Err("no answer")
+}
+
+// What part of a file to ask for.
+struct wantedPart {
+    offset i64
+    // Counts the bytes wanted, or 0 for all the rest.
+    count i64
+    // Asks for the part only while the file is this version.
+    validator String
+
+    fn lines(self) String {
+        const start = format.I64(self.offset)
+        if self.count > 0 {
+            return f"Range: bytes=${start}-" +
+                f"${self.offset + self.count - 1}\r\n"
+        }
+        if self.offset <= 0 return ""
+        const range = f"Range: bytes=${start}-\r\n"
+        if self.validator == "" return range
+        range + f"If-Range: ${self.validator}\r\n"
+    }
+}
+
+fn wholeFile() wantedPart {
+    wantedPart { offset = 0 count = 0 validator = "" }
+}
+
+// An answer whose body is still on its way.
+struct webAnswer {
+    head answerHead
+    link own wire
+    place String
+    // Counts the bytes left in the body, or in the chunk under way.
+    left i64
+    over bool
+
+    // Waits until some of the body is there. Returns how many bytes can be
+    // taken from the front, or 0 once the body is over.
+    fn more(&self, deadline i64, &watch Watch) Result<usize, String> {
+        if self.over return .Ok(0)
+        if self.left == 0 {
+            self.nextChunk(deadline, &watch)?
+            if self.over return .Ok(0)
+        }
+        if self.link.waiting() == 0 {
+            const came = self.link.fill(deadline, &watch)?
+            if !came return self.ended()
+        }
+        const waiting = self.link.waiting()
+        if self.left < 0 return .Ok(waiting)
+        const left = usize.From(self.left) else waiting
+        .Ok(left if left < waiting else waiting)
+    }
+
+    fn ended(&self) Result<usize, String> {
+        self.over = true
+        self.head.reusable = false
+        if self.left < 0 return .Ok(0)
+        .Err("unexpected EOF")
+    }
+
+    // Counts bytes taken from the front.
+    fn took(&self, count usize) void {
+        if self.left < 0 return
+        const taken = i64.From(count) else 0
+        self.left -= taken
+        if self.left == 0 && self.head.end == .Counted {
+            self.over = true
+        }
+    }
+
+    fn nextChunk(&self, deadline i64, &watch Watch) Result<void, String> {
+        var line = self.link.line(deadline, &watch)?
+        // The end of the chunk before leaves an empty line.
+        if line == "" {
+            line = self.link.line(deadline, &watch)?
+        }
+        const digits = texts.TrimSpace(texts.Cut(line, ";").Before)
+        const size = chunkSize(digits) else {
+            return .Err("invalid byte in chunk length")
+        }
+        self.left = size
+        if size > 0 return .Ok
+        while true {
+            const trailer = self.link.line(deadline, &watch)?
+            if trailer == "" break
+        }
+        self.over = true
+        .Ok
+    }
+
+    // Reads the whole body, at most some bytes of it.
+    fn body(
+        &self,
+        limit i64,
+        deadline i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, String> {
+        const most = u64.From(limit) else 0
+        const builder = bytes.NewBuilder(most + 1) else {
+            return .Err("out of memory")
+        }
+        var out = builder
+        var have i64 = 0
+        while have < limit {
+            const count = self.more(deadline, &watch)?
+            if count == 0 break
+            const room = usize.From(limit - have) else count
+            const taken = count if count < room else room
+            const part = self.link.memory.copied(self.link.start, taken)
+            out.Write(part) else {
+                return .Err("out of memory")
+            }
+            self.link.take(taken)
+            self.took(taken)
+            const added = i64.From(taken) else 0
+            have += added
+        }
+        const data = out.Finish() else {
+            return .Err("out of memory")
+        }
+        .Ok(data)
+    }
+}
+
+fn chunkSize(digits String) Option<i64> {
+    const size = text.ByteLen(digits)
+    if size == 0 || size > 15 return .None
+    var total i64 = 0
+    for index in 0..size {
+        const code = texts.ByteAt(texts.Lower(digits), index)
+        var value i64 = 0
+        if code >= 48 && code <= 57 {
+            const digit = i64.From(code - 48) else 0
+            value = digit
+        } else {
+            if code < 97 || code > 102 return .None
+            const digit = i64.From(code - 87) else 0
+            value = digit
+        }
+        total = total * 16 + value
+    }
+    .Some(total)
+}
+
+fn redirects(status i32) bool {
+    match status {
+        301 | 302 | 303 | 307 | 308: true
+        _: false
+    }
+}
+
+// Asks web servers for files. It keeps one connection open for the next
+// request, as most of them go to the same server.
+struct WebClient {
+    // Holds how long a server may stay silent, in milliseconds.
+    Silence i64
+    context own tlsContext
+    idle array.Array<own wire>
+    idlePlace String
+
+    // Closes the connection kept for the next request, as after a change
+    // of network.
+    fn DropConnections(&self) void {
+        self.idle.Clear()
+        self.idlePlace = ""
+    }
+
+    // Returns when a server that says nothing from now on is given up.
+    fn deadline(self) i64 {
+        milliseconds() + self.Silence
+    }
+
+    fn takeIdle(&self, place String) Option<own wire> {
+        if self.idlePlace != place {
+            self.DropConnections()
+            return .None
+        }
+        self.idlePlace = ""
+        self.idle.Pop()
+    }
+
+    // Keeps the connection of an answer that was read to its end.
+    fn release(&self, $answer own webAnswer) void {
+        const webAnswer { head link place left over } = answer
+        discard left
+        if !over || !head.reusable return
+        self.idle.Push($link)
+        self.idlePlace = place
+    }
+
+    fn connect(
+        &self,
+        address webAddress,
+        &watch Watch
+    ) Result<own wire, String> {
+        const proxy = proxyFor(address)
+        const deadline = self.deadline()
+        const near = eitherOf(proxy, address.place())
+        const split = splitPlace(near, "80")
+        const descriptor = dial(split.host, split.port, deadline, &watch)?
+        const made = plainWire(descriptor)?
+        var link = made
+        if !address.secure return .Ok(link)
+        if proxy != "" {
+            openTunnel(&link, address, deadline, &watch)?
+        }
+        if self.context.address == noAddress() {
+            self.context = trustedContext()?
+        }
+        const session = sessionOver(
+            self.context,
+            link.descriptor,
+            address.host
+        )?
+        session.greet(address.host, deadline, &watch)?
+        link.session = session
+        .Ok(link)
+    }
+
+    fn exchange(
+        &self,
+        $link own wire,
+        address webAddress,
+        part wantedPart,
+        &watch Watch
+    ) Result<own webAnswer, String> {
+        var connection = link
+        const direct = address.secure || proxyFor(address) == ""
+        const target = if direct {
+            text.Copy(address.target)
+        } else {
+            address.url()
+        }
+        const request = f"GET ${target} HTTP/1.1\r\n" +
+            f"Host: ${address.hostLine()}\r\n" +
+            "User-Agent: atomloops\r\nAccept: */*\r\n" + part.lines() +
+            "\r\n"
+        connection.send(request)?
+        const head = readHead(&connection, self.deadline(), &watch)?
+        const over = head.end == .Counted && head.length == 0
+        var left i64 = -1
+        if head.end == .Counted {
+            left = head.length
+        }
+        if head.end == .Chunked {
+            left = 0
+        }
+        .Ok(own webAnswer {
+            head
+            link = connection
+            place = address.scheme() + address.place()
+            left
+            over
+        })
+    }
+
+    // Sends one request. A connection kept from before may have been
+    // closed by the server meanwhile, which costs nothing but a new one.
+    fn request(
+        &self,
+        address webAddress,
+        part wantedPart,
+        &watch Watch
+    ) Result<own webAnswer, String> {
+        if const link = self.takeIdle(address.scheme() + address.place()) {
+            match self.exchange($link, address, part, &watch) {
+                Ok(answer): {
+                    return .Ok(answer)
+                }
+                Err(reason): {
+                    if reason == stoppedWords return .Err(reason)
+                }
+            }
+        }
+        var pause u64 = 20
+        var last = ""
+        for attempt in 0..4 {
+            if attempt > 0 {
+                linux.Pause(pause)
+                pause *= 2
+            }
+            match self.once(address, part, &watch) {
+                Ok(answer): {
+                    return .Ok(answer)
+                }
+                Err(reason): {
+                    last = reason
+                }
+            }
+            if last == stoppedWords break
+        }
+        .Err(last)
+    }
+
+    fn once(
+        &self,
+        address webAddress,
+        part wantedPart,
+        &watch Watch
+    ) Result<own webAnswer, String> {
+        const link = self.connect(address, &watch)?
+        self.exchange($link, address, part, &watch)
+    }
+
+    // Asks for a part of a file and follows redirects, never from a secure
+    // address to one that is not.
+    fn get(
+        &self,
+        url String,
+        part wantedPart,
+        &watch Watch
+    ) Result<own webAnswer, FetchFailure> {
+        var target = text.Copy(url)
+        for hop in 0..7 {
+            const address = parseAddress(target) else reason {
+                return .Err(failure(f"fetch ${target}: ${reason}"))
+            }
+            const answer = self.request(address, part, &watch) else reason {
+                if reason == stoppedWords return .Err(failure(reason))
+                return .Err(failure(f"fetch ${target}: ${reason}"))
+            }
+            if !redirects(answer.head.status) return .Ok(answer)
+            const location = answer.head.header("Location")
+            const refused = refusedRedirect(address, location, hop)
+            if refused != "" {
+                return .Err(FetchFailure {
+                    Text = f"fetch ${target}: unusable redirect: ${refused}"
+                    Kind = .Redirect
+                    Status = 0
+                })
+            }
+            target = redirectTarget(address, location)
+        }
+        .Err(failure(f"fetch ${url}: too many redirects"))
+    }
+
+    // Reads a small answer whole, at most `limit` bytes.
+    fn Read(
+        &self,
+        url String,
+        limit i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, FetchFailure> {
+        const found = self.get(url, wholeFile(), &watch)?
+        var answer = found
+        if answer.head.status != 200 {
+            var refused = failure(f"fetch ${url}: status ${answer.head.status}")
+            refused.Status = answer.head.status
+            return .Err(refused)
+        }
+        const data = answer.body(limit, self.deadline(), &watch) else reason {
+            return .Err(failure(f"fetch ${url}: ${reason}"))
+        }
+        self.release($answer)
+        .Ok(data)
+    }
+
+    // Reads `count` bytes of a file from an offset.
+    fn FetchRange(
+        &self,
+        url String,
+        offset i64,
+        count i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, FetchFailure> {
+        const part = wantedPart { offset count validator = "" }
+        const found = self.get(url, part, &watch)?
+        var answer = found
+        if answer.head.status != 206 {
+            return .Err(failure(
+                    f"fetch ${url}: range ${offset}+${count} answered with " +
+                    f"status ${answer.head.status}"
+                ))
+        }
+        const data = answer.body(count, self.deadline(), &watch) else reason {
+            return .Err(failure(f"fetch ${url}: ${reason}"))
+        }
+        self.release($answer)
+        .Ok(data)
+    }
+}
+
+fn refusedRedirect(from webAddress, location String, hop i32) String {
+    if location == "" return "no location"
+    if hop >= 5 return "too many redirects"
+    const target = redirectTarget(from, location)
+    if !from.secure || text.StartsWith(target, "https://") return ""
+    "refusing redirect to " + texts.Cut(target, "://").Before
+}
+
+// Makes a client with no connection open yet.
+fn NewWebClient() WebClient {
+    discard linux.IgnoreSignal(13)
+    WebClient {
+        Silence = 60_000
+        context = own tlsContext { address = noAddress() }
+        idle = array.New<own wire>()
+        idlePlace = ""
+    }
+}
+
+// Returns the first variable of the environment that has a value, of the
+// names given with a space between them.
+fn EnvironmentWord(names String) String {
+    const list = texts.Fields(names)
+    const lines = texts.Split(linux.Environment(), 0)
+    for index in 0..list.Len() {
+        const prefix = list.At(index) + "="
+        for line in 0..lines.Len() {
+            const entry = lines.At(line)
+            if !text.StartsWith(entry, prefix) continue
+            const halves = texts.Cut(entry, "=")
+            if halves.After != "" return text.Copy(halves.After)
+        }
+    }
+    ""
+}
+
+fn skipsProxy(host String) bool {
+    if host == "localhost" || text.StartsWith(host, "127.") return true
+    if host == "::1" return true
+    const skipped = texts.Split(EnvironmentWord("NO_PROXY no_proxy"), 44)
+    for index in 0..skipped.Len() {
+        const entry = texts.TrimSpace(skipped.At(index))
+        if entry == "" continue
+        if entry == "*" || entry == host return true
+        const dotted = text.StartsWith(entry, ".")
+        const suffix = entry if dotted else f".${entry}"
+        if text.EndsWith(host, suffix) return true
+    }
+    false
+}
+
+// Returns the proxy the environment names for an address, or nothing.
+fn proxyFor(address webAddress) String {
+    const names = "HTTPS_PROXY https_proxy" if address.secure
+    else "HTTP_PROXY http_proxy"
+    const proxy = EnvironmentWord(names)
+    if proxy == "" || skipsProxy(address.host) return ""
+    const named = text.Contains(proxy, "://")
+    const place = proxy if named else f"http://${proxy}"
+    const parsed = parseAddress(place) else {
+        return ""
+    }
+    parsed.place()
+}
+
+fn openTunnel(
+    &link wire,
+    address webAddress,
+    deadline i64,
+    &watch Watch
+) Result<void, String> {
+    const place = address.place()
+    link.send(f"CONNECT ${place} HTTP/1.1\r\nHost: ${place}\r\n\r\n")?
+    const line = link.line(deadline, &watch)?
+    const status = statusOf(line)?
+    while true {
+        const header = link.line(deadline, &watch)?
+        if header == "" break
+    }
+    if status == 200 return .Ok
+    .Err(f"proxyconnect tcp: status ${status}")
+}

@@ -1,0 +1,56 @@
+package main
+
+import atomcore
+
+const firmwareCode = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+const firmwareData = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+const machineData = "out/ovmf_vars.fd"
+
+fn commonOptions(memory i32) String {
+    const flash = "-drive if=pflash,format=raw"
+    f"qemu-system-x86_64 -machine type=q35 -m ${memory} -smp 2 -accel kvm " +
+        f"${flash},readonly=on,file=${firmwareCode} " +
+        f"${flash},file=${machineData}"
+}
+
+fn separateDisks() String {
+    const disk = "-drive if=virtio,format=raw"
+    f" ${disk},file=${espImage},readonly=on" +
+        f" ${disk},file=${systemImage},readonly=on,index=1" +
+        f" ${disk},file=${varImage},index=2"
+}
+
+// Starts what was built in a virtual machine: in this terminal, over VNC, or
+// as an installed disk over SPICE.
+fn startMachine(kind String, port String) Result<void, String> {
+    if atomcore.Missing(machineData) {
+        runLine(f"cp ${firmwareData} ${machineData}")?
+    }
+    match kind {
+        "terminal": {
+            atomcore.Say("[qemu] press Ctrl+A then X to leave")
+            become(commonOptions(1024) + separateDisks() + " -nographic")
+        }
+        "gui": {
+            atomcore.Say("[qemu] connect a VNC viewer to 127.0.0.1:5900")
+            const screen = " -vga std -vnc 127.0.0.1:0"
+            const log = " -serial file:out/qemu-gui-boot.log"
+            become(commonOptions(1024) + separateDisks() + screen + log)
+        }
+        "spice": {
+            demand("out/disk.img", "run atom-build install --image")?
+            atomcore.Say("[qemu] connect to spice://127.0.0.1:" + port)
+            become(commonOptions(2048) + spiceOptions(port))
+        }
+        _: .Err("qemu knows terminal, gui and spice")
+    }
+}
+
+fn spiceOptions(port String) String {
+    const address = "addr=127.0.0.1,disable-ticketing=on"
+    " -drive if=virtio,format=raw,file=out/disk.img -device virtio-vga " +
+        f"-spice port=${port},${address} -device virtio-serial " +
+        "-chardev spicevmc,id=vdagent,name=vdagent -device " +
+        "virtserialport,chardev=vdagent,name=com.redhat.spice.0 " +
+        "-serial file:out/qemu-spice-boot.log -display none"
+}

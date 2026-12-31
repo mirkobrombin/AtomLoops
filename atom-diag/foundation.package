@@ -1,0 +1,9 @@
+format foundation.package/v1
+name atomdiag
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+dependency atomcore ^1.0.0 path ../core
+dependency gofiles ^0.1.3 registry foundation

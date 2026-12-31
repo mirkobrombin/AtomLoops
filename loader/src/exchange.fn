@@ -1,0 +1,70 @@
+package loader
+
+// The number 121665 of the ladder, (486662 - 2) / 4.
+fn ladderNumber() [16]i64 {
+    [56129, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+// Exchanges two elements when the bit is one, with the same steps either way.
+fn exchangeIf(&left [i64], &right [i64], bit i64) void {
+    const nothing i64 = 0
+    const mask = nothing - bit
+    var at usize = 0
+    while at < 16 {
+        const change = mask & (left[at] ^ right[at])
+        left[at] = left[at] ^ change
+        right[at] = right[at] ^ change
+        at += 1
+    }
+}
+
+// Computes X25519 of a scalar and a point.
+fn agreed(secret region, point region) [32]u8 {
+    var scalar = numbersOf(secret)
+    scalar[0] = scalar[0] & 248
+    scalar[31] = (scalar[31] & 127) | 64
+    const x = unpack(numbersOf(point))
+    var a = one()
+    var b = x
+    var c = zero()
+    var d = one()
+    var index = 254
+    while index >= 0 {
+        const bit = scalarBit(scalar, index)
+        exchangeIf(&a, &b, bit)
+        exchangeIf(&c, &d, bit)
+        const e = sum(a, c)
+        const minus = difference(a, c)
+        const other = sum(b, d)
+        const less = difference(b, d)
+        const squared = square(e)
+        const low = square(minus)
+        const first = product(other, minus)
+        const second = product(less, e)
+        const gap = difference(squared, low)
+        b = square(sum(first, second))
+        d = product(square(difference(first, second)), x)
+        a = product(squared, low)
+        c = product(gap, sum(squared, product(gap, ladderNumber())))
+        exchangeIf(&a, &b, bit)
+        exchangeIf(&c, &d, bit)
+        index -= 1
+    }
+    const packed = pack(product(a, inverse(c)))
+    var out [32]u8 = [0; 32]
+    var at usize = 0
+    while at < 32 {
+        const byte = u8.From(packed[at]) else {
+            return [0; 32]
+        }
+        out[at] = byte
+        at += 1
+    }
+    out
+}
+
+fn publicOf(secret region) [32]u8 {
+    var base [32]u8 = [0; 32]
+    base[0] = 9
+    agreed(secret, regionOf(&base))
+}

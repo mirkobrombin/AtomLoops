@@ -1,0 +1,22 @@
+format foundation.package/v1
+name atomcore
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+test_source tests
+native_library c
+native_name atomcore
+native_link ssl target linux
+dependency bootkit ^0.1.0 path ../boot
+dependency crypto ^0.1.6 registry foundation
+dependency flags ^0.1.0 registry foundation
+dependency flate ^0.1.1 registry foundation
+dependency gofiles ^0.1.3 registry foundation
+dependency gojson ^0.1.0 registry foundation
+dependency linux ^0.2.21 registry foundation
+dependency sha2 ^0.1.1 registry foundation
+dependency sysfiles ^0.1.5 registry foundation
+dependency texts ^0.1.15 registry foundation
+dependency testfeed ^1.0.0 path ../testfeed scope test

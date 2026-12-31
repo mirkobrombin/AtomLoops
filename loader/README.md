@@ -1,24 +1,41 @@
-# Atom Loops EFI loader (prototype)
+# Atom Loops EFI loader
 
-A thin custom UEFI loader (v1 feature-complete; QEMU+OVMF+swtpm verified) for the "one continuous surface" boot: it paints frame
-zero of the surface in EFI, reads `deployment.json` from the ESP to pick the image
-(active / pending / recovery via the shared slot-selection logic), measures into the
-TPM, and chain-loads the signed UKI, preserving the framebuffer so there is no black
-frame at handoff.
+The program the firmware starts. It paints the boot screen, picks a slot from
+`boot-state` on the ESP, checks the signature and the version of its kernel,
+measures it into the TPM and starts it. When a slot cannot start, the next good
+one does, and recovery is the last.
 
-Written in **Zig** (pinned 0.16.0), in a deliberately Go-explicit style: every
-fallible call is checked at the call site, no hidden control flow, no panics in
-normal paths. Zig was picked because `std.os.uefi` is in-tree (offline builds,
-no external deps), and `zig cc` / `@cImport` make it our incremental C-replacement
-for the rest of the native bits (boot-splash, preload shims, utilities) too.
+While it waits two seconds for a key it already reads and checks the kernel, so
+a normal start does not pay for the signature check. Any key opens the chooser;
+Ctrl+Shift+D shows what the loader did so far.
 
-## Status
-- [x] Phase 1: toolchain + UEFI entry + console banner -> `bootx64.efi` (PE32+ EFI app)
-- [x] Phase 2: GOP frame-zero surface paint (fills the backdrop color)
-- [x] Phase 6: read ESP deployment.json + PickBootTarget slot select -> chainload (QEMU-verified)
-- [x] Phase 7: Ed25519 self-verify of the selected slot before chaining (QEMU-verified, valid accepted + tampered rejected)
-- [x] Phase 3-4: LoadImage/StartImage chainload from the ESP (QEMU-verified via stage2)
-- [ ] Phase 5: TPM PCR measurement; hidden in-surface image chooser
+## Build
+
+    atom-build loader x86_64 root.pub     # out/bootx64.efi
+    atom-build loader aarch64 root.pub    # out/bootaa64.efi
+
+Without a key the loader trusts the development one in `src/rootkey.fn`. Next to
+it comes `out/stage2-ARCH.efi`, which stands for a kernel in trials.
+
+## Layout
+
+`src/` is the loader itself, an ordinary library: its tests run on Linux with
+`foundationc test loader`. `x86_64/` and `aarch64/` hold the entry point and the
+few steps the language cannot express, as machine code:
+
+| Name | x86_64 | aarch64 | Does |
+| --- | --- | --- | --- |
+| `atom_context_hook` | 2 instructions | 2 instructions | returns the address of the runtime state |
+| `atom_nothing_hook` | 2 instructions | 2 instructions | returns zero, for hooks the loader does not use |
+| `atom_halt_hook` | 2 instructions | 2 instructions | stops after a failed check |
+| `atom_move` | 19 instructions | 23 instructions | copies memory, overlapping or not |
+| `atom_fill` | 9 instructions | 14 instructions | fills memory with a byte |
+| `atom_compare` | 12 instructions | 9 instructions | compares memory |
+| `atom_probe` | 1 instruction | 1 instruction | accepts a large stack frame |
+| `atom_clock_code` | 4 instructions | 2 instructions | reads the cycle counter |
+
+The assembler sources of these bytes are in `x86_64/hooks.s` and
+`aarch64/hooks.s`.
 
 ## Kernel families
 
@@ -28,11 +45,5 @@ firmware hands over. A board whose family has its own kernels boots
 on the ESP, and the mainline `kernelcache-<slot>.efi` otherwise.
 
 | compatible | family |
-|---|---|
+| --- | --- |
 | `nvidia,tegra234` | `l4t` |
-
-## Build
-    ./build.sh        # needs zig 0.16.0 on PATH (or ZIG=/path/to/zig)
-
-## Test (later)
-Boot bootx64.efi under QEMU + OVMF, or drop it on an ESP as EFI/BOOT/BOOTX64.EFI.

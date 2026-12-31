@@ -1,0 +1,12 @@
+format foundation.package/v1
+name atomd
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+test_source tests
+dependency atomcore ^1.0.0 path ../core
+dependency gojson ^0.1.0 registry foundation
+dependency linux ^0.2.21 registry foundation
+dependency texts ^0.1.15 registry foundation

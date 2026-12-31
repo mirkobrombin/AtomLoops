@@ -1,0 +1,230 @@
+package main
+
+import atomcore
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Hears the signals that end the daemon, also while it downloads.
+struct stopSignals implements atomcore.Watch {
+    descriptor i32
+    heard bool
+
+    // Forgets how far the transfer is.
+    fn Progress(&self, done i64, total i64) void {
+        discard done
+        discard total
+    }
+
+    // Reports whether the daemon was told to end.
+    fn Stopped(&self) bool {
+        if self.heard || self.descriptor < 0 return self.heard
+        self.heard = match linux.NextSignal(self.descriptor) {
+            Ok(_): true
+            Err(_): false
+        }
+        self.heard
+    }
+
+    // Waits for a signal, or for some milliseconds; -1 waits for as long as
+    // it takes.
+    fn wait(&self, poller linux.Poller, limit i64) void {
+        if self.Stopped() return
+        const ready = poller.Wait(limit) else {
+            // An interrupted wait only looks at the clock again.
+            return
+        }
+        if ready.TimedOut return
+        discard self.Stopped()
+    }
+}
+
+// The update check that runs on a schedule.
+struct updateCheck {
+    errand atomcore.Errand
+    stager atomcore.Stager
+    schedule atomcore.Schedule
+    history String
+    last i64
+
+    fn run(&self, &signals stopSignals) void {
+        const now = atomcore.UnixNow()
+        if !self.schedule.Due(self.last, now) return
+        self.last = now
+        self.errand.Now = now
+        const errand = self.errand.Clone()
+        match self.stager.Stage(errand, &signals) {
+            Ok(line): {
+                atomcore.Say("atomd: " + line)
+                recordEvent(self.history, "stage", line)
+                atomcore.Emit(atomcore.LogAtomd, atomcore.LogUpdateStaged)
+            }
+            Err(reason): atomcore.Say(
+                "atomd: scheduler: job update-check error: " + reason
+            )
+        }
+    }
+}
+
+fn recordEvent(path String, name String, detail String) void {
+    match atomcore.AppendEvent(path, name, detail, atomcore.UnixNow()) {
+        Ok: {}
+        // The history is best effort.
+        Err(_): {}
+    }
+}
+
+fn daemonCommand() atomcore.CommandLine {
+    var command = commandNamed("run")
+    addHealth(&command)
+    command.Text(
+        "manifest",
+        "",
+        "manifest URL to poll for updates (empty = greenboot only)"
+    )
+    command.Text("pubkey", defaultRoot, "root public key file")
+    command.Text("cron", "0 * * * *", "update-check cron (default hourly)")
+    command.Text(
+        "revocation",
+        "",
+        "root-signed revocation list URL (empty to skip)"
+    )
+    addCounter(&command)
+    command.Text("audit", defaultHistory, "update-history log")
+    addMarker(&command, "atomd inert")
+    addSlots(&command, stagedImages, stagedKernels)
+    command.Text("firmware-dir", defaultFirmware, stagedFirmware)
+    command
+}
+
+fn confirmBoot(
+    command atomcore.CommandLine,
+    machine atomcore.Machine
+) void {
+    const store = counterOf(command)
+    const said = atomcore.BootSuccess(
+        machine,
+        command.Flags.Text("wal"),
+        command.Flags.Text("health-dir"),
+        store,
+        slotsOf(command),
+        atomcore.UnixNow()
+    )
+    match said {
+        Ok(line): {
+            atomcore.Say(line)
+            recordEvent(command.Flags.Text("audit"), "boot-success", line)
+            recordBoot(atomcore.LogUpdateHealthy)
+            markSlot(machine)
+        }
+        Err(reason): {
+            atomcore.Note("atomd: boot-success: " + reason)
+            recordBoot(atomcore.LogFail)
+        }
+    }
+}
+
+fn checkFor(
+    command atomcore.CommandLine,
+    machine atomcore.Machine,
+    root bytes.Bytes
+) Option<updateCheck> {
+    const schedule = atomcore.ParseSchedule(command.Flags.Text("cron")) else {
+        return .None
+    }
+    var errand = atomcore.NewErrand(
+        machine,
+        command.Flags.Text("wal"),
+        slotsOf(command),
+        command.Flags.Text("manifest"),
+        root,
+        atomcore.UnixNow()
+    )
+    errand.Revocation = command.Flags.Text("revocation")
+    .Some(updateCheck {
+        errand
+        stager = atomcore.NewStager(machine)
+        schedule
+        history = command.Flags.Text("audit")
+        last = -1
+    })
+}
+
+fn untilNextMinute() i64 {
+    const now = atomcore.UnixNow()
+    (60 - now % 60) * 1_000
+}
+
+fn followSchedule(
+    command atomcore.CommandLine,
+    machine atomcore.Machine,
+    poller linux.Poller,
+    &signals stopSignals
+) i32 {
+    const forever i64 = -1
+    if command.Flags.Text("manifest") == "" {
+        atomcore.Say("atomd: scheduler: started")
+        while !signals.heard {
+            signals.wait(poller, forever)
+        }
+        return 0
+    }
+    const root = atomcore.ReadFile(command.Flags.Text("pubkey")) else reason {
+        atomcore.Note("atomd: read pubkey: " + reason)
+        return 1
+    }
+    const found = checkFor(command, machine, root)
+    atomcore.Say("atomd: scheduler: started")
+    match found {
+        // A schedule nobody can read never comes due.
+        None: {
+            while !signals.heard {
+                signals.wait(poller, forever)
+            }
+        }
+        Some(made): {
+            var check = made
+            while !signals.heard {
+                check.run(&signals)
+                signals.wait(poller, untilNextMinute())
+            }
+        }
+    }
+    0
+}
+
+// Confirms the boot, then looks for updates on a schedule when it knows
+// where they are, until it is told to end.
+fn runDaemon(arguments texts.List) i32 {
+    var command = daemonCommand()
+    if const status = command.Read(arguments) return status
+    const watched = linux.WatchSignals("15 2") else error {
+        atomcore.Note("atomd: " + linux.Describe(error))
+        return 1
+    }
+    const poller = linux.NewPoller() else error {
+        atomcore.Note("atomd: " + linux.Describe(error))
+        return 1
+    }
+    poller.Watch(watched, 1) else error {
+        atomcore.Note("atomd: " + linux.Describe(error))
+        return 1
+    }
+    var signals = stopSignals { descriptor = watched heard = false }
+    const marker = command.Flags.Text("installed-marker")
+    if !isInstalled(marker) {
+        liveSystem(
+            marker,
+            "staying inert: no boot-success, no counter, no update checks"
+        )
+        const forever i64 = -1
+        while !signals.heard {
+            signals.wait(poller, forever)
+        }
+        return 0
+    }
+    const machine = machineFor(command)
+    confirmBoot(command, machine)
+    followSchedule(command, machine, poller, &signals)
+}

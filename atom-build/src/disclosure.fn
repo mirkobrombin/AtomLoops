@@ -1,0 +1,169 @@
+package main
+
+import atomcore
+import gojson
+import std.bytes
+import std.text
+import texts
+
+
+// What a pull request says about the help of an assistant.
+struct declaration {
+    mode String
+    problem String
+}
+
+// Returns what follows a label at the start of a line, whatever the case of
+// its letters.
+fn afterLabel(line String, label String) Option<String> {
+    if !text.StartsWith(texts.Lower(line), label) return .None
+    const start = text.ByteLen(label)
+    .Some(texts.Slice(line, start, text.ByteLen(line)))
+}
+
+fn declared(body String) declaration {
+    const lines = texts.Lines(body)
+    var count = 0
+    var mode = "none"
+    for index in 0..lines.Len() {
+        const line = texts.TrimSpace(lines.At(index))
+        if const rest = afterLabel(line, "ai assistance:") {
+            count += 1
+            mode = texts.Lower(texts.TrimSpace(texts.Cut(rest, ":").Before))
+        }
+    }
+    if count > 1 {
+        return declaration {
+            mode = ""
+            problem = "Keep one AI assistance declaration in the pull " +
+                "request."
+        }
+    }
+    if mode == "none" || mode == "trivial" || mode == "disclosed" {
+        return declaration { mode problem = "" }
+    }
+    declaration {
+        mode = ""
+        problem = "AI assistance must be none, trivial, or disclosed."
+    }
+}
+
+// Reports whether a trailer names a tool and its model: `tool:model`.
+fn namesTool(value String) bool {
+    const halves = texts.Cut(value, ":")
+    if !halves.Found || halves.Before == "" return false
+    const model = texts.TrimSpace(halves.After)
+    if model == "" || texts.Fields(model).Len() != 1 return false
+    text.StartsWith(halves.After, model)
+}
+
+// How a commit tells about the help it had.
+struct trailers {
+    tools i32
+    scopes i32
+    valid bool
+}
+
+fn trailersOf(message String) trailers {
+    var out = trailers { tools = 0 scopes = 0 valid = true }
+    const lines = texts.Lines(message)
+    for index in 0..lines.Len() {
+        const line = lines.At(index)
+        if const tool = afterLabel(line, "assisted-by:") {
+            out.tools += 1
+            out.valid = out.valid && namesTool(tool)
+        }
+        if const scope = afterLabel(line, "ai-scope:") {
+            out.scopes += 1
+            out.valid = out.valid && texts.TrimSpace(scope) != ""
+        }
+        if const _ = afterLabel(line, "ai scope:") {
+            out.scopes += 1
+            out.valid = false
+        }
+    }
+    out
+}
+
+// Checks that a pull request and its commits tell the same thing. It returns
+// one line for each problem.
+fn disclosureProblems(body String, commits texts.List) texts.List {
+    var out = texts.NewList()
+    const said = declared(body)
+    if said.problem != "" {
+        out.Append(text.Copy(said.problem))
+    }
+    var disclosed = 0
+    for index in 0..commits.Len() {
+        const halves = texts.Cut(commits.At(index), " ")
+        const found = trailersOf(halves.After)
+        if found.tools + found.scopes == 0 {
+            continue
+        }
+        disclosed += 1
+        if !found.valid || found.tools == 0 || found.scopes == 0 {
+            out.Append(
+                texts.Slice(halves.Before, 0, 7) +
+                " must contain valid Assisted-by and AI-Scope trailers."
+            )
+        }
+    }
+    if said.problem != "" return out
+    if said.mode == "disclosed" && disclosed == 0 {
+        out.Append(
+            "AI assistance is disclosed, but no commit contains the " +
+            "required trailers."
+        )
+    }
+    if said.mode != "disclosed" && disclosed > 0 {
+        out.Append(
+            "Set AI assistance to disclosed when a commit contains " +
+            "disclosure trailers."
+        )
+    }
+    out
+}
+
+// Reads a commit written as {"sha": ..., "message": ...} and returns both
+// parts with a space in between.
+fn commitFrom(line String) Result<String, String> {
+    const opened = gojson.NewDecoder(bytes.FromText(line)) else reason {
+        return .Err(reason + "")
+    }
+    var decoder = opened
+    var sha = ""
+    var message = ""
+    const of = atomcore.FieldsOf("Commit", "")
+    const top = decoder.Object(decoder.Root(), gojson.Top("Commit"))
+    match top {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                of.Word(&decoder, member, "sha", &sha)
+                of.Word(&decoder, member, "message", &message)
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason + "")
+    }
+    .Ok(sha + " " + message)
+}
+
+// Checks the pull request in PULL_REQUEST_BODY against a file with one of
+// its commits on each line.
+fn checkPullRequest(path String) Result<void, String> {
+    const lines = texts.Lines(atomcore.ReadText(path)?)
+    var commits = texts.NewList()
+    for index in 0..lines.Len() {
+        if texts.TrimSpace(lines.At(index)) == "" {
+            continue
+        }
+        commits.Append(commitFrom(lines.At(index))?)
+    }
+    const body = atomcore.EnvironmentWord("PULL_REQUEST_BODY")
+    const problems = disclosureProblems(body, commits)
+    if problems.Len() == 0 return .Ok
+    .Err(texts.Join(problems, "\n"))
+}

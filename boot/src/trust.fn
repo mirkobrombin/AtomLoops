@@ -1,0 +1,558 @@
+package bootkit
+
+import ed25519
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.json
+import std.parse
+import std.text
+import texts
+
+fn digits(value String, start u64, count u64) Option<u64> {
+    const number = parse.U64(Slice(value, start, start + count)) else {
+        return .None
+    }
+    .Some(number)
+}
+
+fn numberOr(value Option<u64>, missing u64) u64 {
+    match value {
+        None: missing
+        Some(found): found
+    }
+}
+
+// Counts the days from 1970-01-01 to a date of the proleptic Gregorian
+// calendar.
+fn daysFromCivil(year u64, month u64, day u64) u64 {
+    var y = year
+    if month <= 2 {
+        y -= 1
+    }
+    const era = y / 400
+    const yearOfEra = y - era * 400
+    var shifted = month + 9
+    if month > 2 {
+        shifted = month - 3
+    }
+    const dayOfYear = (shifted * 153 + 2) / 5 + day - 1
+    const dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 +
+        dayOfYear
+    era * 146097 + dayOfEra - 719468
+}
+
+// Reads the zone that ends an RFC 3339 time: `Z`, or a signed offset. The
+// result is seconds to subtract, with `ahead` telling the sign.
+struct zone {
+    seconds u64
+    ahead bool
+    valid bool
+}
+
+fn zoneAt(value String, position u64) zone {
+    const size = text.ByteLen(value)
+    const mark = ByteAt(value, position)
+    if (mark == 90 || mark == 122) && position + 1 == size {
+        return zone { seconds = 0 ahead = true valid = true }
+    }
+    if (mark != 43 && mark != 45) || position + 6 != size ||
+        ByteAt(value, position + 3) != 58 {
+        return zone { seconds = 0 ahead = true valid = false }
+    }
+    const hours = digits(value, position + 1, 2)
+    const minutes = digits(value, position + 4, 2)
+    zone {
+        seconds = numberOr(hours, 0) * 3600 + numberOr(minutes, 0) * 60
+        ahead = mark == 43
+        valid = true
+    }
+}
+
+// Reports whether the marks of a moment are at their places.
+fn timeShaped(value String) bool {
+    const letter = ByteAt(value, 10)
+    ByteAt(value, 4) == 45 && ByteAt(value, 7) == 45 &&
+        ByteAt(value, 13) == 58 && ByteAt(value, 16) == 58 &&
+        (letter == 84 || letter == 116)
+}
+
+fn validTime(day u64, hour u64, minute u64, second u64) bool {
+    day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 60
+}
+
+fn afterDigits(value String, start u64) u64 {
+    var position = start
+    while ByteAt(value, position) >= 48 && ByteAt(value, position) <= 57 {
+        position += 1
+    }
+    position
+}
+
+// Parses an RFC 3339 time such as `2027-01-13T15:37:43Z` into seconds since
+// 1970, ignoring any fraction of a second.
+fn ParseRFC3339(value String) Option<u64> {
+    if text.ByteLen(value) < 20 return .None
+    if !timeShaped(value) return .None
+    const year = numberOr(digits(value, 0, 4), 0)
+    const month = numberOr(digits(value, 5, 2), 0)
+    const day = numberOr(digits(value, 8, 2), 0)
+    const hour = numberOr(digits(value, 11, 2), 99)
+    const minute = numberOr(digits(value, 14, 2), 99)
+    const second = numberOr(digits(value, 17, 2), 99)
+    if year < 1970 || month < 1 || month > 12 return .None
+    if !validTime(day, hour, minute, second) return .None
+    var position u64 = 19
+    if ByteAt(value, position) == 46 {
+        position = afterDigits(value, position + 1)
+    }
+    const days = daysFromCivil(year, month, day)
+    const local = days * 86_400 + hour * 3600 + minute * 60 + second
+    withoutZone(local, value, position)
+}
+
+// Turns the time of a zone into the one everybody shares.
+fn withoutZone(local u64, value String, position u64) Option<u64> {
+    const offset = zoneAt(value, position)
+    if !offset.valid return .None
+    if !offset.ahead return .Some(local + offset.seconds)
+    if offset.seconds > local return .None
+    .Some(local - offset.seconds)
+}
+
+fn takeText(&object json.Object, key String) String {
+    const value = object.Take(key)
+    match value {
+        None: ""
+        Some(found): match found {
+            Text(content): content
+            _: ""
+        }
+    }
+}
+
+fn takeNumber(&object json.Object, key String) u64 {
+    const value = object.Take(key)
+    match value {
+        None: 0
+        Some(found): match found {
+            Number(
+                spelling
+            ): numberOr(digits(spelling, 0, text.ByteLen(spelling)), 0)
+            _: 0
+        }
+    }
+}
+
+fn textOf(data bytes.Bytes) Option<String> {
+    const content = data.Text() else {
+        return .None
+    }
+    .Some(content)
+}
+
+fn objectOf(data bytes.Bytes) Option<own json.Object> {
+    const content = textOf(data)
+    match content {
+        None: .None
+        Some(source): {
+            const parsed = json.Parse(source) else {
+                return .None
+            }
+            match parsed {
+                Object(object): .Some(object)
+                _: .None
+            }
+        }
+    }
+}
+
+// The signing key a certificate vouches for.
+struct SigningKey {
+    // Holds the public key.
+    Key own bytes.Bytes
+    // Holds the version of its certificate.
+    Version u64
+}
+
+// Checks that a signing certificate is signed by the root key and still
+// valid at `now`, seconds since 1970, and returns the key it carries.
+fn VerifyCert(
+    certificate bytes.Bytes,
+    signature bytes.Bytes,
+    rootKey bytes.Bytes,
+    now u64
+) Result<SigningKey, String> {
+    if !ed25519.Verify(rootKey, certificate, signature) {
+        return .Err("trust: signing cert not signed by the root key")
+    }
+    const parsed = objectOf(certificate)
+    match parsed {
+        None: .Err("trust: bad cert json")
+        Some(found): {
+            var object = found
+            const version = takeNumber(&object, "version")
+            const encoded = takeText(&object, "signing_pubkey")
+            const notAfter = takeText(&object, "not_after")
+            const key = bytes.DecodeBase64(encoded) else {
+                return .Err("trust: cert has a bad signing_pubkey")
+            }
+            const size = key.Len() else {
+                return .Err("trust: cert has a bad signing_pubkey")
+            }
+            if size != 32 return .Err("trust: cert has a bad signing_pubkey")
+            if notAfter != "" {
+                const expiry = ParseRFC3339(notAfter)
+                match expiry {
+                    None: {
+                        return .Err("trust: cert has a bad not_after")
+                    }
+                    Some(limit): {
+                        if now > limit {
+                            return .Err(
+                                "trust: signing cert v" + format.U64(
+                                    version
+                                ) + " expired at " +
+                                notAfter
+                            )
+                        }
+                    }
+                }
+            }
+            .Ok(SigningKey { Key = key Version = version })
+        }
+    }
+}
+
+// Checks a signature made with a signing key.
+fn VerifySigned(
+    key bytes.Bytes,
+    message bytes.Bytes,
+    signature bytes.Bytes
+) bool {
+    ed25519.Verify(key, message, signature)
+}
+
+// Checks a revocation list signed by the root key against the version of a
+// signing certificate.
+fn CheckRevocation(
+    list bytes.Bytes,
+    signature bytes.Bytes,
+    rootKey bytes.Bytes,
+    certVersion u64
+) Result<void, String> {
+    if !ed25519.Verify(rootKey, list, signature) {
+        return .Err("trust: revocation list not signed by the root key")
+    }
+    const parsed = objectOf(list)
+    match parsed {
+        None: .Err("trust: bad revocation json")
+        Some(found): {
+            var object = found
+            const minimum = takeNumber(&object, "min_cert_version")
+            const version = format.U64(certVersion)
+            if certVersion < minimum {
+                return .Err(
+                    "trust: signing cert v" + version +
+                    " is below the minimum v" +
+                    format.U64(minimum) + " (revoked)"
+                )
+            }
+            var revoked = takeArray(&object, "revoked")
+            while revoked.Len() > 0 {
+                const item = revoked.PopFront()
+                match item {
+                    None: {}
+                    Some(entry): match entry {
+                        Number(spelling): {
+                            if spelling == version {
+                                return .Err(
+                                    "trust: signing cert v" + version +
+                                    " is explicitly revoked"
+                                )
+                            }
+                        }
+                        _: {}
+                    }
+                }
+            }
+            .Ok
+        }
+    }
+}
+
+// What a manifest says about one firmware bundle.
+struct FirmwareBundle {
+    // Names the bundle.
+    Name String
+    // Holds the root hash of its image.
+    VerityHash String
+    // Holds its version.
+    Version u64
+}
+
+fn readBundle($value json.Value) Result<FirmwareBundle, String> {
+    match value {
+        Object(found): {
+            var object = found
+            const name = takeText(&object, "name")
+            const url = takeText(&object, "url")
+            const hash = takeText(&object, "hash")
+            const verity = takeText(&object, "verity_hash")
+            const treeURL = takeText(&object, "hashtree_url")
+            const treeHash = takeText(&object, "hashtree_hash")
+            if name == "" {
+                return .Err("manifest: firmware bundle without a name")
+            }
+            if url == "" || hash == "" {
+                return .Err(
+                    "manifest: firmware bundle \"" + name +
+                    "\" url without hash"
+                )
+            }
+            if verity != "" && (treeURL == "" || treeHash == "") {
+                return .Err(
+                    "manifest: firmware bundle \"" + name +
+                    "\" verity hash without a hash-tree url/hash"
+                )
+            }
+            .Ok(FirmwareBundle {
+                Name = name
+                VerityHash = verity
+                Version = takeNumber(&object, "version")
+            })
+        }
+        _: .Err("manifest: firmware bundle is not an object")
+    }
+}
+
+fn machineArch() String {
+    const machine = linux.Machine()
+    if machine == "aarch64" || machine == "arm64" return "aarch64"
+    "x86_64"
+}
+
+fn archOr(named String, usual String) String {
+    if named == "" return text.Copy(usual)
+    text.Copy(named)
+}
+
+// Accepts a release for this computer; one without an architecture is from
+// before there was a second one.
+fn checkArch(named String, anyArch bool) Result<void, String> {
+    const arch = archOr(named, "x86_64")
+    if anyArch || arch == machineArch() return .Ok
+    .Err(
+        "manifest: built for " + arch + ", this computer is " +
+        machineArch()
+    )
+}
+
+// Checks the fields every manifest must carry before anything in it is
+// trusted.
+fn checkManifest(&object json.Object, anyArch bool) Result<String, String> {
+    const version = takeText(&object, "version")
+    if version == "" return .Err("manifest: missing version")
+    const rootURL = takeText(&object, "rootfs_url")
+    const rootHash = takeText(&object, "rootfs_hash")
+    if rootURL == "" || rootHash == "" {
+        return .Err("manifest: missing rootfs url/hash")
+    }
+    const kernelURL = takeText(&object, "kernelcache_url")
+    const kernelHash = takeText(&object, "kernelcache_hash")
+    if kernelURL == "" || kernelHash == "" {
+        return .Err("manifest: missing kernelcache url/hash")
+    }
+    checkArch(takeText(&object, "arch"), anyArch)?
+    checkProduct(&object, "product_name")?
+    checkProduct(&object, "product_version")?
+    checkProduct(&object, "product_build")?
+    .Ok(version)
+}
+
+// Reports whether a product label is plain text: at most 128 bytes, no
+// white space at either end and no control, format or line separator
+// character.
+fn productLabel(value String) bool {
+    const size = text.ByteLen(value)
+    if size > 128 || Trim(value) != value return false
+    var index u64 = 0
+    while index < size {
+        const first = ByteAt(value, index)
+        const second = ByteAt(value, index + 1)
+        const third = ByteAt(value, index + 2)
+        if first < 32 || first == 127 return false
+        if first == 194 && ((second >= 128 && second <= 160) || second == 173) {
+            return false
+        }
+        if first == 226 && hiddenCharacter(second, third) return false
+        if first == 239 && second == 187 && third == 191 return false
+        index += 1
+    }
+    true
+}
+
+// Recognizes the zero width, direction and separator characters that start
+// with the byte 0xE2.
+fn hiddenCharacter(second u64, third u64) bool {
+    if second == 128 && third >= 128 && third <= 143 return true
+    if second == 128 && third >= 168 && third <= 175 return true
+    second == 129 && third >= 159 && third <= 175
+}
+
+// Takes a product label out of a manifest and refuses one that is not
+// plain text.
+fn productField(&object json.Object, name String) Result<String, String> {
+    const value = object.Take(name)
+    match value {
+        None: .Ok("")
+        Some(found): match found {
+            Text(label): {
+                if !productLabel(label) return .Err("manifest: invalid " + name)
+                .Ok(label)
+            }
+            _: .Err("manifest: invalid " + name)
+        }
+    }
+}
+
+fn checkProduct(&object json.Object, name String) Result<void, String> {
+    const label = productField(&object, name) else reason {
+        return .Err(reason)
+    }
+    discard label
+    .Ok
+}
+
+// Finds a bundle in a verified manifest. Every bundle is checked on the way,
+// so a malformed manifest vouches for nothing.
+fn findBundle(
+    manifest bytes.Bytes,
+    wanted String
+) Result<FirmwareBundle, String> {
+    const parsed = objectOf(manifest)
+    match parsed {
+        None: .Err("manifest: invalid JSON")
+        Some(found): {
+            var object = found
+            const version = checkManifest(&object, false) else reason {
+                return .Err(reason)
+            }
+            discard version
+            const list = object.Take("firmware_bundles")
+            match list {
+                None: .Err(notVouched(wanted))
+                Some(value): match value {
+                    Array(bundles): pickBundle($bundles, wanted)
+                    _: .Err(notVouched(wanted))
+                }
+            }
+        }
+    }
+}
+
+fn notVouched(wanted String) String {
+    "firmware anchor: manifest does not vouch for bundle \"" + wanted + "\""
+}
+
+fn pickBundle(
+    $bundles own json.Array,
+    wanted String
+) Result<FirmwareBundle, String> {
+    var list = bundles
+    var seen = texts.NewList()
+    var chosen Option<FirmwareBundle> = .None
+    while list.Len() > 0 {
+        const next = list.PopFront()
+        match next {
+            None: {}
+            Some(value): {
+                const bundle = readBundle($value) else reason {
+                    return .Err(reason)
+                }
+                if seen.Contains(bundle.Name) {
+                    return .Err(
+                        "manifest: duplicate firmware bundle \"" + bundle.Name +
+                        "\""
+                    )
+                }
+                seen.Append(text.Copy(bundle.Name))
+                if bundle.Name == wanted {
+                    chosen = .Some(bundle)
+                }
+            }
+        }
+    }
+    match chosen {
+        None: .Err(notVouched(wanted))
+        Some(bundle): {
+            if bundle.VerityHash == "" {
+                return .Err(
+                    "firmware anchor: bundle \"" + wanted +
+                    "\" carries no verity hash"
+                )
+            }
+            .Ok(bundle)
+        }
+    }
+}
+
+fn anchorFile(
+    directory String,
+    base String,
+    slot String,
+    extension String
+) String {
+    directory + "/" + base + "-" + slot + extension
+}
+
+fn readAnchor(path String, missing String) Result<own bytes.Bytes, String> {
+    const data = fs.ReadBytesSync(path, 16777216) else {
+        return .Err("firmware anchor: " + missing)
+    }
+    .Ok(data)
+}
+
+// Returns what the signed manifest of a firmware directory says about a
+// bundle, after checking the chain root key, signing certificate, manifest.
+fn VerifiedFirmwareBundle(
+    directory String,
+    slot String,
+    rootKey bytes.Bytes,
+    now u64,
+    bundle String
+) Result<FirmwareBundle, String> {
+    const certPath = anchorFile(directory, "fw-signing-cert", slot, ".json")
+    const certificate = readAnchor(certPath, "no signing cert") else reason {
+        return .Err(reason)
+    }
+    const certSignature = readAnchor(
+        certPath + ".sig",
+        "no cert signature"
+    ) else reason {
+        return .Err(reason)
+    }
+    const signing = VerifyCert(
+        certificate,
+        certSignature,
+        rootKey,
+        now
+    ) else reason {
+        return .Err("firmware anchor: " + reason)
+    }
+    const manifestPath = anchorFile(directory, "fw-manifest", slot, ".json")
+    const manifest = readAnchor(manifestPath, "no manifest") else reason {
+        return .Err(reason)
+    }
+    const signature = readAnchor(
+        manifestPath + ".sig",
+        "no manifest signature"
+    ) else reason {
+        return .Err(reason)
+    }
+    if !ed25519.Verify(signing.Key, manifest, signature) {
+        return .Err("firmware anchor: manifest signature invalid")
+    }
+    findBundle(manifest, bundle)
+}

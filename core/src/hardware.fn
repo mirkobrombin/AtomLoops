@@ -1,0 +1,178 @@
+package atomcore
+
+import std.parse
+import std.text
+import sysfiles
+import texts
+
+// Lists the makers of the graphics chips a sysfs shows, out of `nvidia`
+// and `amd`. What drives any other chip is in the base system.
+fn DetectGPUChips(sysfs String) texts.List {
+    var nvidia = false
+    var amd = false
+    const root = JoinPath(sysfs, "bus/pci/devices")
+    const devices = sysfiles.Children(root)
+    for index in 0..devices.Len() {
+        const device = JoinPath(root, devices.At(index))
+        const class = TextOrNothing(JoinPath(device, "class"))
+        // The class 0x03xxxx is a display controller.
+        if !text.StartsWith(texts.TrimSpace(class), "0x03") continue
+        const vendor = TextOrNothing(JoinPath(device, "vendor"))
+        match texts.TrimSpace(vendor) {
+            "0x10de": {
+                nvidia = true
+            }
+            "0x1002": {
+                amd = true
+            }
+            _: {}
+        }
+    }
+    var out = texts.NewList()
+    if nvidia {
+        out.Append("nvidia")
+    }
+    if amd {
+        out.Append("amd")
+    }
+    out
+}
+
+fn graphicsChip(name String) bool {
+    name == "nvidia" || name == "amd"
+}
+
+fn kernelParts(version String) texts.List {
+    var out = texts.NewList()
+    var start u64 = 0
+    const size = text.ByteLen(version)
+    for index in 0..size + 1 {
+        var code u64 = 46
+        if index < size {
+            code = texts.ByteAt(version, index)
+        }
+        // A dot, a dash or an underscore.
+        if code != 46 && code != 45 && code != 95 continue
+        if index > start {
+            out.Append(texts.Slice(version, start, index))
+        }
+        start = index + 1
+    }
+    out
+}
+
+fn partNumber(value String) Option<i64> {
+    match parse.I64(value) {
+        Ok(number): .Some(number)
+        Err(_): .None
+    }
+}
+
+fn comparedPart(left String, right String) i32 {
+    if const one = partNumber(left) {
+        if const other = partNumber(right) {
+            if one == other return 0
+            return -1 if one < other else 1
+        }
+    }
+    if left == right return 0
+    const order = text.Compare(left, right)
+    - 1 if order < 0 else 1
+}
+
+fn partOr(parts texts.List, index i32) String {
+    if index >= parts.Len() return ""
+    text.Copy(parts.At(index))
+}
+
+// Compares two kernel releases part by part, as numbers where both parts
+// are numbers. Returns -1, 0 or 1.
+fn compareKernels(left String, right String) i32 {
+    const first = kernelParts(left)
+    const second = kernelParts(right)
+    const most = first.Len()
+    const others = second.Len()
+    const count = most if most > others else others
+    for index in 0..count {
+        const order = comparedPart(partOr(first, index), partOr(second, index))
+        if order != 0 return order
+    }
+    0
+}
+
+methods FirmwareBundleSpec {
+    fn fitsChips(self, chips texts.List) bool {
+        var asked = false
+        for index in 0..self.Chips.Len() {
+            const chip = self.Chips.At(index)
+            if !graphicsChip(chip) continue
+            if chips.Contains(chip) return true
+            asked = true
+        }
+        !asked
+    }
+
+    // Reports whether a computer with these graphics chips and this kernel
+    // takes the bundle. Only the names of graphics chips decide on the
+    // hardware: a bundle for anything else is base firmware. An empty
+    // kernel, or an empty bound, fits everything.
+    fn MatchesHardware(self, chips texts.List, kernel String) bool {
+        if !self.fitsChips(chips) return false
+        if kernel == "" return true
+        const old = self.KernelMin != "" &&
+            compareKernels(kernel, self.KernelMin) < 0
+        const recent = self.KernelMax != "" &&
+            compareKernels(kernel, self.KernelMax) > 0
+        !old && !recent
+    }
+
+    // Reports whether it is a driver bundle: one bound to a kernel, for a
+    // chip.
+    fn drives(self, chip String) bool {
+        if self.KernelMin == "" && self.KernelMax == "" return false
+        self.Chips.Contains(chip)
+    }
+
+    // Reports whether the computer should have the bundle: one the user has
+    // to ask for needs to be in the list of those asked.
+    fn Wanted(self, asked texts.List) bool {
+        !self.OptIn || asked.Contains(self.Name)
+    }
+}
+
+methods Manifest {
+    fn strands(self, chip String, asked texts.List) bool {
+        var offers = false
+        const chips = oneLine(chip)
+        for bundle in self.Bundles() {
+            if !bundle.Wanted(asked) || !bundle.drives(chip) continue
+            if bundle.MatchesHardware(chips, self.KernelRelease) return false
+            offers = true
+        }
+        offers
+    }
+
+    // Refuses a release that changes the kernel but has no driver built
+    // for the new one, when it has a driver for a chip of this computer:
+    // the next start would find the graphics card dead.
+    fn CoupledKernelCheck(
+        self,
+        machine Machine,
+        chips texts.List
+    ) Result<void, String> {
+        const target = text.Copy(self.KernelRelease)
+        if target == "" || target == machine.RunningKernel() return .Ok
+        const asked = OptedIn(machine.OptIn)
+        for index in 0..chips.Len() {
+            const chip = chips.At(index)
+            if self.strands(chip, asked) {
+                return .Err(
+                    f"coupled-kernel: update targets kernel ${target} but " +
+                    f"ships no ${chip} driver bundle for it; " +
+                    "refusing to strand the GPU"
+                )
+            }
+        }
+        .Ok
+    }
+}

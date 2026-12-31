@@ -1,0 +1,107 @@
+package bootkit
+
+import std.bytes
+import std.text
+import texts
+
+fn nextRoot() String {
+    "1111111111111111111111111111111111111111111111111111111111111111"
+}
+
+fn activeRoot() String {
+    "2222222222222222222222222222222222222222222222222222222222222222"
+}
+
+fn listOf(first String, second String) texts.List {
+    var names = texts.NewList()
+    names.Append(text.Copy(first))
+    if second != "" {
+        names.Append(text.Copy(second))
+    }
+    names
+}
+
+test "the signed pair is tried first" {
+    var fake = newFake()
+    fake.rooted("/dev/loop2", activeRoot())
+    fake.rooted("/dev/loop3", nextRoot())
+    fake.sized("/dev/loop2", "100")
+    fake.sized("/dev/loop3", "200")
+    fake.sized("/dev/loop0", "100")
+    fake.sized("/dev/loop1", "200")
+    const datas = listOf("/dev/loop0", "/dev/loop1")
+    const hashes = listOf("/dev/loop2", "/dev/loop3")
+    const ranked = rankPairs(asking(nextRoot()), &fake, datas, hashes)
+    expect(ranked.datas.Len() == 4)
+    expect(ranked.datas.At(0) == "/dev/loop1")
+    expect(ranked.hashes.At(0) == "/dev/loop3")
+    expect(ranked.hashes.At(1) == "/dev/loop3")
+    expect(ranked.hashes.At(2) == "/dev/loop2")
+    expect(ranked.hashes.At(3) == "/dev/loop2")
+}
+
+test "pairs keep their order when the hash devices say nothing" {
+    var fake = newFake()
+    const ranked = rankPairs(
+        asking("x"),
+        &fake,
+        listOf("d0", "d1"),
+        listOf("h0", "")
+    )
+    expect(ranked.datas.At(0) == "d0")
+    expect(ranked.datas.At(1) == "d1")
+    expect(ranked.hashes.At(0) == "h0")
+}
+
+test "a trial boot maps only the signed pair" {
+    var fake = newFake()
+    fake.everythingMaps = true
+    fake.rooted("h-next", nextRoot())
+    fake.rooted("h-active", activeRoot())
+    fake.sized("h-next", "2")
+    fake.sized("h-active", "1")
+    fake.sized("d-active", "1")
+    fake.sized("d-next", "2")
+    var media = NoMedia()
+    media.SlotDatas = listOf("d-active", "d-next")
+    media.SlotHashes = listOf("h-active", "h-next")
+    const selected = selectVerified(
+        withDefaults(asking(nextRoot())),
+        media,
+        &fake
+    )
+    match selected {
+        None: fail("no root was selected")
+        Some(root): {
+            expect(root.Data == "d-next")
+            expect(root.Hash == "h-next")
+        }
+    }
+    expect(fake.opens == 1)
+}
+
+fn f2fsSuperblock(magic u64) own bytes.Bytes {
+    var builder = builderOf(48)
+    putLittle(&builder, magic, 4)
+    putLittle(&builder, 0, 12)
+    putLittle(&builder, 12, 4)
+    putLittle(&builder, 0, 16)
+    putLittle(&builder, 262144, 8)
+    putLittle(&builder, 0, 4)
+    finished(&builder)
+}
+
+test "an F2FS superblock tells the size of the file system" {
+    expect(F2FSBytes(f2fsSuperblock(4076150800)) == 1073741824)
+    expect(F2FSBytes(f2fsSuperblock(0)) == 0)
+    expect(F2FSBytes(bytes.FromText("short")) == 0)
+}
+
+test "loop, memory and network block devices are never write-protected" {
+    expect(guardedName("nvme0n1"))
+    expect(guardedName("sda1"))
+    expect(!guardedName("loop3"))
+    expect(!guardedName("dm-0"))
+    expect(!guardedName("zram0"))
+    expect(!guardedName("nbd1"))
+}

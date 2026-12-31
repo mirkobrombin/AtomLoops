@@ -1,0 +1,118 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.fs
+
+fn firmwareManifestBase() String {
+    "fw-manifest"
+}
+
+fn firmwareCertBase() String {
+    "fw-signing-cert"
+}
+
+// Keeps the signed manifest and certificate that vouch for a bundle beside
+// it, in the given slot.
+fn WriteFirmwareAnchor(
+    directory String,
+    slot String,
+    manifest bytes.Bytes,
+    signature bytes.Bytes,
+    certificate bytes.Bytes,
+    certSignature bytes.Bytes
+) Result<void, String> {
+    fs.CreateDirectory(directory) else {
+        return .Err("mkdir " + directory + ": input/output error")
+    }
+    const manifestPath = anchorFile(
+        directory,
+        firmwareManifestBase(),
+        slot,
+        ".json"
+    )
+    const certPath = anchorFile(directory, firmwareCertBase(), slot, ".json")
+    removeQuietly(manifestPath)
+    removeQuietly(manifestPath + ".sig")
+    removeQuietly(certPath)
+    removeQuietly(certPath + ".sig")
+    linux.WriteWhole(manifestPath, manifest) else {
+        return .Err("write " + manifestPath + ": input/output error")
+    }
+    linux.WriteWhole(manifestPath + ".sig", signature) else {
+        return .Err("write " + manifestPath + ".sig: input/output error")
+    }
+    linux.WriteWhole(certPath, certificate) else {
+        return .Err("write " + certPath + ": input/output error")
+    }
+    linux.WriteWhole(certPath + ".sig", certSignature) else {
+        return .Err("write " + certPath + ".sig: input/output error")
+    }
+    .Ok
+}
+
+// Makes a staged file the active one, keeping the old one as a backup.
+fn activateFile(next String, active String) Result<void, String> {
+    if PathExists(active) {
+        // Without a copy there is only no way back to it.
+        discard fs.Replace(active, active + ".bak")
+    }
+    fs.Replace(next, active) else {
+        return .Err("rename " + next + " " + active + ": input/output error")
+    }
+    .Ok
+}
+
+fn activateAnchorFile(
+    directory String,
+    base String,
+    extension String
+) Result<void, String> {
+    const next = anchorFile(directory, base, "next", extension)
+    if !PathExists(next) {
+        return .Err(
+            "activate firmware anchor: missing " + next + ": stat " + next +
+            ": no such file or directory"
+        )
+    }
+    activateFile(next, anchorFile(directory, base, "active", extension))
+}
+
+// Makes the staged anchor of a bundle the active one.
+fn ActivateFirmwareAnchor(directory String) Result<void, String> {
+    activateAnchorFile(directory, firmwareManifestBase(), ".json") else reason {
+        return .Err(reason)
+    }
+    activateAnchorFile(
+        directory,
+        firmwareManifestBase(),
+        ".json.sig"
+    ) else reason {
+        return .Err(reason)
+    }
+    activateAnchorFile(directory, firmwareCertBase(), ".json") else reason {
+        return .Err(reason)
+    }
+    activateAnchorFile(directory, firmwareCertBase(), ".json.sig")
+}
+
+// Makes the staged image, hash tree and anchor of a bundle the active ones.
+fn ActivateFirmwareSlot(directory String) Result<void, String> {
+    const image = directory + "/firmware-next.img"
+    if !PathExists(image) {
+        return .Err(
+            "activate firmware slot: missing " + image + ": stat " + image +
+            ": no such file or directory"
+        )
+    }
+    activateFile(image, directory + "/firmware-active.img") else reason {
+        return .Err(reason)
+    }
+    const tree = directory + "/firmware-next.hash"
+    if PathExists(tree) {
+        activateFile(tree, directory + "/firmware-active.hash") else reason {
+            return .Err(reason)
+        }
+    }
+    ActivateFirmwareAnchor(directory)
+}

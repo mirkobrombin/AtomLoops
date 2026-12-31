@@ -1,0 +1,386 @@
+package atomcore
+
+import gojson
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+fn takeFamily(&decoder gojson.Decoder, value gojson.Value) KernelFamily {
+    var out = KernelFamily {
+        Name = ""
+        URL = ""
+        Hash = ""
+        SigURL = ""
+        SigHash = ""
+        KernelRelease = ""
+    }
+    const of = FieldsOf("KernelFamily", "kernel_families.")
+    const target = of.target("", "otad.KernelFamily")
+    match decoder.Object(value, target) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                of.Word(&decoder, member, "name", &out.Name)
+                of.Word(&decoder, member, "url", &out.URL)
+                of.Word(&decoder, member, "hash", &out.Hash)
+                of.Word(&decoder, member, "sig_url", &out.SigURL)
+                of.Word(&decoder, member, "sig_hash", &out.SigHash)
+                of.Word(&decoder, member, "kernel_release", &out.KernelRelease)
+            }
+        }
+        None: {}
+    }
+    out
+}
+
+fn bundleMember(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into FirmwareBundleSpec
+) void {
+    const of = FieldsOf("FirmwareBundleSpec", "firmware_bundles.")
+    of.Word(&decoder, member, "name", &into.Name)
+    of.Word(&decoder, member, "url", &into.URL)
+    of.Word(&decoder, member, "hash", &into.Hash)
+    of.Word(&decoder, member, "verity_hash", &into.VerityHash)
+    of.Word(&decoder, member, "hashtree_url", &into.HashTreeURL)
+    of.Word(&decoder, member, "hashtree_hash", &into.HashTreeHash)
+    of.Number(&decoder, member, "version", &into.Version)
+    of.Number(&decoder, member, "min_version", &into.MinVersion)
+    of.Word(&decoder, member, "kernel_min", &into.KernelMin)
+    of.Word(&decoder, member, "kernel_max", &into.KernelMax)
+    of.Flag(&decoder, member, "opt_in", &into.OptIn)
+    of.list(&decoder, member, "chips", &into.Chips)
+    of.list(&decoder, member, "critical_devices", &into.CriticalDevices)
+}
+
+fn takeSpec(
+    &decoder gojson.Decoder,
+    value gojson.Value
+) FirmwareBundleSpec {
+    var out = NewFirmwareBundle("")
+    const target = FieldsOf("FirmwareBundleSpec", "firmware_bundles.").target(
+        "",
+        "otad.FirmwareBundleSpec"
+    )
+    match decoder.Object(value, target) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                bundleMember(&decoder, member, &out)
+            }
+        }
+        None: {}
+    }
+    out
+}
+
+fn takeApply(
+    &decoder gojson.Decoder,
+    value gojson.Value,
+    &into ApplySpec
+) void {
+    if decoder.IsNull(value) {
+        into = ApplySpec { Present = false Class = "" LiveFrom = "" }
+        return
+    }
+    const of = FieldsOf("ApplySpec", "apply.")
+    match decoder.Object(value, of.target("", "otad.ApplySpec")) {
+        Some(found): {
+            into.Present = true
+            var member = found
+            while member.Next(decoder) {
+                of.Word(&decoder, member, "class", &into.Class)
+                of.Word(&decoder, member, "live_from", &into.LiveFrom)
+            }
+        }
+        None: {}
+    }
+}
+
+methods Manifest {
+    fn takeSystem(
+        &self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        of FieldReader
+    ) void {
+        of.Word(&decoder, member, "version", &self.Version)
+        of.Word(&decoder, member, "min_version", &self.MinVersion)
+        of.Word(&decoder, member, "arch", &self.Arch)
+        of.Word(&decoder, member, "product_name", &self.ProductName)
+        of.Word(&decoder, member, "product_version", &self.ProductVersion)
+        of.Word(&decoder, member, "product_build", &self.ProductBuild)
+        of.Word(&decoder, member, "rootfs_url", &self.RootFSURL)
+        of.list(&decoder, member, "rootfs_parts", &self.RootFSParts)
+        of.Word(&decoder, member, "rootfs_hash", &self.RootFSHash)
+        of.Word(
+            &decoder,
+            member,
+            "rootfs_verity_hash",
+            &self.RootFSVerityHash
+        )
+        of.Word(
+            &decoder,
+            member,
+            "rootfs_hashtree_url",
+            &self.RootFSHashTreeURL
+        )
+        of.Word(
+            &decoder,
+            member,
+            "rootfs_hashtree_hash",
+            &self.RootFSHashTreeHash
+        )
+        of.Number(&decoder, member, "rootfs_block_size", &self.RootFSBlockSize)
+        of.list(&decoder, member, "rootfs_blocks", &self.RootFSBlocks)
+        of.Word(&decoder, member, "expires", &self.Expires)
+    }
+
+    fn takeBoot(
+        &self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        of FieldReader
+    ) void {
+        of.Word(&decoder, member, "kernelcache_url", &self.KernelcacheURL)
+        of.Word(&decoder, member, "kernelcache_hash", &self.KernelcacheHash)
+        of.Word(
+            &decoder,
+            member,
+            "kernelcache_sig_url",
+            &self.KernelcacheSigURL
+        )
+        of.Word(
+            &decoder,
+            member,
+            "kernelcache_sig_hash",
+            &self.KernelcacheSigHash
+        )
+        of.Word(&decoder, member, "kernel_release", &self.KernelRelease)
+        of.Number(&decoder, member, "loader_version", &self.LoaderVersion)
+        of.Word(&decoder, member, "loader_url", &self.LoaderURL)
+        of.Word(&decoder, member, "loader_hash", &self.LoaderHash)
+        of.Word(&decoder, member, "loader_sig_url", &self.LoaderSigURL)
+        of.Word(&decoder, member, "loader_sig_hash", &self.LoaderSigHash)
+        of.Number(&decoder, member, "recovery_version", &self.RecoveryVersion)
+        of.Word(&decoder, member, "recovery_url", &self.RecoveryURL)
+        of.Word(&decoder, member, "recovery_hash", &self.RecoveryHash)
+        of.Word(&decoder, member, "recovery_sig_url", &self.RecoverySigURL)
+        of.Word(&decoder, member, "recovery_sig_hash", &self.RecoverySigHash)
+    }
+
+    fn takeOldFirmware(
+        &self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        of FieldReader
+    ) void {
+        of.Word(&decoder, member, "firmware_url", &self.Firmware.URL)
+        of.Word(&decoder, member, "firmware_hash", &self.Firmware.Hash)
+        of.Word(
+            &decoder,
+            member,
+            "firmware_verity_hash",
+            &self.Firmware.VerityHash
+        )
+        of.Number(&decoder, member, "firmware_version", &self.Firmware.Version)
+        of.Number(
+            &decoder,
+            member,
+            "firmware_min_version",
+            &self.Firmware.MinVersion
+        )
+        of.Word(
+            &decoder,
+            member,
+            "firmware_hashtree_url",
+            &self.Firmware.HashTreeURL
+        )
+        of.Word(
+            &decoder,
+            member,
+            "firmware_hashtree_hash",
+            &self.Firmware.HashTreeHash
+        )
+    }
+
+    fn takeLists(
+        &self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        of FieldReader
+    ) void {
+        if gojson.Named(member.Key, "kernel_families") {
+            var fresh = array.New<KernelFamily>()
+            const target = of.target("kernel_families", "[]otad.KernelFamily")
+            match decoder.List(member.Value, target) {
+                Some(found): {
+                    var items = found
+                    while items.Next(decoder) {
+                        fresh.Push(takeFamily(&decoder, items.Value))
+                    }
+                }
+                None: {}
+            }
+            self.KernelFamilies = fresh
+        }
+        if gojson.Named(member.Key, "firmware_bundles") {
+            var fresh = array.New<FirmwareBundleSpec>()
+            const target = of.target(
+                "firmware_bundles",
+                "[]otad.FirmwareBundleSpec"
+            )
+            match decoder.List(member.Value, target) {
+                Some(found): {
+                    var items = found
+                    while items.Next(decoder) {
+                        fresh.Push(takeSpec(&decoder, items.Value))
+                    }
+                }
+                None: {}
+            }
+            self.FirmwareBundles = fresh
+        }
+        if gojson.Named(member.Key, "apply") {
+            takeApply(&decoder, member.Value, &self.Apply)
+        }
+    }
+
+    fn validParts(self, arch String) Result<void, String> {
+        if self.Version == "" return .Err("manifest: missing version")
+        if self.RootFSURL == "" || self.RootFSHash == "" {
+            return .Err("manifest: missing rootfs url/hash")
+        }
+        if self.KernelcacheURL == "" || self.KernelcacheHash == "" {
+            return .Err("manifest: missing kernelcache url/hash")
+        }
+        const built = ManifestArch(self.Arch)
+        if built != arch {
+            return .Err(
+                "manifest: built for " + built + ", this computer is " + arch
+            )
+        }
+        .Ok
+    }
+
+    fn validBundles(self) Result<void, String> {
+        var seen = texts.NewList()
+        for bundle in self.Bundles() {
+            if bundle.Name == "" {
+                return .Err("manifest: firmware bundle without a name")
+            }
+            const quoted = texts.Quoted(bundle.Name)
+            if seen.Contains(bundle.Name) {
+                return .Err("manifest: duplicate firmware bundle " + quoted)
+            }
+            const named = "manifest: firmware bundle " + quoted
+            if bundle.URL == "" || bundle.Hash == "" {
+                return .Err(named + " url without hash")
+            }
+            const bare = bundle.HashTreeURL == "" || bundle.HashTreeHash == ""
+            if bundle.VerityHash != "" && bare {
+                return .Err(named + " verity hash without a hash-tree url/hash")
+            }
+            seen.Append(text.Copy(bundle.Name))
+        }
+        .Ok
+    }
+}
+
+// The code points of the class Cf: they change how text looks without
+// being seen. Six hex digits for the first of a range, six for the last.
+fn formatRanges() String {
+    "0000ad0000ad00060000060500061c00061c0006dd0006dd00070f00070f" +
+        "0008900008910008e20008e200180e00180e00200b00200f00202a00202e" +
+        "00206000206400206600206f00feff00feff00fff900fffb0110bd0110bd" +
+        "0110cd0110cd01343001343f01bca001bca301d17301d17a0e00010e0001" +
+        "0e00200e007f"
+}
+
+fn plainProductText(value String) bool {
+    const size = text.ByteLen(value)
+    if size > 128 || texts.TrimSpace(value) != value return false
+    var offset u64 = 0
+    while offset < size {
+        const rune = texts.RuneAt(value, offset)
+        const code = rune.Code
+        const breaks = code == 8232 || code == 8233
+        if texts.IsControl(code) || breaks return false
+        if texts.InRanges(formatRanges(), code) return false
+        offset += rune.Width
+    }
+    true
+}
+
+fn validProduct(
+    name String,
+    value String,
+    nulls texts.List
+) Result<void, String> {
+    var index = 0
+    while index < nulls.Len() {
+        if gojson.Named(nulls.At(index), name) {
+            return .Err("manifest: invalid " + name)
+        }
+        index += 1
+    }
+    if !plainProductText(value) return .Err("manifest: invalid " + name)
+    .Ok
+}
+
+// Reads a manifest made for an architecture; without a name it is the one
+// of this computer. One that misses a version or
+// an artifact is refused, so staging never starts from half a release.
+fn ParseManifest(data bytes.Bytes, arch String) Result<Manifest, String> {
+    if arch == "" return ParseManifest(data, Arch(linux.Machine()))
+    match data.Text() {
+        Ok(_): {}
+        Err(_): {
+            return .Err("manifest: invalid UTF-8")
+        }
+    }
+    const opened = gojson.NewDecoder(data) else reason {
+        return .Err(reason)
+    }
+    var decoder = opened
+    var out = NewManifest()
+    var nulls = texts.NewList()
+    const of = FieldsOf("Manifest", "")
+    match decoder.Object(decoder.Root(), gojson.Top("otad.Manifest")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                if decoder.IsNull(member.Value) {
+                    nulls.Append(text.Copy(member.Key))
+                }
+                out.takeSystem(&decoder, member, of)
+                out.takeBoot(&decoder, member, of)
+                out.takeOldFirmware(&decoder, member, of)
+                out.takeLists(&decoder, member, of)
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason)
+    }
+    out.validParts(arch) else reason {
+        return .Err(reason)
+    }
+    validProduct("product_name", out.ProductName, nulls) else reason {
+        return .Err(reason)
+    }
+    validProduct("product_version", out.ProductVersion, nulls) else reason {
+        return .Err(reason)
+    }
+    validProduct("product_build", out.ProductBuild, nulls) else reason {
+        return .Err(reason)
+    }
+    out.validBundles() else reason {
+        return .Err(reason)
+    }
+    .Ok(out)
+}

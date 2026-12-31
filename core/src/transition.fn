@@ -1,0 +1,301 @@
+package atomcore
+
+import std.parse
+import std.text
+import texts
+
+// Returns the number a release name ends with, which is also the version
+// of its kernel image.
+fn ReleaseNumber(version String) Option<i64> {
+    const size = text.ByteLen(version)
+    var start = size
+    while start > 0 && texts.IsDigit(texts.ByteAt(version, start - 1)) {
+        start -= 1
+    }
+    if start == size return .None
+    const number = parse.I64(texts.Slice(version, start, size)) else {
+        return .None
+    }
+    .Some(number)
+}
+
+fn stableState() String {
+    "stable"
+}
+
+fn updatingState() String {
+    "updating"
+}
+
+fn settle(&bundle BundleState) void {
+    bundle.PendingVersion = 0
+    bundle.PendingHash = ""
+    bundle.ProbeConfirms = 0
+    bundle.State = stableState()
+}
+
+// Starts the record of a device that boots its first image, which counts
+// as proven at once.
+fn NewDeployment(device String, version String, now i64) Deployment {
+    var out = emptyDeployment()
+    out.RootFS.Current = text.Copy(version)
+    out.RootFS.MaxAttempts = 3
+    out.RootFS.LastKnownGood = text.Copy(version)
+    out.RootFS.LastKnownGoodAt = Timestamp(now)
+    match ReleaseNumber(version) {
+        Some(number): {
+            out.Kernelcache.CurrentVersion = number
+        }
+        None: {}
+    }
+    out.Kernelcache.State = stableState()
+    out.Kernelcache.StableThreshold = 3
+    out.Kernelcache.Format = "uki"
+    out.Firmware.Absent = false
+    out.AntiRollback.Hardware = "none"
+    out.NoOrphanHomes = false
+    out.RecoveryEntry = "recovery"
+    out.Meta.SchemaVersion = 1
+    out.Meta.DeviceID = text.Copy(device)
+    out.Meta.Channel = "stable"
+    out
+}
+
+// Names a place an image is kept in: a file, not a partition.
+enum Slot {
+    // The image in use.
+    Active
+    // A staged image being tried.
+    Next
+    // The image that ran before, used to go back.
+    Prev
+    // The recovery image, signed with the root key.
+    Recovery
+}
+
+// Returns the word a slot has in file names.
+fn SlotName(slot Slot) String {
+    match slot {
+        Active: "active"
+        Next: "next"
+        Prev: "prev"
+        Recovery: "recovery"
+    }
+}
+
+// Chooses the slot to boot, for the system image and the kernel alike. It
+// is the one place that decides, for the early boot and the daemon.
+fn PickBootTarget(record Deployment) Slot {
+    if record.NeedsRecovery() return .Recovery
+    if !record.HasPending() return .Active
+    if record.RootFS.BootAttempts <= 0 return .Prev
+    .Next
+}
+
+methods Deployment {
+    // Stages a release: it boots next, with a full budget of attempts.
+    fn Deploy(&self, version String) void {
+        self.RootFS.Pending = text.Copy(version)
+        self.RootFS.BootAttempts = self.RootFS.MaxAttempts
+        const number = ReleaseNumber(version)
+        match number {
+            None: {}
+            Some(found): {
+                self.Kernelcache.PendingVersion = found
+            }
+        }
+        self.Kernelcache.State = updatingState()
+        self.Kernelcache.StableBoots = 0
+    }
+
+    fn promote(&self, now i64) void {
+        self.RootFS.LastKnownGood = text.Copy(self.RootFS.Current)
+        self.RootFS.LastKnownGoodAt = Timestamp(now)
+        self.RootFS.Pending = ""
+        self.RootFS.PendingHash = ""
+        self.RootFS.BootAttempts = 0
+        self.Kernelcache.PendingVersion = 0
+        self.Kernelcache.StableBoots = 0
+        self.Kernelcache.State = stableState()
+        self.AntiRollback.CounterValue = self.Kernelcache.CurrentVersion
+        self.AntiRollback.LastUpdated = Timestamp(now)
+    }
+
+    // Counts a good boot of the pending release and reports whether that
+    // made it the installed one for good.
+    fn RecordGoodBoot(&self, identityConfirmed bool, now i64) bool {
+        if !self.HasPending() return false
+        if self.RootFS.Current != self.RootFS.Pending {
+            self.RootFS.Rollback = text.Copy(self.RootFS.Current)
+            self.RootFS.Current = text.Copy(self.RootFS.Pending)
+            self.Kernelcache.CurrentVersion = self.Kernelcache.PendingVersion
+        }
+        self.Kernelcache.StableBoots += 1
+        self.RootFS.BootAttempts = self.RootFS.MaxAttempts
+        const stable = self.Kernelcache.StableBoots >=
+            self.Kernelcache.StableThreshold
+        if identityConfirmed && stable {
+            self.promote(now)
+            return true
+        }
+        false
+    }
+
+    // Makes the running pending release the installed one at once.
+    fn PromoteRunning(&self, now i64) void {
+        if self.HasPending() {
+            self.promote(now)
+        }
+    }
+
+    // Returns the release the next boot starts.
+    fn BootVersion(self) String {
+        if self.HasPending() return text.Copy(self.RootFS.Pending)
+        text.Copy(self.RootFS.Current)
+    }
+
+    // Takes one attempt off the pending release and reports whether none
+    // is left.
+    fn DecrementBootAttempt(&self) bool {
+        if !self.HasPending() return false
+        if self.RootFS.BootAttempts > 0 {
+            self.RootFS.BootAttempts -= 1
+        }
+        self.RootFS.BootAttempts <= 0
+    }
+
+    // Goes back to the last release known to work, dropping the pending one.
+    fn Rollback(&self) void {
+        if self.RootFS.LastKnownGood != "" {
+            self.RootFS.Current = text.Copy(self.RootFS.LastKnownGood)
+        }
+        if self.RootFS.LastKnownGood == "" && self.RootFS.Rollback != "" {
+            self.RootFS.Current = text.Copy(self.RootFS.Rollback)
+        }
+        const number = ReleaseNumber(self.RootFS.Current)
+        match number {
+            None: {}
+            Some(found): {
+                self.Kernelcache.CurrentVersion = found
+            }
+        }
+        self.RootFS.Pending = ""
+        self.RootFS.PendingHash = ""
+        self.RootFS.BootAttempts = 0
+        self.Kernelcache.PendingVersion = 0
+        self.Kernelcache.StableBoots = 0
+        self.Kernelcache.State = stableState()
+    }
+
+    // Stages a version of a firmware bundle and reports whether it is above
+    // the floor the bundle may not go below.
+    fn DeployFirmware(&self, name String, version i64, hash String) bool {
+        var bundle = self.Firmware.Named(name)
+        if version <= bundle.MinVersion return false
+        bundle.PendingVersion = version
+        bundle.PendingHash = text.Copy(hash)
+        bundle.State = updatingState()
+        bundle.ProbeConfirms = 0
+        self.Firmware.Put($bundle)
+        true
+    }
+
+    // Reports whether a bundle has a staged version in flight.
+    fn HasPendingFirmware(self, name String) bool {
+        if !self.Firmware.Has(name) return false
+        const bundle = self.Firmware.Named(name)
+        bundle.State == updatingState() && bundle.PendingVersion != 0
+    }
+
+    // Names the bundles that have a staged version in flight.
+    fn PendingFirmwareBundles(self) texts.List {
+        var out = texts.NewList()
+        var index = 0
+        while index < self.Firmware.Len() {
+            const name = text.Copy(self.Firmware.At(index).Name)
+            index += 1
+            if self.HasPendingFirmware(name) {
+                out.Append($name)
+            }
+        }
+        out
+    }
+
+    // Reports whether any bundle has a staged version in flight.
+    fn HasAnyPendingFirmware(self) bool {
+        self.PendingFirmwareBundles().Len() > 0
+    }
+
+    // Counts one clean start of the hardware with the staged version of a
+    // bundle, and reports whether that promoted it. Only then does the
+    // floor rise, so that firmware the hardware never took cannot lock
+    // out a good version.
+    fn RecordFirmwareProbe(&self, name String, now i64) bool {
+        if !self.HasPendingFirmware(name) return false
+        var bundle = self.Firmware.Named(name)
+        bundle.CurrentVersion = bundle.PendingVersion
+        bundle.ProbeConfirms += 1
+        const promoted = bundle.ProbeConfirms >= bundle.StableThreshold
+        if promoted {
+            bundle.LastKnownGood = bundle.CurrentVersion
+            bundle.MinVersion = bundle.CurrentVersion
+            bundle.LastUpdated = Timestamp(now)
+            settle(&bundle)
+        }
+        self.Firmware.Put($bundle)
+        promoted
+    }
+
+    // Drops the staged version of a bundle and goes back to the last one
+    // that worked.
+    fn RollbackFirmware(&self, name String) void {
+        var bundle = self.Firmware.Named(name)
+        if bundle.LastKnownGood != 0 {
+            bundle.CurrentVersion = bundle.LastKnownGood
+        }
+        settle(&bundle)
+        self.Firmware.Put($bundle)
+    }
+
+    // Reports whether the pending release ran out of attempts with nothing
+    // to go back to.
+    fn NeedsRecovery(self) bool {
+        self.HasPending() && self.RootFS.BootAttempts <= 0 &&
+            self.RootFS.LastKnownGood == ""
+    }
+}
+
+// Reports whether two names mean the same release, with or without the
+// leading `v`.
+fn sameRelease(left String, right String) bool {
+    withoutMark(left) == withoutMark(right)
+}
+
+fn withoutMark(version String) String {
+    if !text.StartsWith(version, "v") return text.Copy(version)
+    texts.Slice(version, 1, text.ByteLen(version))
+}
+
+// Reports whether a release is older than another. Names without a number
+// have no order.
+fn OlderRelease(left String, right String) bool {
+    match ReleaseNumber(left) {
+        Some(first): match ReleaseNumber(right) {
+            Some(second): first < second
+            None: false
+        }
+        None: false
+    }
+}
+
+// Reports whether a release is newer than another: by number, or by name
+// when one of them has none.
+fn Newer(left String, right String) bool {
+    match ReleaseNumber(left) {
+        Some(first): match ReleaseNumber(right) {
+            Some(second): first > second
+            None: text.Compare(left, right) > 0
+        }
+        None: text.Compare(left, right) > 0
+    }
+}

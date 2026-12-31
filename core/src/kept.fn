@@ -1,0 +1,212 @@
+package atomcore
+
+import linux
+import gofiles
+import gojson
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+// Names the files of a proof, in the order of its fields.
+fn proofNames() texts.List {
+    var out = texts.NewList()
+    out.Append("manifest.json")
+    out.Append("manifest.json.sig")
+    out.Append("signing-cert.json")
+    out.Append("signing-cert.json.sig")
+    out
+}
+
+fn keptDirectory(rootfs String, version String) String {
+    JoinPath(JoinPath(rootfs, "release"), version)
+}
+
+fn plainVersion(version String) bool {
+    version != "" && !text.Contains(version, "/") &&
+        !text.Contains(version, "\\")
+}
+
+// Keeps the proof of a release beside the system images, and drops those
+// of every release that is not in `keep`.
+fn keepProof(
+    rootfs String,
+    version String,
+    keep texts.List,
+    proof Proof
+) Result<void, String> {
+    if rootfs == "" || !plainVersion(version) {
+        return .Err("release anchor: bad version")
+    }
+    const directory = keptDirectory(rootfs, version)
+    const temporary = directory + ".tmp"
+    forgetTree(temporary)
+    MakeDirectories(temporary)?
+    replaceTree(proof, temporary, directory) else reason {
+        forgetTree(temporary)
+        return .Err(reason)
+    }
+    const parent = JoinPath(rootfs, "release")
+    const names = sysfiles.Children(parent)
+    for index in 0..names.Len() {
+        const name = names.At(index)
+        if name == version || keep.Contains(name) continue
+        forgetTree(JoinPath(parent, name))
+    }
+    SyncDirectory(parent)
+}
+
+fn replaceTree(
+    proof Proof,
+    temporary String,
+    directory String
+) Result<void, String> {
+    proof.write(temporary, proofNames())?
+    forgetTree(directory)
+    renamePath(temporary, directory)
+}
+
+fn readProof(directory String) Result<Proof, String> {
+    const names = proofNames()
+    .Ok(Proof {
+        Manifest = ReadFile(JoinPath(directory, names.At(0)))?
+        Signature = ReadFile(JoinPath(directory, names.At(1)))?
+        Cert = ReadFile(JoinPath(directory, names.At(2)))?
+        CertSignature = ReadFile(JoinPath(directory, names.At(3)))?
+    })
+}
+
+// A release kept on this computer, with what proves it.
+struct KeptRelease {
+    // Holds what the release is made of.
+    Manifest Manifest
+    // Holds the files that prove it.
+    Proof Proof
+}
+
+fn archOf(data bytes.Bytes, machine Machine) String {
+    var arch = ""
+    const opened = gojson.NewDecoder(data) else {
+        return text.Copy(machine.Arch)
+    }
+    var decoder = opened
+    const fields = FieldsOf("", "")
+    match decoder.Object(decoder.Root(), gojson.Top("struct { Arch string }")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                fields.Word(&decoder, member, "arch", &arch)
+            }
+        }
+        None: {}
+    }
+    match decoder.Finish() {
+        Ok: ManifestArch(arch)
+        Err(_): text.Copy(machine.Arch)
+    }
+}
+
+// Reads the release of a version kept here and checks its signatures.
+fn keptRelease(
+    machine Machine,
+    rootfs String,
+    version String,
+    root bytes.Bytes,
+    now i64
+) Result<KeptRelease, String> {
+    const proof = readProof(keptDirectory(rootfs, version)) else reason {
+        return .Err(
+            f"no signed copy of release ${version} is kept here: ${reason}"
+        )
+    }
+    const key = proof.key(root, now) else reason {
+        return .Err(f"release ${version}: ${reason}")
+    }
+    if !Verify(proof.Manifest, proof.Signature, key.Public) {
+        return .Err(f"release ${version}: manifest signature invalid")
+    }
+    const manifest = ParseManifest(
+        proof.Manifest,
+        archOf(proof.Manifest, machine)
+    )?
+    if manifest.Version != version {
+        return .Err(
+            f"kept manifest is ${manifest.Version}, the slots run ${version}"
+        )
+    }
+    .Ok(KeptRelease { Manifest = manifest Proof = proof })
+}
+
+// Returns the version the slots of a deployment record run.
+fn InstalledVersion(wal String) Result<String, String> {
+    const record = LoadDeployment(wal)?
+    if record.RootFS.Current == "" {
+        return .Err("no installed version recorded")
+    }
+    .Ok(text.Copy(record.RootFS.Current))
+}
+
+fn exportFile(
+    version String,
+    name String,
+    source String,
+    hash String,
+    out String
+) Result<void, String> {
+    if hash == "" return .Err(f"release ${version}: no hash for ${name}")
+    VerifySHA256(source, hash) else reason {
+        return .Err(f"${name} does not match release ${version}: ${reason}")
+    }
+    const target = JoinPath(out, name)
+    forget(target)
+    linux.SymbolicLink(source, target) else error {
+        return .Err(pairFailure("symlink", source, target, error))
+    }
+    .Ok
+}
+
+// Writes the release that runs into a directory, for another computer to
+// install without the network. Every file is checked first, and linked
+// rather than copied.
+fn ExportRelease(
+    machine Machine,
+    wal String,
+    dirs StageDirs,
+    root bytes.Bytes,
+    out String,
+    now i64
+) Result<KeptRelease, String> {
+    const version = InstalledVersion(wal)?
+    const kept = keptRelease(machine, dirs.Rootfs, version, root, now)?
+    MakeDirectories(out)?
+    exportFile(
+        version,
+        "rootfs.erofs",
+        JoinPath(dirs.Rootfs, "rootfs-active.erofs"),
+        kept.Manifest.RootFSHash,
+        out
+    )?
+    exportFile(
+        version,
+        "rootfs.hash",
+        JoinPath(dirs.Rootfs, "rootfs-active.hash"),
+        kept.Manifest.RootFSHashTreeHash,
+        out
+    )?
+    exportFile(
+        version,
+        "kernelcache.efi",
+        JoinPath(dirs.ESP, "kernelcache-active.efi"),
+        kept.Manifest.KernelcacheHash,
+        out
+    )?
+    exportFile(
+        version,
+        "kernelcache.efi.sig",
+        JoinPath(dirs.ESP, "kernelcache-active.efi.sig"),
+        kept.Manifest.KernelcacheSigHash,
+        out
+    )?
+    kept.Proof.write(out, proofNames())?
+    .Ok(kept)
+}

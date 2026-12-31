@@ -1,0 +1,631 @@
+package main
+
+import atomcore
+import foundation.worker
+import gojson
+import linux
+import std.array
+import std.text
+import texts
+
+const webToken u64 = 1
+
+const peersToken u64 = 2
+
+const fileToken u64 = 3
+
+const firstJob u64 = 16
+
+const statusPatience i64 = 300_000
+
+const heldRecheck i64 = 21_600_000
+
+const startupChecks i32 = 8
+
+const startupPause i64 = 5_000
+
+// Why a job was started, which decides what happens with what it found.
+enum jobReason {
+    // A client waits for it.
+    Asked
+    // The program just started.
+    Startup
+    // A release was held back until now.
+    Due
+    // The followed channel changed.
+    Moved
+    // Nobody waits for it.
+    Alone
+}
+
+struct runningJob {
+    token u64
+    kind jobKind
+    reason jobReason
+    client u64
+    lines own jobLines
+}
+
+// A client that waits for the status to change.
+struct statusWaiter {
+    client u64
+    known String
+    until i64
+}
+
+// A client whose question goes on once the download has stopped.
+struct stopWaiter {
+    client u64
+    moved bool
+}
+
+// The service the desktop talks to. Everything here happens on one thread;
+// what takes time is a job on another one.
+struct updater {
+    chosen settings
+    poller own linux.Poller
+    web own atomcore.WebServer
+    peers array.Array<own atomcore.PeerServer>
+    pool own worker.Pool
+    jobs array.Array<runningJob>
+    lastToken u64
+    // Holds the status of a running download.
+    live updateStatus
+    // Holds the release a client was told it may accept.
+    advertised updateStatus
+    // Names the release whose download was cancelled.
+    declined String
+    waiters array.Array<statusWaiter>
+    stopping array.Array<stopWaiter>
+    // Tells that the status changed and nobody looked yet.
+    changed bool
+    watcher i32
+    checks i32
+    checkAt i64
+    pause i64
+    heldAt i64
+    neighboursAt i64
+
+    fn busy(self) bool {
+        self.live.state == "downloading"
+    }
+
+    fn status(self) updateStatus {
+        if self.busy() return self.live.Clone()
+        const found = readStatus(self.chosen.state) else {
+            return newStatus("idle")
+        }
+        found
+    }
+
+    // Returns the status and remembers what it offers.
+    fn offeredStatus(&self) updateStatus {
+        const status = self.status()
+        self.advertise(status)
+        status
+    }
+
+    fn advertise(&self, status updateStatus) void {
+        if status.state == "available" {
+            self.advertised = status.Clone()
+            return
+        }
+        self.advertised = newStatus("")
+    }
+
+    // Keeps what a check found, unless something more important is known.
+    fn publish(&self, found updateStatus) Result<updateStatus, String> {
+        if self.busy() return .Ok(self.live.Clone())
+        if const known = readStatus(self.chosen.state) {
+            const better = found.state == "available" &&
+                atomcore.Newer(found.latest, known.latest)
+            if known.state == "ready" && !better return .Ok(known)
+        }
+        const written = writeStatus(self.chosen.state, found)
+        self.changed = true
+        written?
+        .Ok(found.Clone())
+    }
+
+    // Starts a job and returns whether that was possible.
+    fn start(
+        &self,
+        kind jobKind,
+        reason jobReason,
+        client u64,
+        $request jobRequest
+    ) bool {
+        const ends = linux.SocketPair() else error {
+            atomcore.Note("updated: " + linux.Describe(error))
+            return false
+        }
+        waitsNever(ends.First)
+        waitsNever(ends.Second)
+        self.lastToken += 1
+        const token = self.lastToken
+        const lines = own jobLines {
+            descriptor = ends.First
+            waiting = ""
+            ended = false
+        }
+        self.poller.Watch(ends.First, token) else error {
+            linux.CloseDescriptor(ends.Second)
+            atomcore.Note("updated: " + linux.Describe(error))
+            return false
+        }
+        self.jobs.Push(runningJob { token kind reason client lines })
+        var sent = request
+        sent.descriptor = ends.Second
+        self.pool.Start(spawn runJob($sent))
+        true
+    }
+
+    fn request(self, kind jobKind) jobRequest {
+        jobRequest {
+            kind
+            chosen = self.chosen.Clone()
+            status = self.status()
+            name = ""
+            retry = false
+            neighbours = false
+            descriptor = -1
+        }
+    }
+
+    fn look(&self, reason jobReason, client u64) void {
+        const request = self.request(.Check)
+        if self.start(.Check, reason, client, $request) || client == 0 return
+        self.web.Answer(client, atomcore.ErrorReply(503, "{}"))
+    }
+
+    fn beginDownload(&self, status updateStatus) void {
+        self.advertised = newStatus("")
+        self.live = status.Clone()
+        self.live.state = "downloading"
+        self.live.percent = 0
+        self.live.error = ""
+        self.changed = true
+        var request = self.request(.Download)
+        request.status = status.Clone()
+        // One search of the network in a minute is enough.
+        const now = atomcore.Clock()
+        const rested = self.neighboursAt == 0 ||
+            now - self.neighboursAt >= 60_000
+        request.neighbours = rested && self.chosen.sharing.network()
+        if request.neighbours {
+            self.neighboursAt = now
+        }
+        if self.start(.Download, .Alone, 0, $request) return
+        var failed = status.Clone()
+        failed.state = "error"
+        failed.error = "the download could not be started"
+        self.complete(failed)
+    }
+
+    // Ends a download with what is true then.
+    fn complete(&self, status updateStatus) void {
+        match writeStatus(self.chosen.state, status) {
+            Ok: {}
+            // The next check writes it again.
+            Err(_): {}
+        }
+        self.live = newStatus("")
+        self.changed = true
+        if status.state == "ready" {
+            self.offerInstalled()
+        }
+        const waiting = self.stopping.Len()
+        for _ in 0..waiting {
+            const one = self.stopping.Remove(0)
+            self.afterStop(one.client, one.moved)
+        }
+    }
+
+    fn afterStop(&self, client u64, moved bool) void {
+        if moved {
+            self.look(.Moved, client)
+            return
+        }
+        const status = self.offeredStatus()
+        self.answerStatus(client, 200, status)
+    }
+
+    // Stops the running download; the client is answered after that.
+    fn stopDownload(&self, client u64, moved bool) void {
+        if !self.busy() {
+            self.afterStop(client, moved)
+            return
+        }
+        self.stopping.Push(stopWaiter { client moved })
+        for job in self.jobs {
+            if isDownload(job.kind) {
+                job.lines.stop()
+            }
+        }
+    }
+
+    // Gives the neighbours what is installed.
+    fn offerInstalled(&self) void {
+        const releases = atomcore.CarriedReleases(
+            self.chosen.machine,
+            self.chosen.record,
+            self.chosen.dirs
+        )
+        for release in releases {
+            const offered = atomcore.PeerReleaseOf(
+                release.Proof,
+                release.Path
+            ) else {
+                continue
+            }
+            for index in 0..self.peers.Len() {
+                self.peers[index].Offer(offered.Clone())
+            }
+        }
+    }
+
+    fn served(self) i64 {
+        for one in self.peers {
+            return one.Served
+        }
+        0
+    }
+
+    fn answerStatus(&self, client u64, code i32, status updateStatus) void {
+        const body = status.forClients().encoded()
+        self.web.Answer(client, atomcore.JSONReply(code, body))
+    }
+
+    // Returns the status with what makes it different from others and,
+    // once a release is installed, with the offer to change at once.
+    fn fullStatus(&self) updateStatus {
+        var status = self.offeredStatus()
+        if status.state == "ready" {
+            status.live = liveOffer(self.chosen)
+        }
+        status.tag = status.mark()
+        status
+    }
+
+    fn askStatus(&self, client u64, known String) void {
+        const status = self.fullStatus()
+        if known == "" || known != status.tag {
+            self.answerStatus(client, 200, status)
+            return
+        }
+        self.waiters.Push(statusWaiter {
+            client
+            known = text.Copy(known)
+            until = atomcore.Clock() + statusPatience
+        })
+    }
+
+    fn tellWaiters(&self) void {
+        if self.waiters.Len() == 0 return
+        const status = self.fullStatus()
+        const now = atomcore.Clock()
+        var index = self.waiters.Len()
+        while index > 0 {
+            index -= 1
+            const client = self.waiters[index].client
+            const same = self.waiters[index].known == status.tag
+            const waits = self.web.Waits(client)
+            if same && waits && now < self.waiters[index].until continue
+            discard self.waiters.Remove(index)
+            if waits {
+                self.answerStatus(client, 200, status)
+            }
+        }
+    }
+
+    // Downloads an offered release by itself, when that is wanted and the
+    // network is free.
+    fn downloadAlone(&self) void {
+        const off = text.Copy(self.chosen.downloadOff)
+        if off == "" || atomcore.Present(off) return
+        if self.chosen.sharing.costs() return
+        const status = self.status()
+        const fresh = status.latest != "" && status.latest != self.declined
+        if status.state != "available" || !fresh return
+        self.beginDownload(status)
+    }
+
+    // Looks again once a release that was held back is due.
+    fn planHeld(&self) void {
+        self.heldAt = 0
+        if self.chosen.policy == "" return
+        const status = self.status()
+        if status.state != "held" || status.heldUntil == 0 return
+        const left = (status.heldUntil - atomcore.UnixNow()) * 1_000
+        if left <= 0 {
+            if !self.looking() {
+                self.look(.Due, 0)
+            }
+            return
+        }
+        const wait = left if left < heldRecheck else heldRecheck
+        self.heldAt = atomcore.Clock() + wait
+    }
+
+    fn looking(self) bool {
+        for job in self.jobs {
+            if isDue(job.reason) return true
+        }
+        false
+    }
+
+    // Does what follows from a status that changed.
+    fn follow(&self) void {
+        while self.changed {
+            self.changed = false
+            self.downloadAlone()
+            self.planHeld()
+            self.tellWaiters()
+        }
+    }
+
+    fn startupEnded(&self, found updateStatus, written bool) void {
+        self.checks += 1
+        if !written || found.state != "error" || !found.passing {
+            var request = self.request(.Upkeep)
+            request.status = found.Clone()
+            discard self.start(.Upkeep, .Alone, 0, $request)
+            return
+        }
+        if self.checks >= startupChecks return
+        self.checkAt = atomcore.Clock() + self.pause
+        const longer = self.pause * 2
+        const most = startupPause * 12
+        self.pause = longer if longer < most else most
+    }
+
+    fn checked(
+        &self,
+        reason jobReason,
+        client u64,
+        found updateStatus
+    ) void {
+        var status = found.Clone()
+        var written = true
+        match self.publish(found) {
+            Ok(kept): {
+                status = kept.Clone()
+            }
+            Err(words): {
+                written = false
+                status.state = "error"
+                status.error = text.Copy(words)
+            }
+        }
+        match reason {
+            Startup: self.startupEnded(found, written)
+            Asked: {
+                self.advertise(status)
+                self.answerStatus(client, 200, status)
+            }
+            Moved: {
+                const body = self.chosen.channels.encoded("")
+                self.web.Answer(client, atomcore.JSONReply(200, body))
+            }
+            _: {}
+        }
+    }
+
+    fn jobStatus(&self, place usize, line String) void {
+        const kind = self.jobs[place].kind
+        const reason = self.jobs[place].reason
+        const client = self.jobs[place].client
+        self.jobs[place].client = 0
+        const found = statusIn(line) else words {
+            atomcore.Note("updated: " + words)
+            return
+        }
+        if isDownload(kind) {
+            self.complete(found)
+            return
+        }
+        self.checked(reason, client, found)
+    }
+
+    fn jobAnswered(&self, place usize, line String) void {
+        const client = self.jobs[place].client
+        self.jobs[place].client = 0
+        const halves = texts.Cut(line, " ")
+        const code = texts.ParseUnsigned(halves.Before, 10, 16) else 500
+        const status = i32.From(code) else 500
+        const reply = atomcore.JSONReply(status, halves.After)
+        self.web.Answer(client, reply)
+    }
+
+    fn jobSays(&self, place usize, line String) void {
+        const words = texts.Slice(line, 2, text.ByteLen(line))
+        if startsLine(line, "p") {
+            const percent = texts.ParseUnsigned(words, 10, 32) else 0
+            const shown = i64.From(percent) else 0
+            if self.busy() && shown != self.live.percent {
+                self.live.percent = shown
+                self.changed = true
+            }
+            return
+        }
+        if startsLine(line, "s") {
+            self.jobStatus(place, words)
+            return
+        }
+        self.jobAnswered(place, words)
+    }
+
+    fn placeOf(self, token u64) Option<usize> {
+        for index in 0..self.jobs.Len() {
+            if self.jobs[index].token == token return .Some(index)
+        }
+        .None
+    }
+
+    fn hearJob(&self, token u64) void {
+        const first = self.placeOf(token) else {
+            return
+        }
+        self.jobs[first].lines.hear()
+        while true {
+            const place = self.placeOf(token) else {
+                return
+            }
+            const halves = texts.Cut(self.jobs[place].lines.waiting, "\n")
+            if !halves.Found break
+            const line = text.Copy(halves.Before)
+            self.jobs[place].lines.waiting = text.Copy(halves.After)
+            self.jobSays(place, line)
+        }
+        const place = self.placeOf(token) else {
+            return
+        }
+        if !self.jobs[place].lines.ended return
+        match self.poller.Forget(self.jobs[place].lines.descriptor) {
+            Ok: {}
+            // Closing the descriptor ends the watch as well.
+            Err(_): {}
+        }
+        discard self.jobs.Remove(place)
+    }
+
+    // Reads what happened beside the file with the status. Another program
+    // that looks at the feed writes it too.
+    fn hearFile(&self) void {
+        const came = linux.ReadSome(self.watcher, 4_096) else {
+            return
+        }
+        const name = baseName(self.chosen.state)
+        var offset u64 = 0
+        while true {
+            const change = linux.ChangeAt(came, offset) else {
+                return
+            }
+            offset = change.Next
+            if change.Name == name {
+                self.changed = true
+            }
+        }
+    }
+
+    fn wait(self) i64 {
+        const now = atomcore.Clock()
+        var least = self.web.Pause()
+        for one in self.peers {
+            least = sooner(least, one.Pause())
+        }
+        if self.checkAt > 0 {
+            least = sooner(least, timeUntil(self.checkAt, now))
+        }
+        if self.heldAt > 0 {
+            least = sooner(least, timeUntil(self.heldAt, now))
+        }
+        for one in self.waiters {
+            least = sooner(least, timeUntil(one.until, now))
+        }
+        least
+    }
+
+    fn clockWork(&self) void {
+        const now = atomcore.Clock()
+        if self.checkAt > 0 && now >= self.checkAt {
+            self.checkAt = 0
+            self.look(.Startup, 0)
+        }
+        if self.heldAt > 0 && now >= self.heldAt {
+            self.planHeld()
+        }
+        for one in self.waiters {
+            if now < one.until continue
+            self.changed = true
+        }
+    }
+
+    // Does whatever is ready, and waits when nothing is.
+    fn step(&self) void {
+        const limit = self.wait()
+        const ready = self.poller.Wait(limit) else {
+            // An interrupted wait only looks at the clock again.
+            return
+        }
+        if !ready.TimedOut {
+            if ready.Token == fileToken {
+                self.hearFile()
+            }
+            if ready.Token >= firstJob {
+                self.hearJob(ready.Token)
+            }
+        }
+        self.web.Step()
+        while true {
+            const request = self.web.Next() else {
+                break
+            }
+            self.serve(request)
+        }
+        for index in 0..self.peers.Len() {
+            self.peers[index].Step()
+        }
+        self.clockWork()
+        self.follow()
+    }
+}
+
+fn isDownload(kind jobKind) bool {
+    match kind {
+        Download: true
+        _: false
+    }
+}
+
+fn isDue(reason jobReason) bool {
+    match reason {
+        Due: true
+        _: false
+    }
+}
+
+fn timeUntil(moment i64, now i64) i64 {
+    if moment <= now return 0
+    moment - now
+}
+
+// Returns the shorter of two waits, where a negative one never ends.
+fn sooner(left i64, right i64) i64 {
+    if left < 0 return right
+    if right < 0 || left < right return left
+    right
+}
+
+fn baseName(path String) String {
+    var start = text.ByteLen(path)
+    while start > 0 && texts.ByteAt(path, start - 1) != 47 {
+        start -= 1
+    }
+    texts.Slice(path, start, text.ByteLen(path))
+}
+
+fn waitsNever(descriptor i32) void {
+    match linux.DoNotWait(descriptor) {
+        Ok: {}
+        // It only fails for a descriptor that is not open.
+        Err(_): {}
+    }
+}
+
+// Returns the offer to change to the installed release at once, or nothing
+// when that cannot be told.
+fn liveOffer(chosen settings) String {
+    const found = atomcore.FindLiveCandidate(
+        chosen.machine,
+        chosen.record,
+        chosen.dirs,
+        keyOf(chosen.root),
+        atomcore.UnixNow()
+    ) else {
+        return ""
+    }
+    var writer = gojson.NewWriter()
+    found.Offer.Write(&writer)
+    compact(writer)
+}

@@ -1,0 +1,39 @@
+package bootkit
+
+test "a root anchor on the command line names the running release" {
+    const base = "tests/testdata/identity/"
+    const anchored = BootedIdentityFrom(
+        base + "anchored",
+        base + "absent",
+        base + "absent"
+    )
+    expect(anchored.VerityHash == "aa11")
+    expect(anchored.Version == "v418")
+    const plain = BootedIdentityFrom(
+        base + "plain",
+        base + "absent",
+        base + "absent"
+    )
+    expect(plain.VerityHash == "bb22")
+    expect(plain.Version == "v400")
+    const filed = BootedIdentityFrom(
+        base + "plain",
+        base + "absent",
+        base + "booted"
+    )
+    expect(filed.VerityHash == "cc33")
+    expect(filed.Version == "v401")
+    const live = BootedIdentityFrom(
+        base + "plain",
+        base + "live",
+        base + "booted"
+    )
+    expect(live.VerityHash == "dd44")
+    expect(live.Version == "v402")
+}
+
+test "release names differ only by a leading v" {
+    expect(SameRelease("v400", "400"))
+    expect(SameRelease("v400", "v400"))
+    expect(!SameRelease("v400", "v401"))
+}

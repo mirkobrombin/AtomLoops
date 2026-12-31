@@ -1,0 +1,270 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+// Follows a long piece of work on the standard output.
+struct shownWork implements atomcore.Watch {
+    limit limited
+    percent i64
+    done i64
+    total i64
+
+    // Prints every new percent.
+    fn Progress(&self, done i64, total i64) void {
+        if total <= 0 return
+        // Another file starts from the beginning.
+        if done < self.done || total != self.total {
+            self.percent = -1
+        }
+        self.done = done
+        self.total = total
+        const percent = done * 100 / total
+        if percent == self.percent return
+        self.percent = percent
+        atomcore.Say(f"progress ${percent}")
+    }
+
+    // Reports whether the time is over.
+    fn Stopped(&self) bool {
+        self.limit.Stopped()
+    }
+}
+
+fn shownFor(milliseconds i64) shownWork {
+    shownWork {
+        limit = limitedTo(milliseconds)
+        percent = -1
+        done = 0
+        total = 0
+    }
+}
+
+// Prints which file comes now.
+struct shownFiles implements atomcore.ReleaseListener {
+    // Hears that a file begins.
+    fn Starts(&self, index i32, count i32, name String) void {
+        atomcore.Say(f"file ${index + 1} ${count} ${name}")
+    }
+}
+
+fn feedFor(
+    feed String,
+    feeds String,
+    arch String
+) Result<String, String> {
+    if feed != "" return .Ok(text.Copy(feed))
+    const parts = texts.Split(feeds, 44)
+    for index in 0..parts.Len() {
+        const halves = texts.Cut(parts.At(index), "=")
+        if halves.Found && halves.Before == arch && halves.After != "" {
+            return .Ok(text.Copy(halves.After))
+        }
+    }
+    .Err(f"no feed for ${arch}: pass --feed or --feeds ${arch}=URL")
+}
+
+fn runFetch(arguments texts.List) i32 {
+    const machine = atomcore.ThisMachine()
+    var command = atomcore.NewCommandLine("fetch-release", 0)
+    command.Text("arch", machine.Arch, "architecture of the release")
+    command.Text(
+        "feed",
+        "",
+        "update feed base URL (default: the --feeds entry of --arch)"
+    )
+    command.Text(
+        "feeds",
+        "",
+        "feed per architecture as arch=url,arch=url"
+    )
+    command.Text(
+        "out",
+        "",
+        "directory the verified release is written to"
+    )
+    if const status = command.Read(arguments) return status
+    const out = command.Flags.Text("out")
+    if out == "" {
+        atomcore.Note("updated: fetch-release needs --out")
+        return 2
+    }
+    const arch = command.Flags.Text("arch")
+    const feed = feedFor(
+        command.Flags.Text("feed"),
+        command.Flags.Text("feeds"),
+        arch
+    ) else reason {
+        discard failed("fetch-release", reason)
+        return 2
+    }
+    var fetcher = atomcore.NewFetcher(machine)
+    var files = shownFiles {}
+    var watch = shownFor(longPatience)
+    const manifest = fetcher.FetchRelease(
+        machine,
+        feed,
+        arch,
+        rootKey(),
+        out,
+        atomcore.UnixNow(),
+        &files,
+        &watch
+    ) else reason {
+        return failed("fetch-release", plainWords(reason))
+    }
+    atomcore.Say(f"release ${manifest.Version} ${arch}")
+    0
+}
+
+fn runSync(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("sync-kernel", 0)
+    addSlots(&command, "")
+    if const status = command.Read(arguments) return status
+    const synced = atomcore.SyncBootedKernel(
+        atomcore.ThisMachine(),
+        command.Flags.Text("rootfs-dir"),
+        command.Flags.Text("esp-dir"),
+        rootKey(),
+        atomcore.UnixNow()
+    )
+    match synced {
+        Ok: 0
+        Err(reason): failed("sync-kernel", reason)
+    }
+}
+
+fn runExport(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("export-release", 0)
+    command.Text("out", "", "directory the release is written to")
+    addRecord(&command)
+    addSlots(&command, "")
+    if const status = command.Read(arguments) return status
+    const out = command.Flags.Text("out")
+    if out == "" {
+        atomcore.Note("updated: export-release needs --out")
+        return 2
+    }
+    const release = atomcore.ExportRelease(
+        atomcore.ThisMachine(),
+        command.Flags.Text("wal"),
+        slotsOf(command),
+        rootKey(),
+        out,
+        atomcore.UnixNow()
+    ) else reason {
+        return failed("export-release", reason)
+    }
+    const arch = atomcore.ManifestArch(release.Manifest.Arch)
+    atomcore.Say(f"release ${release.Manifest.Version} ${arch}")
+    0
+}
+
+fn slotErrand(
+    command atomcore.CommandLine,
+    machine atomcore.Machine,
+    manifest String
+) atomcore.Errand {
+    atomcore.NewErrand(
+        machine,
+        command.Flags.Text("wal"),
+        wholeSlotsOf(command),
+        manifest,
+        rootKey(),
+        atomcore.UnixNow()
+    )
+}
+
+fn stageFrom(
+    command atomcore.CommandLine,
+    from String
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(command.Flags.Text("stage-lock"))?
+    discard lock.Held()
+    const machine = atomcore.ThisMachine()
+    var stager = atomcore.NewStager(machine)
+    var errand = slotErrand(command, machine, "")
+    errand.Foreign = command.Flags.On("target")
+    var watch = shownFor(longPatience)
+    stager.StageFrom(errand, from, &watch)
+}
+
+fn runStageFrom(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("stage-from", 0)
+    command.Text(
+        "from",
+        "",
+        "release directory written by export-release or fetch-release"
+    )
+    addRecord(&command)
+    addSlots(&command, "staging ")
+    addFirmwareSlot(&command, "")
+    addLock(&command)
+    command.Switch(
+        "target",
+        "the slots belong to another system, such as a mounted Key"
+    )
+    if const status = command.Read(arguments) return status
+    const from = command.Flags.Text("from")
+    if from == "" {
+        atomcore.Note("updated: stage-from needs --from")
+        return 2
+    }
+    const words = stageFrom(command, from) else reason {
+        return failed("stage-from", plainWords(reason))
+    }
+    atomcore.Say(words)
+    0
+}
+
+fn tryKernel(
+    name String,
+    command atomcore.CommandLine
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(command.Flags.Text("stage-lock"))?
+    discard lock.Held()
+    const machine = atomcore.ThisMachine()
+    var stager = atomcore.NewStager(machine)
+    const manifest = command.Flags.Text("manifest")
+    var errand = slotErrand(command, machine, manifest)
+    errand.Bridge = command.Flags.Text("bridge-dir")
+    errand.Revocation = command.Flags.Text("revocation")
+    if name == "cancel-six" return stager.CancelSIX(errand)
+    var watch = limitedTo(longPatience)
+    stager.StageSIX(errand, &watch)
+}
+
+fn runTrial(name String, arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine(name, 0)
+    command.Text("manifest", "", "explicit signed SIX manifest URL")
+    command.Text(
+        "bridge-dir",
+        bridgeDirectory,
+        "SIX opt-in and trial state directory"
+    )
+    command.Text("revocation", "", "root-signed revocation list URL")
+    addRecord(&command)
+    addSlots(&command, "staging ")
+    addFirmwareSlot(&command, defaultFirmware)
+    addLock(&command)
+    if const status = command.Read(arguments) return status
+    if name == "stage-six" && command.Flags.Text("manifest") == "" {
+        atomcore.Note("updated: stage-six needs --manifest")
+        return 2
+    }
+    const bridge = command.Flags.Text("bridge-dir")
+    const now = atomcore.UnixNow()
+    match tryKernel(name, command) {
+        Ok(words): {
+            atomcore.RecordOutcome(bridge, name, "", now)
+            atomcore.Say(words)
+            0
+        }
+        Err(reason): {
+            const words = plainWords(reason)
+            atomcore.RecordOutcome(bridge, name, words, now)
+            failed(name, words)
+        }
+    }
+}

@@ -1,0 +1,136 @@
+package loader
+
+// The screen as the firmware set it up.
+struct screen {
+    source *graphics
+    width usize
+    height usize
+    stride usize
+    base u64
+    direct bool
+}
+
+// Paints the first picture: black, the logo in the middle and a notice below
+// it. The mode is never changed, so what comes later inherits these pixels.
+fn paintSurface(m machine, root *file) void {
+    const found = located(m, graphicsKind())
+    if isNull(found) return
+    const target = screenOf(found)
+    paintBlack(target)
+    const logo = readFile(m, root, "surface.bin", "")
+    const bottom = paintPicture(target, logo.data, .None)
+    release(m, logo)
+    const below = bottom else target.height * 62 / 100
+    const notice = readFile(m, root, "notice.bin", "")
+    discard paintPicture(target, notice.data, .Some(below))
+    release(m, notice)
+}
+
+fn screenOf(found *void) screen {
+    // SAFETY: the interface and the tables it names are live.
+    unsafe {
+        const source = pointerCast<*graphics>(found)
+        const mode = pointerCast<*graphicsMode>((*source).mode)
+        const details = pointerCast<*graphicsDetails>((*mode).details)
+        const base = (*mode).base
+        return screen {
+            source = source
+            width = sizeFrom(u64.From((*details).width))
+            height = sizeFrom(u64.From((*details).height))
+            stride = sizeFrom(u64.From((*details).stride))
+            base = base
+            direct = (*details).format != 3 && base != 0
+        }
+    }
+}
+
+fn paintBlack(target screen) void {
+    if !target.direct {
+        var black [4]u8 = [0; 4]
+        // SAFETY: a fill reads one pixel and stays inside the screen.
+        unsafe {
+            const blit = (*target.source).blit
+            const pixel = addressOf(black[0])
+            const wide = target.width
+            discard blit(target.source, pixel, 0, 0, 0, 0, 0, wide,
+                target.height, 0)
+        }
+        return
+    }
+    // SAFETY: rows and columns stay inside the mode the firmware reports.
+    unsafe {
+        const pixels = pointerFromAddress<*u32>(sizeFrom(target.base))
+        var row usize = 0
+        while row < target.height {
+            var column usize = 0
+            while column < target.width {
+                volatileWrite(pixels + row * target.stride + column, 0)
+                column += 1
+            }
+            row += 1
+        }
+    }
+}
+
+// Where a picture lands on the screen.
+struct placement {
+    left usize
+    top usize
+    width usize
+    height usize
+}
+
+// Decides where a picture goes: centred, or below a given row. A picture that
+// is damaged or does not fit is left out.
+fn placed(target screen, asset region, top Option<usize>) Option<placement> {
+    if asset.size < 8 return .None
+    const width = sizeFrom(little(asset, 0, 4))
+    const height = sizeFrom(little(asset, 4, 4))
+    if width == 0 || height == 0 return .None
+    if width > target.width || height > target.height return .None
+    if asset.size < 8 + width * height * 4 return .None
+    const start = top else (target.height - height) / 2
+    if start + height > target.height return .None
+    .Some(placement {
+        left = (target.width - width) / 2
+        top = start
+        width = width
+        height = height
+    })
+}
+
+// Paints a picture and returns the row below it.
+fn paintPicture(
+    target screen,
+    asset region,
+    top Option<usize>
+) Option<usize> {
+    const place = placed(target, asset, top) else {
+        return .None
+    }
+    // SAFETY: placed checked both the size of the asset and the screen.
+    unsafe {
+        const source = asset.base + 8
+        if !target.direct {
+            const blit = (*target.source).blit
+            const status = blit(target.source, source, 2, 0, 0, place.left,
+                place.top, place.width, place.height, place.width * 4)
+            if !success(status) return .None
+            return .Some(place.top + place.height)
+        }
+        const pixels = pointerFromAddress<*u32>(sizeFrom(target.base))
+        const colours = pointerCast<*const u32>(source)
+        var row usize = 0
+        while row < place.height {
+            const line = (place.top + row) * target.stride + place.left
+            var column usize = 0
+            while column < place.width {
+                const colour = *(colours + row * place.width + column)
+                volatileWrite(pixels + line + column, colour)
+                column += 1
+            }
+            row += 1
+        }
+    }
+    .Some(place.top + place.height)
+}

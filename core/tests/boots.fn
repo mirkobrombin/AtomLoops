@@ -1,0 +1,318 @@
+package atomcore
+
+import std.bytes
+import std.text
+
+fn stagedBench(from feed) bench {
+    const it = installedBench()
+    discard saidOf(it.stage(from))
+    it
+}
+
+test "staging first keeps the candidate that runs" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v2", "verity-v2")
+    it.confirmTimes(1)
+    const once = it.record()
+    expect(once.HasPending())
+    expect(once.RootFS.LastKnownGood == "v1")
+    discard saidOf(it.stage(from))
+    const record = it.record()
+    expect(record.RootFS.LastKnownGood == "v2")
+    expect(record.HasPending())
+    const root = contentAt(it.rootfs("rootfs-active.erofs"))
+    expect(root == "EROFS rootfs image v2")
+    const kernel = contentAt(it.esp("kernelcache-active.efi"))
+    expect(kernel == "UKI kernelcache v2")
+}
+
+test "staging again never keeps a candidate that did not run" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    it.confirmTimes(1)
+    discard saidOf(it.stage(from))
+    expect(it.record().RootFS.LastKnownGood == "v1")
+    const root = contentAt(it.rootfs("rootfs-active.erofs"))
+    expect(root == "v1 rootfs-active.erofs")
+}
+
+fn putHook(it bench, fails bool) String {
+    const log = it.path("installed")
+    const works = "#!/bin/sh\nprintf '%s %s ' \"$1\" \"$ATOM_VERSION\" >> " +
+        log + "\ncat \"$ATOM_KERNELCACHE\" >> " + log + "\necho >> " + log +
+        "\n"
+    const breaks = "#!/bin/sh\necho no boot partition >&2\nexit 1\n"
+    const script = breaks if fails else works
+    put(JoinPath(it.machine.KernelHooks, "50-boot"), script, 493)
+    log
+}
+
+test "the kernel of a candidate is installed before anything else" {
+    const from = openedFeed()
+    const it = installedBench()
+    const log = putHook(it, false)
+    discard saidOf(it.stage(from))
+    expect(contentAt(log) == "staged v2 UKI kernelcache v2\n")
+}
+
+test "a candidate whose kernel cannot be installed is refused" {
+    const from = openedFeed()
+    const it = installedBench()
+    discard putHook(it, true)
+    const reason = refusalOf(it.stage(from))
+    expect(text.Contains(reason, "no boot partition"))
+    expect(!it.record().HasPending())
+}
+
+fn kernelSynced(it bench, from feed) bool {
+    const outcome = SyncBootedKernel(
+        it.machine,
+        it.dirs.Rootfs,
+        it.dirs.ESP,
+        from.root.Public,
+        testNow
+    )
+    failureOf(outcome) == ""
+}
+
+test "the kernel of the release that booted is installed" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    const log = putHook(it, false)
+    expect(kernelSynced(it, from))
+    expect(Missing(log))
+    const written = it.machine.WriteBootIdentity("verity-v2", "v2")
+    expect(failureOf(written) == "")
+    expect(kernelSynced(it, from))
+    expect(contentAt(log) == "booted v2 UKI kernelcache v2\n")
+    put(it.esp("kernelcache-next.efi"), "tampered", 420)
+    expect(!kernelSynced(it, from))
+}
+
+fn failChecks(it bench) void {
+    put(it.path("health/50-login"), "#!/bin/sh\nexit 1\n", 493)
+}
+
+fn expectBackOnFirst(it bench) void {
+    const record = it.record()
+    expect(!record.HasPending())
+    expect(record.RootFS.Current == "v1")
+    expect(record.RootFS.LastKnownGood == "v1")
+    const state = it.state()
+    expect(state.Target == "active")
+    expect(!state.Trial)
+    expect(state.Attempts == 0)
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+    expect(Missing(it.esp("kernelcache-next.efi")))
+    const kernel = contentAt(it.esp("kernelcache-active.efi"))
+    expect(kernel == "v1 kernelcache-active.efi")
+}
+
+test "a candidate that is not healthy is given up at its first boot" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v2", "verity-v2")
+    failChecks(it)
+    const reason = refusalOf(it.confirm())
+    expect(text.StartsWith(reason, CandidateAbandoned))
+    expectBackOnFirst(it)
+}
+
+test "a candidate that stops being healthy is given up too" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v2", "verity-v2")
+    it.confirmTimes(1)
+    failChecks(it)
+    const reason = refusalOf(it.confirm())
+    expect(text.StartsWith(reason, CandidateAbandoned))
+    expectBackOnFirst(it)
+}
+
+test "a bad boot of the old release leaves the candidate alone" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    failChecks(it)
+    const reason = refusalOf(it.confirm())
+    expect(!text.StartsWith(reason, CandidateAbandoned))
+    expect(it.record().RootFS.Pending == "v2")
+}
+
+fn chosenRoot(it bench, from feed) Result<AnchorChoice, String> {
+    ChooseAnchorRoot(
+        it.machine,
+        it.wal,
+        it.dirs.Rootfs,
+        it.dirs.ESP,
+        from.root.Public,
+        testNow
+    )
+}
+
+fn choiceOf(it bench, from feed) AnchorChoice {
+    const choice = chosenRoot(it, from) else reason {
+        panic(reason)
+    }
+    choice
+}
+
+fn noChoice(it bench, from feed) bool {
+    match chosenRoot(it, from) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "an anchor boot tries the candidate while it has attempts" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    const choice = choiceOf(it, from)
+    expect(choice.Trial)
+    expect(choice.Manifest.Version == "v2")
+    expect(choice.Manifest.RootFSVerityHash == "verity-v2")
+    for index in 0..it.state().Attempts {
+        expect(failureOf(SpendAnchorTrial(it.dirs.ESP)) == "")
+    }
+    expect(it.state().Attempts == 0)
+    expect(noChoice(it, from))
+}
+
+// Makes a computer where v2 proved itself.
+fn settledBench(from feed) bench {
+    const it = stagedBench(from)
+    it.boot("v2", "verity-v2")
+    it.confirmTimes(3)
+    const version = saidOf(InstalledVersion(it.wal))
+    expect(version == "v2")
+    it
+}
+
+test "an anchor boot runs the installed release" {
+    const from = openedFeed()
+    const it = settledBench(from)
+    const choice = choiceOf(it, from)
+    expect(!choice.Trial)
+    expect(choice.Manifest.Version == "v2")
+    const kept = it.rootfs("release/v2/manifest.json")
+    put(kept, contentAt(kept) + " ", 420)
+    expect(noChoice(it, from))
+}
+
+test "the identity of an anchor boot confirms the candidate" {
+    const from = openedFeed()
+    const it = stagedBench(from)
+    const choice = choiceOf(it, from)
+    put(it.machine.CommandLine, "sing.roothash=anchor\n", 420)
+    expect(failureOf(SpendAnchorTrial(it.dirs.ESP)) == "")
+    const written = it.machine.WriteBootIdentity(
+        choice.Manifest.RootFSVerityHash,
+        choice.Manifest.Version
+    )
+    expect(failureOf(written) == "")
+    it.confirmTimes(3)
+    expect(saidOf(InstalledVersion(it.wal)) == "v2")
+}
+
+fn liveCandidate(it bench, from feed) LiveCandidate {
+    const found = FindLiveCandidate(
+        it.machine,
+        it.wal,
+        it.dirs,
+        from.root.Public,
+        testNow
+    ) else reason {
+        panic(reason)
+    }
+    found
+}
+
+fn liveBench(kernel String, class String, origin String) LiveCandidate {
+    var from = openFeed()
+    from.release.KernelRelease = text.Copy(kernel)
+    from.release.Apply.Present = class != ""
+    from.release.Apply.Class = text.Copy(class)
+    from.release.Apply.LiveFrom = text.Copy(origin)
+    from.publish()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    liveCandidate(it, from)
+}
+
+test "a live update needs a release that allows it" {
+    expect(!liveBench("7.3.5", "", "").Offer.Eligible)
+    const good = liveBench("7.3.5", "reload", "v1")
+    expect(good.Offer.Eligible)
+    expect(good.Offer.Class == "reload")
+    expect(good.Offer.From == "v1")
+    expect(good.Offer.To == "v2")
+    expect(good.RootHash == "verity-v2")
+    expect(!liveBench("7.3.5", "reload", "v0").Offer.Eligible)
+    expect(!liveBench("7.3.5-other", "reload", "v1").Offer.Eligible)
+    expect(!liveBench("", "reload", "v1").Offer.Eligible)
+}
+
+fn commitLive(it bench) Result<String, String> {
+    const store = NoCounter { Unused = false }
+    CommitLive(it.machine, it.wal, it.dirs, store, testNow)
+}
+
+test "a live update counts as a good boot" {
+    var from = openFeed()
+    from.release.KernelRelease = "7.3.5"
+    from.release.Apply.Present = true
+    from.release.Apply.Class = "reload"
+    from.release.Apply.LiveFrom = "v1"
+    from.publish()
+    const it = stagedBench(from)
+    it.boot("v1", "verity-v1")
+    discard refusalOf(commitLive(it))
+    const swapped = it.machine.WriteLiveIdentity("v2", "verity-v2")
+    expect(failureOf(swapped) == "")
+    discard saidOf(commitLive(it))
+    const record = it.record()
+    expect(record.RootFS.Current == "v2")
+    expect(record.RootFS.Pending == "v2")
+    expect(record.Kernelcache.StableBoots == 1)
+    expect(it.state().Target == "next")
+    expect(!liveCandidate(it, from).Offer.Eligible)
+    it.confirmTimes(2)
+    const settled = it.record()
+    expect(!settled.HasPending())
+    expect(settled.RootFS.LastKnownGood == "v2")
+    const root = contentAt(it.rootfs("rootfs-active.erofs"))
+    expect(root == "EROFS rootfs image v2")
+}
+
+test "a waiting update says what it waits for" {
+    const it = emptyBench()
+    var record = emptyDeployment()
+    record.RootFS.Pending = "v214"
+    record.RootFS.PendingHash = "abc"
+    put(it.machine.CommandLine, "ro sing.roothash=old atom.version=v213\n", 420)
+    expect(
+        it.machine.pendingUpdate(record, "recovery") ==
+        "recovery: a system update is waiting for a reboot, " +
+        "finish it first"
+    )
+    record.Kernelcache.StableBoots = 1
+    record.Kernelcache.StableThreshold = 3
+    put(it.machine.CommandLine, "ro sing.roothash=abc atom.version=v214\n", 420)
+    const words = it.machine.pendingUpdate(record, "loader")
+    expect(text.Contains(words, "being confirmed (1 of 3 good starts)"))
+}
+
+test "the last problem with SIX is kept until something works" {
+    const place = scratchDirectory()
+    const path = JoinPath(place, "error")
+    RecordOutcome(place, "stage-six", "stage: open the TPM: denied", testNow)
+    const line = "stage-six: stage: open the TPM: denied"
+    expect(text.Contains(contentAt(path), line))
+    RecordOutcome(place, "stage-six", "", testNow)
+    expect(Missing(path))
+    RecordOutcome("", "stage-six", "x", testNow)
+}

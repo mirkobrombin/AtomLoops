@@ -1,0 +1,142 @@
+package main
+
+import atomcore
+import linux
+import std.text
+import texts
+
+const defaultRecord = "/boot/rootfs/deployment.json"
+const defaultHealth = "/etc/atom/health.d"
+const defaultCounter = "/var/lib/atom/anti-rollback"
+const defaultHistory = "/var/log/atom/history.jsonl"
+const defaultFirmware = "/boot/firmware"
+const defaultImages = "/boot/rootfs"
+const defaultESP = "/boot/efi/EFI/atom"
+const defaultRoot = "/etc/atom/root.pub"
+
+// Only the first program of a boot writes this file, and only when it mounts
+// the lasting /var of the same disk. A system started from a stick has none,
+// so it never confirms a boot, moves the anti-rollback counter or stages
+// anything on a computer that is not its own.
+const defaultMarker = "/run/atom/installed"
+
+const recordHelp = "path to deployment.json"
+
+fn commandNamed(name String) atomcore.CommandLine {
+    var command = atomcore.NewCommandLine(name, 2)
+    command.Text("wal", defaultRecord, recordHelp)
+    command
+}
+
+fn addSlots(&command atomcore.CommandLine, images String, esp String) void {
+    command.Text("rootfs-dir", defaultImages, images)
+    command.Text("esp-dir", defaultESP, esp)
+}
+
+const stagedImages = "where rootfs-next lands"
+const stagedKernels = "where kernelcache-next lands"
+const stagedFirmware = "where the firmware add-on track lands"
+
+fn slotsOf(command atomcore.CommandLine) atomcore.StageDirs {
+    atomcore.StageDirs {
+        Rootfs = command.Flags.Text("rootfs-dir")
+        ESP = command.Flags.Text("esp-dir")
+        Firmware = command.Flags.Text("firmware-dir")
+    }
+}
+
+fn addCounter(&command atomcore.CommandLine) void {
+    command.Text("counter", defaultCounter, "anti-rollback counter file")
+    command.List(
+        "counter-read",
+        "hardware counter read command (TPM2/RPMB), one argument per flag; " +
+        "overrides --counter"
+    )
+    command.List(
+        "counter-advance",
+        "hardware counter advance command, one argument per flag " +
+        "(ATOM_COUNTER=target)"
+    )
+}
+
+// Tells whether both commands of a hardware counter are there; a half
+// configured one is never used.
+fn hardwareCounter(command atomcore.CommandLine) bool {
+    command.Listed("counter-read").Len() > 0 &&
+        command.Listed("counter-advance").Len() > 0
+}
+
+fn counterOf(command atomcore.CommandLine) own atomcore.CounterStore {
+    if hardwareCounter(command) {
+        return own atomcore.CommandCounter {
+            ReadArgv = command.Listed("counter-read")
+            AdvanceArgv = command.Listed("counter-advance")
+        }
+    }
+    own atomcore.FileCounter { Path = command.Flags.Text("counter") }
+}
+
+fn addMarker(&command atomcore.CommandLine, without String) void {
+    command.Text(
+        "installed-marker",
+        defaultMarker,
+        "path the initramfs writes on an installed system; absent = live, " +
+        without
+    )
+}
+
+fn isInstalled(marker String) bool {
+    match linux.Status(marker) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+fn addHealth(&command atomcore.CommandLine) void {
+    command.Text(
+        "health-dir",
+        defaultHealth,
+        "directory of health-check executables"
+    )
+    command.Duration(
+        "health-timeout",
+        "bound for each health check (0 keeps 30s)"
+    )
+}
+
+// Returns this computer, with the bound a command gives its health checks.
+fn machineFor(command atomcore.CommandLine) atomcore.Machine {
+    var machine = atomcore.ThisMachine()
+    const bound = u64.From(command.Milliseconds("health-timeout")) else 0
+    if bound > 0 {
+        machine.HealthTimeout = bound
+    }
+    machine
+}
+
+fn report(said Result<String, String>) i32 {
+    match said {
+        Ok(line): {
+            atomcore.Say(line)
+            0
+        }
+        Err(reason): {
+            atomcore.Note("atomd: " + reason)
+            1
+        }
+    }
+}
+
+fn liveSystem(marker String, rest String) void {
+    atomcore.Say(f"atomd: live/uninstalled system (no ${marker}), ${rest}")
+}
+
+fn onlyArgument(command atomcore.CommandLine) Option<String> {
+    const rest = command.Flags.Args()
+    if rest.Len() != 1 return .None
+    .Some(text.Copy(rest.At(0)))
+}
+
+fn wordsAfter(arguments texts.List) texts.List {
+    atomcore.ArgumentsAfter(arguments, 1)
+}

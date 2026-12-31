@@ -1,0 +1,236 @@
+package main
+
+import atomcore
+import gojson
+import std.array
+import std.text
+import texts
+
+const daysPolicy = "updates.defer-days"
+
+const windowPolicy = "updates.window"
+
+const seenLimit usize = 16
+
+const mostDays i64 = 365
+
+// When an organization lets offered releases through.
+struct holdPolicy {
+    days i32
+    // Holds the minutes of the day the window opens and closes at; equal
+    // ones mean there is no window.
+    opens i32
+    closes i32
+
+    fn inWindow(self, minutes i32) bool {
+        if self.opens < self.closes {
+            return minutes >= self.opens && minutes < self.closes
+        }
+        minutes >= self.opens || minutes < self.closes
+    }
+
+    // Returns a moment, or the next one at which the window is open.
+    fn nextOpening(self, moment i64) i64 {
+        if self.opens == self.closes return moment
+        const local = atomcore.LocalMomentOf(moment)
+        const minutes = local.Hour * 60 + local.Minute
+        if self.inWindow(minutes) return moment
+        const today = local.At(0, self.opens)
+        if today > moment return today
+        local.At(1, self.opens)
+    }
+}
+
+fn freePolicy() holdPolicy {
+    holdPolicy { days = 0 opens = 0 closes = 0 }
+}
+
+fn readClock(value String) Result<i32, String> {
+    const word = texts.TrimSpace(value)
+    const wrong = texts.Quoted(value) + " is not HH:MM"
+    const halves = texts.Cut(word, ":")
+    const hour = texts.ParseUnsigned(halves.Before, 10, 8) else 99
+    const minute = texts.ParseUnsigned(halves.After, 10, 8) else 99
+    const shape = halves.Found && text.ByteLen(halves.After) == 2 &&
+        text.ByteLen(halves.Before) <= 2
+    if !shape || hour > 23 || minute > 59 return .Err(wrong)
+    const total = i32.From(hour * 60 + minute) else 0
+    .Ok(total)
+}
+
+// Reads `HH:MM-HH:MM` into the window of a policy.
+fn readWindow(value String, &policy holdPolicy) Result<void, String> {
+    const quoted = texts.Quoted(value)
+    const halves = texts.Cut(texts.TrimSpace(value), "-")
+    if !halves.Found return .Err(quoted + " is not HH:MM-HH:MM")
+    const opens = readClock(halves.Before)?
+    const closes = readClock(halves.After)?
+    if opens == closes return .Err(quoted + " is an empty window")
+    policy.opens = opens
+    policy.closes = closes
+    .Ok
+}
+
+fn applyRule(name String, value String, &policy holdPolicy) void {
+    if name == daysPolicy {
+        const days = wholeDays(value)
+        const most = days if days < mostDays else mostDays
+        const chosen = i32.From(most) else 0
+        policy.days = chosen
+        return
+    }
+    if name != windowPolicy return
+    readWindow(value, &policy) else reason {
+        atomcore.Note(f"updated: policy ${windowPolicy}: ${reason}")
+        return
+    }
+}
+
+fn wholeDays(value String) i64 {
+    const word = texts.TrimSpace(value)
+    const digits = texts.ParseUnsigned(word, 10, 63) else 0
+    const days = i64.From(digits) else 0
+    days
+}
+
+// Reads the rules of an organization; what cannot be read holds nothing
+// back.
+fn readHoldPolicy(path String) holdPolicy {
+    var out = freePolicy()
+    if path == "" return out
+    const content = atomcore.ReadText(path) else {
+        return out
+    }
+    const made = gojson.NewTextDecoder(content) else {
+        return out
+    }
+    var decoder = made
+    const root = decoder.Root()
+    const object = decoder.Object(root, gojson.Top("map")) else {
+        return out
+    }
+    var member = object
+    while member.Next(decoder) {
+        if !isWords(decoder, member.Value) continue
+        const value = decoder.Text(member.Value, gojson.Top("string")) else {
+            continue
+        }
+        applyRule(member.Key, value, &out)
+    }
+    out
+}
+
+fn isWords(decoder gojson.Decoder, value gojson.Value) bool {
+    const raw = decoder.Raw(value)
+    const first = raw.At(0) else 0
+    first == 34
+}
+
+struct seenRelease {
+    version String
+    time i64
+}
+
+fn readSeen(path String) array.Array<seenRelease> {
+    var out = array.New<seenRelease>()
+    const content = atomcore.TextOrNothing(path)
+    const made = gojson.NewTextDecoder(content) else {
+        return out
+    }
+    var decoder = made
+    const root = decoder.Root()
+    const object = decoder.Object(root, gojson.Top("map")) else {
+        return out
+    }
+    var member = object
+    while member.Next(decoder) {
+        const time = decoder.Int(member.Value, gojson.Top("int64"), 64) else {
+            continue
+        }
+        out.Push(seenRelease { version = text.Copy(member.Key) time })
+    }
+    match decoder.Finish() {
+        Ok: out
+        Err(_): array.New<seenRelease>()
+    }
+}
+
+fn writeSeen(
+    path String,
+    seen array.Array<seenRelease>
+) Result<void, String> {
+    atomcore.MakeDirectories(atomcore.ParentOf(path))?
+    var writer = gojson.NewWriter()
+    writer.Open()
+    for one in seen {
+        atomcore.WriteNumber(&writer, one.version, one.time)
+    }
+    writer.Close()
+    replaceFile(path, path + ".tmp", compact(writer))
+}
+
+fn newestFirst(left seenRelease, right seenRelease) i32 {
+    if left.time > right.time return -1
+    if left.time < right.time return 1
+    0
+}
+
+fn nameOrder(left seenRelease, right seenRelease) i32 {
+    text.Compare(left.version, right.version)
+}
+
+// Returns when a release was first offered, and remembers it.
+fn firstSeen(path String, version String, now i64) i64 {
+    var seen = readSeen(path)
+    for one in seen {
+        if one.version == version && one.time <= now return one.time
+    }
+    for index in 0..seen.Len() {
+        if seen[index].version != version continue
+        discard seen.Remove(index)
+        break
+    }
+    seen.Push(seenRelease { version = text.Copy(version) time = now })
+    if seen.Len() > seenLimit {
+        array.Sort(&seen, newestFirst)
+        seen.Truncate(seenLimit)
+    }
+    array.Sort(&seen, nameOrder)
+    match writeSeen(path, seen) {
+        Ok: {}
+        Err(reason): atomcore.Note(f"updated: seen ${path}: ${reason}")
+    }
+    now
+}
+
+// Holds an offered release back for as long as the policy asks.
+fn applyHold(
+    $status updateStatus,
+    policy String,
+    seen String,
+    now i64
+) updateStatus {
+    var out = status
+    if out.state != "available" || policy == "" return out
+    const rules = readHoldPolicy(policy)
+    var release = now
+    if rules.days > 0 {
+        const place = orDefault(seen, defaultSeen)
+        const first = firstSeen(place, out.latest, now)
+        const later = sameTimeAfter(first, rules.days)
+        release = later if later > release else release
+    }
+    release = rules.nextOpening(release)
+    if release <= now return out
+    out.state = "held"
+    out.heldUntil = release
+    out
+}
+
+// Returns the same time of the day, some days later.
+fn sameTimeAfter(moment i64, days i32) i64 {
+    const local = atomcore.LocalMomentOf(moment)
+    const minutes = local.Hour * 60 + local.Minute
+    const seconds = moment % 60
+    local.At(days, minutes) + seconds
+}

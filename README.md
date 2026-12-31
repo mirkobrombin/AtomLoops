@@ -63,28 +63,37 @@ a distribution image, plus mocks for the build and deploy infrastructure.
 
 ## Requirements
 
-- Go >= 1.26 (daemon + release tools)
-- Zig 0.16 (the UEFI loader, `loader/`)
+- the [Foundation](https://github.com/mirkobrombin/foundation-lang) SDK 1.7.9
+- clang and lld, to link the UEFI loader
 
 ## Build
 
 ```bash
-go build ./...             # atomd (daemon) + atom-sign (release tool)
-cd loader && sh build.sh   # BOOTX64.EFI (needs zig 0.16)
+foundationc build atomd -o out/atomd            # any program, by directory
+foundationc build atom-build -o out/atom-build
+out/atom-build loader x86_64                    # out/bootx64.efi
+out/atom-build loader aarch64                   # out/bootaa64.efi
 ```
+
+`atom-build` also makes the boot images and starts them in a virtual machine;
+run it without arguments for the list of commands.
 
 ## Components
 
-- `internal/deployment` - the deployment.json WAL (single source of truth).
-- `internal/otad` + `cmd/atomd` - the daemon: boot confirmation, staging,
-  anti-rollback, recovery.
-- `internal/trust` + `internal/signing` + `cmd/atom-sign` - the two-level key
-  chain (root cert, signing key, manifest) and the release tooling.
-- `boot` + `cmd/atom-init` - the early-boot engine and its reference init:
-  root selection by the signed dm-verity hash, the /var layout, verified
-  firmware bundles and the switch to the real init.
-- `loader/` - the Zig UEFI loader: boot-slot selection and signature
-  verification before chainloading the kernelcache.
+- `core/` - the library behind every program: the deployment.json WAL (single
+  source of truth), staging, trust and signing, live apply, the sealed log.
+- `atomd/` - the daemon: boot confirmation, staging, anti-rollback, recovery.
+- `updated/` - the update service: checks the feed, downloads, applies live and
+  shares releases with neighbours.
+- `atom-sign/` - the release tool: root cert, signing key, manifest.
+- `boot/` + `atom-init/` - the early-boot engine and its reference init: root
+  selection by the signed dm-verity hash, the /var layout, verified firmware
+  bundles and the switch to the real init.
+- `loader/` - the UEFI loader: boot-slot selection and signature verification
+  before chainloading the kernelcache.
+- `atom-diag/`, `fw-verify/`, `sealedlogd/` - diagnostics, firmware bundle
+  checks and the log collector.
+- `atom-build/` - images, the loader build and trials in a virtual machine.
 
 ## Security model
 

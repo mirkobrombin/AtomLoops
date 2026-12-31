@@ -1,0 +1,62 @@
+package bootkit
+
+fn stagedRecord() Deployment {
+    const source = "{\"rootfs\":{\"current\":\"v400\",\"pending\":\"\"," +
+        "\"max_attempts\":3," +
+        "\"last_known_good\":\"v400\"}," +
+        "\"kernelcache\":{\"current_version\":400," +
+        "\"state\":\"stable\",\"stable_threshold\":3}}"
+    const parsed = ParseDeployment(source)
+    match parsed {
+        None: panic("the test record does not parse")
+        Some(found): found
+    }
+}
+
+test "a release name ends with its number" {
+    match ReleaseNumber("v401") {
+        None: fail("no number")
+        Some(found): expect(found == 401)
+    }
+    match ReleaseNumber("canary") {
+        None: pass()
+        Some(found): fail("a number out of nowhere")
+    }
+}
+
+test "a moment is written as UTC in RFC 3339" {
+    expect(Timestamp(0) == "1970-01-01T00:00:00Z")
+    expect(Timestamp(951782400) == "2000-02-29T00:00:00Z")
+    expect(Timestamp(1795996799) == "2026-11-29T23:59:59Z")
+}
+
+test "a staged release becomes installed after three good boots" {
+    var record = stagedRecord()
+    record.Deploy("v401")
+    expect(record.BootVersion() == "v401")
+    expect(record.RootFS.BootAttempts == 3)
+    expect(record.Kernelcache.State == "updating")
+    expect(!record.RecordGoodBoot(true, 1795996799))
+    expect(record.RootFS.Current == "v401")
+    expect(record.RootFS.Rollback == "v400")
+    expect(!record.RecordGoodBoot(true, 1795996799))
+    expect(record.RecordGoodBoot(true, 1795996799))
+    expect(!record.HasPending())
+    expect(record.RootFS.LastKnownGood == "v401")
+    expect(record.RootFS.LastKnownGoodAt == "2026-11-29T23:59:59Z")
+    expect(record.AntiRollback.CounterValue == 401)
+}
+
+test "a release that never boots is rolled back" {
+    var record = stagedRecord()
+    record.Deploy("v401")
+    expect(!record.DecrementBootAttempt())
+    expect(!record.DecrementBootAttempt())
+    expect(record.DecrementBootAttempt())
+    expect(!record.NeedsRecovery())
+    record.Rollback()
+    expect(record.RootFS.Current == "v400")
+    expect(record.RootFS.Pending == "")
+    expect(record.Kernelcache.CurrentVersion == 400)
+    expect(record.Kernelcache.State == "stable")
+}

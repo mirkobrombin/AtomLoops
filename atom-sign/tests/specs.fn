@@ -1,0 +1,20 @@
+package main
+
+import atomcore
+
+fn bundleFrom(value String) atomcore.FirmwareSource {
+    const found = parseBundle(value) else reason {
+        panic(reason)
+    }
+    found
+}
+
+test "a bundle may be left to the owner's choice" {
+    const rest = "url=u,version=1"
+    expect(bundleFrom("name=a,img=a.img,opt-in=true," + rest).Spec.OptIn)
+    expect(!bundleFrom("name=b,img=b.img," + rest).Spec.OptIn)
+    match parseBundle("name=c,img=c.img,opt-in=maybe," + rest) {
+        Ok(_): panic("it was taken")
+        Err(_): {}
+    }
+}

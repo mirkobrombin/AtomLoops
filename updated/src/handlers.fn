@@ -1,0 +1,236 @@
+package main
+
+import atomcore
+import gojson
+import linux
+import std.text
+
+fn quotedFailure(reason String) String {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    atomcore.WriteWord(&writer, "error", reason)
+    writer.Close()
+    compact(writer)
+}
+
+fn downloadReply(off String, failure String) String {
+    const on = off != "" && atomcore.Missing(off)
+    var writer = gojson.NewWriter()
+    writer.Open()
+    atomcore.WriteFlag(&writer, "auto", on)
+    atomcore.WriteSomeWord(&writer, "error", failure)
+    writer.Close()
+    compact(writer)
+}
+
+fn turnMark(path String, flag String, on bool) Result<void, String> {
+    if path == "" return .Err(f"no --${flag} file configured")
+    if on return putMark(path, "1\n")
+    removeMark(path)
+}
+
+methods updater {
+    // Answers one question of a client, or starts what answers it.
+    fn serve(&self, request atomcore.WebRequest) void {
+        const wanted = methodOf(request.Path)
+        if wanted == "" {
+            self.web.Answer(
+                request.ID,
+                atomcore.ErrorReply(404, "404 page not found")
+            )
+            return
+        }
+        if !text.Contains(wanted, request.Method) {
+            self.web.Answer(request.ID, atomcore.WrongMethod(wanted))
+            return
+        }
+        match request.Path {
+            "/status": self.askStatus(request.ID, request.Value("wait"))
+            "/check": self.look(.Asked, request.ID)
+            "/download" | "/download/cancel" | "/download/auto":
+            self.serveDownload(request)
+            "/channel": self.serveChannel(request)
+            "/history": self.reply(
+                request.ID,
+                200,
+                historyReply(self.chosen.history)
+            )
+            "/neighbours": self.serveNeighbours(request)
+            "/apply-live": self.serveLive(request)
+            "/reboot": self.serveReboot(request)
+            _: self.serveParts(request)
+        }
+    }
+
+    fn reply(&self, client u64, status i32, body String) void {
+        self.web.Answer(client, atomcore.JSONReply(status, body))
+    }
+
+    fn serveDownload(&self, request atomcore.WebRequest) void {
+        if request.Path == "/download/auto" {
+            self.serveAutomatic(request)
+            return
+        }
+        if request.Path == "/download/cancel" {
+            const status = self.status()
+            if status.state != "downloading" {
+                self.answerStatus(request.ID, 409, status)
+                return
+            }
+            self.declined = text.Copy(status.latest)
+            self.stopDownload(request.ID, false)
+            return
+        }
+        const token = request.OnlyValue("token")
+        const offer = self.advertised.forClients()
+        const accepted = offer.state == "available" && token != "" &&
+            token == offer.consentToken
+        if !accepted {
+            self.answerStatus(request.ID, 409, self.status())
+            return
+        }
+        const status = self.advertised.Clone()
+        self.beginDownload(status)
+        self.answerStatus(request.ID, 200, self.status())
+    }
+
+    fn serveAutomatic(&self, request atomcore.WebRequest) void {
+        const off = text.Copy(self.chosen.downloadOff)
+        if request.Method == "POST" {
+            const on = request.Value("enable") == "1"
+            turnMark(off, "auto-download-off", !on) else reason {
+                self.reply(request.ID, 500, downloadReply(off, reason))
+                return
+            }
+            if on {
+                self.declined = ""
+                self.changed = true
+            }
+        }
+        self.reply(request.ID, 200, downloadReply(off, ""))
+    }
+
+    fn serveChannel(&self, request atomcore.WebRequest) void {
+        if request.Method == "GET" {
+            self.reply(request.ID, 200, self.chosen.channels.encoded(""))
+            return
+        }
+        self.chosen.channels.choose(request.Value("name")) else reason {
+            const body = self.chosen.channels.encoded(reason)
+            self.reply(request.ID, 409, body)
+            return
+        }
+        self.stopDownload(request.ID, true)
+    }
+
+    fn serveNeighbours(&self, request atomcore.WebRequest) void {
+        if request.Method == "POST" {
+            const on = request.Value("enable") == "1"
+            self.chosen.sharing.turn(on) else reason {
+                self.reply(request.ID, 500, quotedFailure(reason))
+                return
+            }
+        }
+        const body = self.chosen.sharing.encoded(self.served())
+        self.reply(request.ID, 200, body)
+    }
+
+    fn serveLive(&self, request atomcore.WebRequest) void {
+        const status = self.status()
+        if status.state != "ready" {
+            self.web.Answer(
+                request.ID,
+                atomcore.ErrorReply(409, quotedFailure(noStagedUpdate))
+            )
+            return
+        }
+        self.assign(.ApplyLive, request)
+    }
+
+    // Starts a job that answers the client itself.
+    fn assign(&self, kind jobKind, request atomcore.WebRequest) void {
+        var work = self.request(kind)
+        work.name = request.Value("name")
+        work.retry = request.Value("retry") == "1"
+        if self.start(kind, .Asked, request.ID, $work) return
+        self.reply(request.ID, 503, "{}")
+    }
+
+    fn serveParts(&self, request atomcore.WebRequest) void {
+        match request.Path {
+            "/loader": self.showLoader(request.ID, 200, "")
+            "/loader/update": self.assign(.Loader, request)
+            "/loader/auto": {
+                const path = text.Copy(self.chosen.loaderAuto)
+                const on = request.Value("enable") == "1"
+                match turnMark(path, "loader-auto", on) {
+                    Ok: self.showLoader(request.ID, 200, "")
+                    Err(reason): self.showLoader(request.ID, 500, reason)
+                }
+            }
+            "/firmware/optional": self.assign(.FirmwareList, request)
+            "/firmware/optional/enable": self.assign(.FirmwareAdd, request)
+            _: self.assign(.FirmwareRemove, request)
+        }
+    }
+
+    fn showLoader(&self, client u64, status i32, failure String) void {
+        const known = self.status()
+        const body = loaderReply(
+            self.chosen,
+            known.loaderAvailable,
+            "",
+            failure
+        )
+        self.reply(client, status, body)
+    }
+
+    // Restarts into the installed release. The lock is held until the
+    // computer goes down, so that nothing changes the slots any more.
+    fn serveReboot(&self, request atomcore.WebRequest) void {
+        const taken = atomcore.TakeStageLock(self.chosen.stageLock)
+        const lock = taken else reason {
+            const busy = reason == atomcore.StageBusy
+            const words = reason if busy else noStagedUpdate
+            self.refuseReboot(request.ID, words)
+            return
+        }
+        const status = self.status()
+        if !lock.Held() || status.state != "ready" {
+            self.refuseReboot(request.ID, noStagedUpdate)
+            return
+        }
+        atomcore.Emit(atomcore.LogUpdated, atomcore.LogUpdateReboot)
+        self.web.Answer(request.ID, atomcore.WebReply {
+            Status = 202
+            Type = ""
+            Allow = ""
+            Body = ""
+        })
+        self.web.Drain(1_000)
+        linux.Sync()
+        linux.Restart() else error {
+            atomcore.Note("updated: restart: " + linux.Describe(error))
+            return
+        }
+    }
+
+    fn refuseReboot(&self, client u64, reason String) void {
+        const body = quotedFailure(reason)
+        self.web.Answer(client, atomcore.ErrorReply(409, body))
+    }
+}
+
+// Names the methods a path has, or nothing for a path that is not there.
+fn methodOf(path String) String {
+    match path {
+        "/status" | "/check" | "/history" | "/loader": "GET"
+        "/firmware/optional": "GET"
+        "/channel" | "/neighbours" | "/download/auto": "GET, POST"
+        "/download" | "/download/cancel" | "/reboot": "POST"
+        "/apply-live" | "/loader/update" | "/loader/auto": "POST"
+        "/firmware/optional/enable": "POST"
+        "/firmware/optional/disable": "POST"
+        _: ""
+    }
+}

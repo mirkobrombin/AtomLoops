@@ -1,0 +1,106 @@
+package bootkit
+
+import std.format
+import std.fs
+import std.text
+
+fn sameOrBothAbsent(left String, right String) bool {
+    if !PathExists(left) && !PathExists(right) return true
+    sameFileContent(left, right)
+}
+
+fn errorClass(reason String) String {
+    const cut = text.Find(reason, " open ")
+    match cut {
+        None: text.Copy(reason)
+        Some(index): Slice(reason, 0, index)
+    }
+}
+
+// Repairs the loader of one ESP and tells whether the versions read, the
+// message and the files left are those of the reference tool.
+fn repairedLikeReference(name String) bool {
+    const base = "tests/testdata/loader/" + name
+    const work = fs.CreateTempDirectory(slotScratch(), "loader-") else {
+        return false
+    }
+    const esp = work + "/EFI/atom"
+    const copied = copyDirectory(base + ".in/EFI/atom", esp)
+    if !copied return false
+    if PathExists(base + ".in/EFI/BOOT") {
+        if !copyDirectory(base + ".in/EFI/BOOT", work + "/EFI/BOOT") {
+            return false
+        }
+    }
+    const image = fs.ReadBytesSync(base + ".efi", 1048576) else {
+        return false
+    }
+    const signature = fs.ReadBytesSync(base + ".efi.sig", 4096) else {
+        return false
+    }
+    const rootKey = fs.ReadBytesSync(
+        "tests/testdata/loader/root.pub",
+        64
+    ) else {
+        return false
+    }
+    const dirs = StageDirs { Rootfs = "" ESP = esp + "" Firmware = "" }
+    const before = InstalledLoaderVersion(dirs)
+    const repaired = RepairLoader(dirs, image, signature, rootKey, 1795996800)
+    var said = ""
+    var failure = "<nil>"
+    match repaired {
+        Ok(message): {
+            said = message
+        }
+        Err(reason): {
+            failure = errorClass(reason)
+        }
+    }
+    const verdict = format.I64(
+        LoaderVersionOf(image)
+    ) + "|" + format.I64(before) + "|" + said +
+        "|" + failure + "|" + format.I64(InstalledLoaderVersion(dirs))
+    const reference = fs.ReadTextSync(base + ".verdict", 4096) else {
+        return false
+    }
+    const fields = text.Find(reference, " open ")
+    var wanted = text.Copy(reference)
+    match fields {
+        None: {}
+        Some(index): {
+            wanted = Slice(reference, 0, index) + "|" + format.I64(before)
+        }
+    }
+    const same = verdict == wanted &&
+        sameOrBothAbsent(
+        work + "/EFI/BOOT/BOOTX64.EFI",
+        base + ".out/EFI/BOOT/BOOTX64.EFI"
+    ) &&
+        sameOrBothAbsent(
+        esp + "/loader-prev.efi",
+        base + ".out/EFI/atom/loader-prev.efi"
+    ) &&
+        !PathExists(esp + "/.loader-repair")
+    fs.RemoveTree(work, 64, 8) else {
+        return false
+    }
+    same
+}
+
+test "a signed loader is installed and the old one is kept" {
+    expect(repairedLikeReference("v7"))
+    expect(repairedLikeReference("fresh"))
+}
+
+test "a loader version is read from its marker, or counts as one" {
+    expect(repairedLikeReference("nomarker"))
+    expect(repairedLikeReference("badmarker"))
+    expect(repairedLikeReference("zero"))
+    expect(repairedLikeReference("long"))
+}
+
+test "a loader that is not vouched for is refused and nothing changes" {
+    expect(repairedLikeReference("tampered"))
+    expect(repairedLikeReference("nocert"))
+}

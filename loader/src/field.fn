@@ -1,0 +1,223 @@
+package loader
+
+// Field elements of GF(2^255 - 19) are sixteen limbs of sixteen bits each,
+// held in signed 64 bit integers so that products and carries never
+// overflow. The arithmetic follows TweetNaCl.
+
+fn zero() [16]i64 {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn one() [16]i64 {
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+// The curve constant d.
+fn curveD() [16]i64 {
+    [
+        30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585,
+        16505, 36039, 65139, 11119, 27886, 20995
+    ]
+}
+
+// Twice the curve constant d.
+fn curveD2() [16]i64 {
+    [
+        61785, 9906, 39828, 60374, 45398, 33411, 5274, 224, 53552, 61171,
+        33010, 6542, 64743, 22239, 55772, 9222
+    ]
+}
+
+// The x coordinate of the base point.
+fn baseX() [16]i64 {
+    [
+        54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982,
+        57905, 49316, 21502, 52590, 14035, 8553
+    ]
+}
+
+// The y coordinate of the base point.
+fn baseY() [16]i64 {
+    [
+        26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214,
+        26214, 26214, 26214, 26214, 26214, 26214
+    ]
+}
+
+// A square root of -1.
+fn rootMinusOne() [16]i64 {
+    [
+        41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867,
+        153, 11085, 57099, 20417, 9344, 11139
+    ]
+}
+
+fn carry(&limbs [i64]) void {
+    var index usize = 0
+    while index < 16 {
+        limbs[index] = limbs[index] + 65536
+        const over = limbs[index] >> 16
+        if index < 15 {
+            limbs[index + 1] = limbs[index + 1] + over - 1
+        } else {
+            limbs[0] = limbs[0] + 38 * (over - 1)
+        }
+        limbs[index] = limbs[index] - over * 65536
+        index += 1
+    }
+}
+
+fn sum(left [16]i64, right [16]i64) [16]i64 {
+    var out = zero()
+    var index usize = 0
+    while index < 16 {
+        out[index] = left[index] + right[index]
+        index += 1
+    }
+    out
+}
+
+fn difference(left [16]i64, right [16]i64) [16]i64 {
+    var out = zero()
+    var index usize = 0
+    while index < 16 {
+        out[index] = left[index] - right[index]
+        index += 1
+    }
+    out
+}
+
+fn wide() [31]i64 {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0
+    ]
+}
+
+fn product(left [16]i64, right [16]i64) [16]i64 {
+    var terms = wide()
+    var i usize = 0
+    while i < 16 {
+        var j usize = 0
+        while j < 16 {
+            terms[i + j] = terms[i + j] + left[i] * right[j]
+            j += 1
+        }
+        i += 1
+    }
+    var out = zero()
+    i = 0
+    while i < 15 {
+        terms[i] = terms[i] + 38 * terms[i + 16]
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        out[i] = terms[i]
+        i += 1
+    }
+    carry(&out)
+    carry(&out)
+    out
+}
+
+fn square(value [16]i64) [16]i64 {
+    product(value, value)
+}
+
+// Raises to the power 2^255 - 21, which inverts a non-zero element.
+fn inverse(value [16]i64) [16]i64 {
+    var out = value
+    var bit = 253
+    while bit >= 0 {
+        out = square(out)
+        if bit != 2 && bit != 4 {
+            out = product(out, value)
+        }
+        bit -= 1
+    }
+    out
+}
+
+// Raises to the power 2^252 - 3, used to take square roots.
+fn power2523(value [16]i64) [16]i64 {
+    var out = value
+    var bit = 250
+    while bit >= 0 {
+        out = square(out)
+        if bit != 1 {
+            out = product(out, value)
+        }
+        bit -= 1
+    }
+    out
+}
+
+fn noBytes() [32]i64 {
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    ]
+}
+
+// Reduces fully and returns the thirty-two byte little-endian encoding.
+fn pack(value [16]i64) [32]i64 {
+    var reduced = value
+    carry(&reduced)
+    carry(&reduced)
+    carry(&reduced)
+    var round = 0
+    while round < 2 {
+        var trial = zero()
+        trial[0] = reduced[0] - 65517
+        var index usize = 1
+        while index < 15 {
+            const borrowed = (trial[index - 1] >> 16) & 1
+            trial[index] = reduced[index] - 65535 - borrowed
+            trial[index - 1] = trial[index - 1] & 65535
+            index += 1
+        }
+        trial[15] = reduced[15] - 32767 - ((trial[14] >> 16) & 1)
+        const borrow = (trial[15] >> 16) & 1
+        trial[14] = trial[14] & 65535
+        if borrow == 0 {
+            reduced = trial
+        }
+        round += 1
+    }
+    var out = noBytes()
+    var index usize = 0
+    while index < 16 {
+        out[2 * index] = reduced[index] & 255
+        out[2 * index + 1] = reduced[index] >> 8
+        index += 1
+    }
+    out
+}
+
+fn unpack(encoded [32]i64) [16]i64 {
+    var out = zero()
+    var index usize = 0
+    while index < 16 {
+        out[index] = encoded[2 * index] + encoded[2 * index + 1] * 256
+        index += 1
+    }
+    out[15] = out[15] & 32767
+    out
+}
+
+fn same(left [16]i64, right [16]i64) bool {
+    const first = pack(left)
+    const second = pack(right)
+    var index usize = 0
+    while index < 32 {
+        if first[index] != second[index] return false
+        index += 1
+    }
+    true
+}
+
+fn parity(value [16]i64) i64 {
+    const encoded = pack(value)
+    encoded[0] & 1
+}

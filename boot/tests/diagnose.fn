@@ -1,0 +1,121 @@
+package bootkit
+
+import std.bytes
+import std.text
+
+fn disk() Partitions {
+    var parts = NoPartitions()
+    parts.Append(named("/dev/nvme0n1p1", "", ""))
+    parts.Append(named("/dev/nvme0n1p2", "", ""))
+    parts
+}
+
+fn broken() Media {
+    var media = NoMedia()
+    media.UnmountableDevices.Append("/dev/nvme0n1p2")
+    media.UnmountableKinds.Append("f2fs")
+    media
+}
+
+fn held() Media {
+    var media = NoMedia()
+    media.DataDev = "/dev/nvme0n1p2"
+    media
+}
+
+fn facts(
+    $parts Partitions,
+    $media Media,
+    slots i32,
+    hashes i32,
+    log String
+) Facts {
+    Facts {
+        Partitions = parts
+        Media = media
+        SlotFiles = slots
+        HashFiles = hashes
+        HashMatch = false
+        KernelLog = text.Copy(log)
+        Disks = NoDiskHealths()
+    }
+}
+
+fn verdict(given Facts, code String, rollback bool) bool {
+    const diagnosis = Diagnose(given)
+    const complete = diagnosis.Cause != "" && diagnosis.Action != "" &&
+        diagnosis.Phase != ""
+    complete && diagnosis.Code == code && diagnosis.RollbackHelps == rollback
+}
+
+test "a machine with no disk or no system is a storage fault" {
+    expect(verdict(facts(NoPartitions(), NoMedia(), 0, 0, ""), "B01", false))
+    expect(verdict(facts(disk(), NoMedia(), 0, 0, ""), "B01", false))
+}
+
+test "read errors on the system disk outrank everything else" {
+    const log = "blk_update_request: I/O error, dev nvme0n1, sector 1234 op " +
+        "0x0:(READ)"
+    expect(verdict(facts(disk(), broken(), 0, 0, log), "B02", false))
+    expect(
+        verdict(
+            facts(disk(), broken(), 0, 0, "I/O error, dev sda, sector 8"),
+            "B03",
+            false
+        )
+    )
+    const reset = "nvme nvme0: I/O 12 QID 3 timeout"
+    expect(verdict(facts(disk(), held(), 1, 1, reset), "B02", false))
+}
+
+test "an unmountable data partition asks for a repair" {
+    expect(verdict(facts(disk(), broken(), 0, 0, ""), "B03", false))
+}
+
+test "missing images and hash trees ask for a reinstall" {
+    expect(verdict(facts(disk(), held(), 0, 0, ""), "B04", false))
+    var emptied = NoMedia()
+    emptied.Empty.Append("/dev/nvme0n1p2")
+    expect(verdict(facts(disk(), $emptied, 0, 0, ""), "B04", false))
+    expect(verdict(facts(disk(), held(), 1, 0, ""), "B05", false))
+}
+
+test "a hash mismatch or failed verification can be rolled back" {
+    expect(verdict(facts(disk(), held(), 1, 1, ""), "B06", true))
+    var matching = facts(disk(), held(), 1, 1, "")
+    matching.HashMatch = true
+    expect(verdict(matching, "B07", true))
+}
+
+fn smartLog() own bytes.Bytes {
+    var builder = builderOf(512)
+    putLittle(&builder, 4, 1)
+    putLittle(&builder, 0, 159)
+    putLittle(&builder, 7, 8)
+    putLittle(&builder, 0, 344)
+    finished(&builder)
+}
+
+test "a failing NVMe that holds the data is a storage fault" {
+    const health = ParseNVMeSMART("nvme0", smartLog())
+    expect(health.Failing())
+    expect(health.MediaErrors == 7)
+    var failing = facts(disk(), broken(), 0, 0, "")
+    failing.Disks.Append(ParseNVMeSMART("nvme0", smartLog()))
+    expect(verdict(failing, "B02", false))
+    var elsewhere = facts(disk(), broken(), 0, 0, "")
+    elsewhere.Disks.Append(ParseNVMeSMART("nvme1", smartLog()))
+    expect(verdict(elsewhere, "B03", false))
+}
+
+test "the kernel log is searched for every kind of read error" {
+    const log = "Buffer I/O error on dev sdb1, logical block 0\n" +
+        "critical medium error, dev sdc, sector 5\nnvme nvme1: controller " +
+        "is down\n" +
+        "Buffer I/O error on device sdb1\n"
+    const devices = ioErrorDevices(log)
+    expect(devices.Len() == 3)
+    expect(devices.Contains("sdb1"))
+    expect(devices.Contains("sdc"))
+    expect(devices.Contains("nvme1"))
+}

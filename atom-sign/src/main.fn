@@ -1,0 +1,193 @@
+package main
+
+import atomcore
+import std.array
+import std.text
+import texts
+
+const yearSeconds i64 = 31_536_000
+
+fn usage() i32 {
+    atomcore.Note(
+        "usage: atom-sign <keygen|issue-cert|revoke|manifest|sign> [flags]"
+    )
+    2
+}
+
+fn ended(result Result<void, String>, said String) i32 {
+    match result {
+        Ok: {
+            atomcore.Say(said)
+            0
+        }
+        Err(reason): {
+            atomcore.Note("atom-sign: " + reason)
+            1
+        }
+    }
+}
+
+fn makeKeys(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("keygen", 2)
+    command.Text("priv", "root.key", "output path for the private key")
+    command.Text("pub", "root.pub", "output path for the public key")
+    if const status = command.Read(arguments) return status
+    const private = command.Flags.Text("priv")
+    const public = command.Flags.Text("pub")
+    ended(
+        atomcore.GenerateKeyFiles(private, public),
+        f"wrote ${private} (private) and ${public} (public)"
+    )
+}
+
+fn issue(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("issue-cert", 2)
+    command.Text("root", "root.key", "root private key (cold)")
+    command.Flags.Int("version", 0, "signing cert version N (monotonic)")
+    command.Duration("validity", "cert validity (default 1 year)")
+    command.Text(
+        "cert",
+        "",
+        "output cert path (default signing-cert-vN.json)"
+    )
+    command.Text(
+        "signing-key",
+        "",
+        "output signing private key (default signing-vN.key)"
+    )
+    if const status = command.Read(arguments) return status
+    const version = command.Flags.Number("version")
+    if version <= 0 {
+        atomcore.Note("atom-sign issue-cert: --version N (>0) required")
+        return 2
+    }
+    var cert = command.Flags.Text("cert")
+    if cert == "" {
+        cert = f"signing-cert-v${version}.json"
+    }
+    var key = command.Flags.Text("signing-key")
+    if key == "" {
+        key = f"signing-v${version}.key"
+    }
+    var validity = yearSeconds
+    if command.Given("validity") {
+        validity = command.Milliseconds("validity") / 1_000
+    }
+    ended(
+        atomcore.IssueCert(
+            command.Flags.Text("root"),
+            cert,
+            key,
+            version,
+            validity,
+            atomcore.UnixNow()
+        ),
+        f"wrote ${cert} (+ .sig) and ${key} (keep the signing key safe, " +
+        "sign manifests with it)"
+    )
+}
+
+fn revokedVersions(value String) Result<array.Array<i64>, String> {
+    var out = array.New<i64>()
+    const parts = texts.Split(value, 44)
+    for index in 0..parts.Len() {
+        const word = texts.TrimSpace(parts.At(index))
+        if word == "" continue
+        const number = wholeNumber("version", word) else {
+            return .Err(
+                "atom-sign revoke: bad --revoked value " + texts.Quoted(word)
+            )
+        }
+        out.Push(number)
+    }
+    .Ok(out)
+}
+
+fn shownNumbers(values [i64]) String {
+    var out = ""
+    for value in values {
+        if out != "" {
+            out += " "
+        }
+        out += f"${value}"
+    }
+    f"[${out}]"
+}
+
+fn revoke(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("revoke", 2)
+    command.Text("root", "root.key", "root private key (cold)")
+    command.Flags.Int(
+        "min-version",
+        0,
+        "reject any signing cert below this version"
+    )
+    command.Text(
+        "revoked",
+        "",
+        "comma-separated cert versions to explicitly revoke"
+    )
+    command.Text(
+        "out",
+        "revocation/latest.json",
+        "output revocation list path"
+    )
+    if const status = command.Read(arguments) return status
+    const revoked = revokedVersions(command.Flags.Text("revoked")) else reason {
+        atomcore.Note(reason)
+        return 2
+    }
+    const out = command.Flags.Text("out")
+    const least = command.Flags.Number("min-version")
+    atomcore.MakeDirectories(atomcore.ParentOf(out)) else reason {
+        atomcore.Note("atom-sign: " + reason)
+        return 1
+    }
+    ended(
+        atomcore.Revoke(
+            command.Flags.Text("root"),
+            out,
+            least,
+            revoked,
+            atomcore.UnixNow()
+        ),
+        f"wrote ${out} (+ .sig): min_version=${least} " +
+        f"revoked=${shownNumbers(revoked)}"
+    )
+}
+
+fn sign(arguments texts.List) i32 {
+    var command = atomcore.NewCommandLine("sign", 2)
+    command.Text("priv", "root.key", "private key path")
+    command.Text("manifest", "", "manifest file to sign")
+    if const status = command.Read(arguments) return status
+    const manifest = command.Flags.Text("manifest")
+    if manifest == "" {
+        atomcore.Note("atom-sign sign: --manifest required")
+        return 2
+    }
+    const key = command.Flags.Text("priv")
+    const written = atomcore.SignManifest(key, manifest) else reason {
+        atomcore.Note("atom-sign: " + reason)
+        return 1
+    }
+    atomcore.Say("wrote " + written)
+    0
+}
+
+// Makes the keys and the signed files of releases. It runs where images are
+// built, never on the devices that install them.
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() == 0 return usage()
+    const name = text.Copy(words.At(0))
+    const rest = atomcore.ArgumentsAfter(words, 1)
+    match name {
+        "keygen": makeKeys(rest)
+        "issue-cert": issue(rest)
+        "revoke": revoke(rest)
+        "manifest": makeManifest(rest)
+        "sign": sign(rest)
+        _: usage()
+    }
+}

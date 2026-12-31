@@ -1,0 +1,595 @@
+package bootkit
+
+import std.bytes
+import std.json
+import std.text
+import texts
+
+// One kernel image built for a family of boards.
+struct KernelFamily {
+    // Names the family of boards.
+    Name String
+    // Holds the address of its kernel image.
+    URL String
+    // Holds the SHA-256 of the image.
+    Hash String
+    // Holds the address of its signature.
+    SigURL String
+    // Holds the SHA-256 of the signature.
+    SigHash String
+    // Names the kernel in the image.
+    KernelRelease String
+
+    // Returns a copy.
+    fn Clone(self) KernelFamily {
+        KernelFamily {
+            Name = text.Copy(self.Name)
+            URL = text.Copy(self.URL)
+            Hash = text.Copy(self.Hash)
+            SigURL = text.Copy(self.SigURL)
+            SigHash = text.Copy(self.SigHash)
+            KernelRelease = text.Copy(self.KernelRelease)
+        }
+    }
+}
+
+struct familyNode {
+    value KernelFamily
+    next Option<own familyNode>
+}
+
+fn familyAppended(
+    $node Option<own familyNode>,
+    $value KernelFamily
+) Option<own familyNode> {
+    match node {
+        None: .Some(own familyNode { value = value next = .None })
+        Some(found): {
+            const familyNode { value as kept next } = found
+            .Some(
+                own familyNode {
+                value = kept
+                next = familyAppended($next, $value)
+            }
+            )
+        }
+    }
+}
+
+fn familyAt(node Option<own familyNode>, index i32) Option<KernelFamily> {
+    match node {
+        None: .None
+        Some(found): {
+            if index == 0 return .Some(found.value.Clone())
+            familyAt(found.next, index - 1)
+        }
+    }
+}
+
+// The kernel images a release carries beside the generic one.
+struct KernelFamilies {
+    head Option<own familyNode>
+    count i32
+
+    // Counts the families.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the family at index.
+    fn At(self, index i32) Option<KernelFamily> {
+        familyAt(self.head, index)
+    }
+
+    // Adds a family at the end.
+    fn Append(&self, $value KernelFamily) void {
+        const previous = replace self.head with .None
+        self.head = familyAppended($previous, $value)
+        self.count += 1
+    }
+
+    // Finds the image built for a family of boards.
+    fn Find(self, name String) Option<KernelFamily> {
+        var index = 0
+        while index < self.count {
+            const candidate = self.At(index)
+            match candidate {
+                None: {}
+                Some(found): {
+                    if found.Name == name return .Some(found)
+                }
+            }
+            index += 1
+        }
+        .None
+    }
+}
+
+// What a release says about one firmware bundle.
+struct FirmwareSpec {
+    // Names the bundle.
+    Name String
+    // Holds the address of its image.
+    URL String
+    // Holds the SHA-256 of the image.
+    Hash String
+    // Holds the root hash of the image.
+    VerityHash String
+    // Holds the address of its hash tree.
+    HashTreeURL String
+    // Holds the SHA-256 of the hash tree.
+    HashTreeHash String
+    // Holds the version of the bundle.
+    Version i64
+    // Holds the oldest version that may be installed.
+    MinVersion i64
+    // Lists the chips it is for; empty for every computer.
+    Chips texts.List
+    // Names the oldest kernel it works with.
+    KernelMin String
+    // Names the newest kernel it works with.
+    KernelMax String
+    // Tells whether the owner has to choose it.
+    OptIn bool
+    // Lists the devices that have to work with it.
+    CriticalDevices texts.List
+
+    // Returns a copy.
+    fn Clone(self) FirmwareSpec {
+        FirmwareSpec {
+            Name = text.Copy(self.Name)
+            URL = text.Copy(self.URL)
+            Hash = text.Copy(self.Hash)
+            VerityHash = text.Copy(self.VerityHash)
+            HashTreeURL = text.Copy(self.HashTreeURL)
+            HashTreeHash = text.Copy(self.HashTreeHash)
+            Version = self.Version
+            MinVersion = self.MinVersion
+            Chips = CopyNames(self.Chips)
+            KernelMin = text.Copy(self.KernelMin)
+            KernelMax = text.Copy(self.KernelMax)
+            OptIn = self.OptIn
+            CriticalDevices = CopyNames(self.CriticalDevices)
+        }
+    }
+}
+
+struct specNode {
+    value FirmwareSpec
+    next Option<own specNode>
+}
+
+fn specAppended(
+    $node Option<own specNode>,
+    $value FirmwareSpec
+) Option<own specNode> {
+    match node {
+        None: .Some(own specNode { value = value next = .None })
+        Some(found): {
+            const specNode { value as kept next } = found
+            .Some(
+                own specNode { value = kept next = specAppended($next, $value) }
+            )
+        }
+    }
+}
+
+fn specAt(node Option<own specNode>, index i32) Option<FirmwareSpec> {
+    match node {
+        None: .None
+        Some(found): {
+            if index == 0 return .Some(found.value.Clone())
+            specAt(found.next, index - 1)
+        }
+    }
+}
+
+// The firmware bundles of a release, in manifest order.
+struct FirmwareSpecs {
+    head Option<own specNode>
+    count i32
+
+    // Counts the bundles.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the bundle at index.
+    fn At(self, index i32) Option<FirmwareSpec> {
+        specAt(self.head, index)
+    }
+
+    // Adds a bundle at the end.
+    fn Append(&self, $value FirmwareSpec) void {
+        const previous = replace self.head with .None
+        self.head = specAppended($previous, $value)
+        self.count += 1
+    }
+}
+
+// Creates an empty list of firmware bundles.
+fn NoFirmwareSpecs() FirmwareSpecs {
+    FirmwareSpecs { head = .None count = 0 }
+}
+
+// How a release asks to be applied.
+struct ApplySpec {
+    // Tells how much of the system the change touches.
+    Class String
+    // Names the oldest release it can be applied to at once.
+    LiveFrom String
+}
+
+// A signed description of one release.
+struct Manifest {
+    // Names the release.
+    Version String
+    // Names the oldest release that may still be installed.
+    MinVersion String
+    // Names the architecture it is for.
+    Arch String
+    // Holds the name people see.
+    ProductName String
+    // Holds the version people see.
+    ProductVersion String
+    // Holds the build people see.
+    ProductBuild String
+    // Holds the address of the system image.
+    RootFSURL String
+    // Lists the addresses of its parts.
+    RootFSParts texts.List
+    // Holds the SHA-256 of the system image.
+    RootFSHash String
+    // Holds its root hash.
+    RootFSVerityHash String
+    // Holds the address of its hash tree.
+    RootFSHashTreeURL String
+    // Holds the SHA-256 of the hash tree.
+    RootFSHashTreeHash String
+    // Holds the size of the blocks neighbours share.
+    RootFSBlockSize i64
+    // Holds the block hashes one after the other, sixty-four digits each.
+    RootFSBlocks String
+    // Tells that a block hash was not sixty-four characters long.
+    OddBlocks bool
+    // Holds the moment the release is no longer accepted.
+    Expires String
+    // Holds the address of the kernel image.
+    KernelcacheURL String
+    // Holds the SHA-256 of the kernel image.
+    KernelcacheHash String
+    // Holds the address of its signature.
+    KernelcacheSigURL String
+    // Holds the SHA-256 of the signature.
+    KernelcacheSigHash String
+    // Names the kernel in the image.
+    KernelRelease String
+    // Lists the images for families of boards.
+    KernelFamilies KernelFamilies
+    // Holds the version of the boot loader; 0 for none.
+    LoaderVersion i64
+    // Holds the address of the boot loader.
+    LoaderURL String
+    // Holds the SHA-256 of the boot loader.
+    LoaderHash String
+    // Holds the address of its signature.
+    LoaderSigURL String
+    // Holds the SHA-256 of the signature.
+    LoaderSigHash String
+    // Holds the version of the recovery system; 0 for none.
+    RecoveryVersion i64
+    // Holds the address of the recovery system.
+    RecoveryURL String
+    // Holds the SHA-256 of the recovery system.
+    RecoveryHash String
+    // Holds the address of its signature.
+    RecoverySigURL String
+    // Holds the SHA-256 of the signature.
+    RecoverySigHash String
+    // Lists the firmware bundles.
+    Firmware FirmwareSpecs
+    // Tells how the release may be applied without a restart.
+    Apply ApplySpec
+
+    // Counts the blocks the root image is hashed in.
+    fn BlockCount(self) u64 {
+        text.ByteLen(self.RootFSBlocks) / 64
+    }
+
+    // Returns the hash of one block of the root image.
+    fn BlockHash(self, index u64) String {
+        Slice(self.RootFSBlocks, index * 64, index * 64 + 64)
+    }
+
+    // Reports whether the release carries firmware.
+    fn HasFirmware(self) bool {
+        self.Firmware.Len() > 0
+    }
+}
+
+fn takeNames(&object json.Object, key String) texts.List {
+    var out = texts.NewList()
+    const value = object.Take(key)
+    match value {
+        None: {}
+        Some(found): match found {
+            Array(list): {
+                var items = list
+                while items.Len() > 0 {
+                    const item = items.PopFront()
+                    match item {
+                        None: {}
+                        Some(entry): match entry {
+                            Text(name): out.Append($name)
+                            _: {}
+                        }
+                    }
+                }
+            }
+            _: {}
+        }
+    }
+    out
+}
+
+fn takeArray(&object json.Object, key String) own json.Array {
+    const value = object.Take(key)
+    match value {
+        None: json.NewArray()
+        Some(found): match found {
+            Array(list): list
+            _: json.NewArray()
+        }
+    }
+}
+
+// Joins the block hashes into one text and notes any of the wrong length.
+fn takeBlocks(&object json.Object, &manifest Manifest) void {
+    var items = takeArray(&object, "rootfs_blocks")
+    if items.Len() == 0 return
+    var builder = builderOf(items.Len() * 64)
+    while items.Len() > 0 {
+        const item = items.PopFront()
+        match item {
+            None: {}
+            Some(entry): match entry {
+                Text(hash): {
+                    if text.ByteLen(hash) == 64 {
+                        // The builder was made large enough.
+                        discard builder.Write(bytes.FromText(hash))
+                    } else {
+                        manifest.OddBlocks = true
+                    }
+                }
+                _: {
+                    manifest.OddBlocks = true
+                }
+            }
+        }
+    }
+    const joined = finished(&builder)
+    const content = joined.Text() else {
+        manifest.OddBlocks = true
+        return
+    }
+    manifest.RootFSBlocks = content
+}
+
+fn takeFamilies(&object json.Object) KernelFamilies {
+    var out = KernelFamilies { head = .None count = 0 }
+    var items = takeArray(&object, "kernel_families")
+    while items.Len() > 0 {
+        const item = items.PopFront()
+        match item {
+            None: {}
+            Some(entry): match entry {
+                Object(found): {
+                    var fields = found
+                    out.Append(KernelFamily {
+                        Name = takeText(&fields, "name")
+                        URL = takeText(&fields, "url")
+                        Hash = takeText(&fields, "hash")
+                        SigURL = takeText(&fields, "sig_url")
+                        SigHash = takeText(&fields, "sig_hash")
+                        KernelRelease = takeText(&fields, "kernel_release")
+                    })
+                }
+                _: {}
+            }
+        }
+    }
+    out
+}
+
+fn specFrom(&fields json.Object) FirmwareSpec {
+    FirmwareSpec {
+        Name = takeText(&fields, "name")
+        URL = takeText(&fields, "url")
+        Hash = takeText(&fields, "hash")
+        VerityHash = takeText(&fields, "verity_hash")
+        HashTreeURL = takeText(&fields, "hashtree_url")
+        HashTreeHash = takeText(&fields, "hashtree_hash")
+        Version = takeInteger(&fields, "version")
+        MinVersion = takeInteger(&fields, "min_version")
+        Chips = takeNames(&fields, "chips")
+        KernelMin = takeText(&fields, "kernel_min")
+        KernelMax = takeText(&fields, "kernel_max")
+        OptIn = takeFlag(&fields, "opt_in")
+        CriticalDevices = takeNames(&fields, "critical_devices")
+    }
+}
+
+// Reads the bundle list, or the single unnamed bundle older releases carry.
+fn takeFirmware(&object json.Object) FirmwareSpecs {
+    var out = FirmwareSpecs { head = .None count = 0 }
+    var items = takeArray(&object, "firmware_bundles")
+    while items.Len() > 0 {
+        const item = items.PopFront()
+        match item {
+            None: {}
+            Some(entry): match entry {
+                Object(found): {
+                    var fields = found
+                    out.Append(specFrom(&fields))
+                }
+                _: {}
+            }
+        }
+    }
+    const url = takeText(&object, "firmware_url")
+    if out.Len() > 0 || url == "" return out
+    out.Append(FirmwareSpec {
+        Name = "default"
+        URL = url
+        Hash = takeText(&object, "firmware_hash")
+        VerityHash = takeText(&object, "firmware_verity_hash")
+        HashTreeURL = takeText(&object, "firmware_hashtree_url")
+        HashTreeHash = takeText(&object, "firmware_hashtree_hash")
+        Version = takeInteger(&object, "firmware_version")
+        MinVersion = takeInteger(&object, "firmware_min_version")
+        Chips = texts.NewList()
+        KernelMin = ""
+        KernelMax = ""
+        OptIn = false
+        CriticalDevices = texts.NewList()
+    })
+    out
+}
+
+fn checkFirmware(specs FirmwareSpecs) Result<void, String> {
+    var seen = texts.NewList()
+    var index = 0
+    while index < specs.Len() {
+        const entry = specs.At(index)
+        match entry {
+            None: {}
+            Some(spec): {
+                const quoted = "\"" + spec.Name + "\""
+                if spec.Name == "" {
+                    return .Err("manifest: firmware bundle without a name")
+                }
+                if seen.Contains(spec.Name) {
+                    return .Err("manifest: duplicate firmware bundle " + quoted)
+                }
+                if spec.URL == "" || spec.Hash == "" {
+                    return .Err(
+                        "manifest: firmware bundle " + quoted +
+                        " url without hash"
+                    )
+                }
+                const loose = spec.HashTreeURL == "" || spec.HashTreeHash == ""
+                if spec.VerityHash != "" && loose {
+                    return .Err(
+                        "manifest: firmware bundle " + quoted +
+                        " verity hash without a hash-tree url/hash"
+                    )
+                }
+                seen.Append(text.Copy(spec.Name))
+            }
+        }
+        index += 1
+    }
+    .Ok
+}
+
+fn archOrDefault(arch String) String {
+    if arch == "" return "x86_64"
+    text.Copy(arch)
+}
+
+// Reads a release manifest for a machine of the given architecture and
+// refuses one that misses what every release must carry.
+fn ParseManifestFor(data bytes.Bytes, arch String) Result<Manifest, String> {
+    const parsed = objectOf(data)
+    match parsed {
+        None: .Err("manifest: invalid JSON")
+        Some(found): {
+            var object = found
+            var apply = takeObject(&object, "apply")
+            var manifest = Manifest {
+                Version = takeText(&object, "version")
+                MinVersion = takeText(&object, "min_version")
+                Arch = takeText(&object, "arch")
+                ProductName = ""
+                ProductVersion = ""
+                ProductBuild = ""
+                RootFSURL = takeText(&object, "rootfs_url")
+                RootFSParts = takeNames(&object, "rootfs_parts")
+                RootFSHash = takeText(&object, "rootfs_hash")
+                RootFSVerityHash = takeText(&object, "rootfs_verity_hash")
+                RootFSHashTreeURL = takeText(&object, "rootfs_hashtree_url")
+                RootFSHashTreeHash = takeText(&object, "rootfs_hashtree_hash")
+                RootFSBlockSize = takeInteger(&object, "rootfs_block_size")
+                RootFSBlocks = ""
+                OddBlocks = false
+                Expires = takeText(&object, "expires")
+                KernelcacheURL = takeText(&object, "kernelcache_url")
+                KernelcacheHash = takeText(&object, "kernelcache_hash")
+                KernelcacheSigURL = takeText(&object, "kernelcache_sig_url")
+                KernelcacheSigHash = takeText(&object, "kernelcache_sig_hash")
+                KernelRelease = takeText(&object, "kernel_release")
+                KernelFamilies = takeFamilies(&object)
+                LoaderVersion = takeInteger(&object, "loader_version")
+                LoaderURL = takeText(&object, "loader_url")
+                LoaderHash = takeText(&object, "loader_hash")
+                LoaderSigURL = takeText(&object, "loader_sig_url")
+                LoaderSigHash = takeText(&object, "loader_sig_hash")
+                RecoveryVersion = takeInteger(&object, "recovery_version")
+                RecoveryURL = takeText(&object, "recovery_url")
+                RecoveryHash = takeText(&object, "recovery_hash")
+                RecoverySigURL = takeText(&object, "recovery_sig_url")
+                RecoverySigHash = takeText(&object, "recovery_sig_hash")
+                Firmware = takeFirmware(&object)
+                Apply = ApplySpec {
+                    Class = takeText(&apply, "class")
+                    LiveFrom = takeText(&apply, "live_from")
+                }
+            }
+            takeBlocks(&object, &manifest)
+            if manifest.Version == "" return .Err("manifest: missing version")
+            if manifest.RootFSURL == "" || manifest.RootFSHash == "" {
+                return .Err("manifest: missing rootfs url/hash")
+            }
+            if manifest.KernelcacheURL == "" || manifest.KernelcacheHash == "" {
+                return .Err("manifest: missing kernelcache url/hash")
+            }
+            const built = archOrDefault(manifest.Arch)
+            if built != arch {
+                return .Err(
+                    "manifest: built for " + built + ", this computer is " +
+                    arch
+                )
+            }
+            const productname = productField(
+                &object,
+                "product_name"
+            ) else reason {
+                return .Err(reason)
+            }
+            manifest.ProductName = productname
+            const productversion = productField(
+                &object,
+                "product_version"
+            ) else reason {
+                return .Err(reason)
+            }
+            manifest.ProductVersion = productversion
+            const productbuild = productField(
+                &object,
+                "product_build"
+            ) else reason {
+                return .Err(reason)
+            }
+            manifest.ProductBuild = productbuild
+            checkFirmware(manifest.Firmware) else reason {
+                return .Err(reason)
+            }
+            .Ok(manifest)
+        }
+    }
+}
+
+// Reads a release manifest for this machine.
+fn ParseManifest(data bytes.Bytes) Result<Manifest, String> {
+    ParseManifestFor(data, machineArch())
+}

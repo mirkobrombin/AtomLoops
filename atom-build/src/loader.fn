@@ -1,0 +1,120 @@
+package main
+
+import atomcore
+import linux
+import std.text
+import texts
+
+// The names the library of the compiler expects, and the ones that the
+// loader gives to its own functions.
+const suppliedNames = """
+fdn_hook_context=atom_context_hook
+fdn_hook_alloc=atom_nothing_hook
+fdn_hook_free=atom_nothing_hook
+fdn_hook_write=atom_nothing_hook
+fdn_hook_panic=atom_halt_hook
+memcpy=atom_move
+memmove=atom_move
+memset=atom_fill
+memcmp=atom_compare
+__chkstk=atom_probe
+atom_clock=atom_clock_code
+atom_context_place=atom_context
+"""
+
+fn programOr(name String, otherwise String) String {
+    if linux.FindProgram(name) == "" return text.Copy(otherwise)
+    text.Copy(name)
+}
+
+fn linkLine(
+    architecture String,
+    entry String,
+    library String,
+    target String
+) String {
+    var machine = "x64"
+    if architecture == "aarch64" {
+        machine = "arm64"
+    }
+    const linker = programOr("lld-link", "lld-link-21")
+    var out = f"${linker} -machine:${machine} " +
+        "-subsystem:efi_application -nodefaultlib " +
+        f"-entry:${entry} -include:${entry} " +
+        "-opt:ref -opt:icf " +
+        "-section:.hooks,ER -section:.state,RW"
+    const names = texts.Fields(suppliedNames)
+    for index in 0..names.Len() {
+        out += " -alternatename:" + names.At(index)
+    }
+    out + f" -out:${target} ${library}"
+}
+
+// Reads a public key of 32 bytes as digits.
+fn keyDigits(path String) Result<String, String> {
+    const key = atomcore.ReadFile(path)?
+    const size = key.Len() else 0
+    if size != 32 return .Err(f"${path} is ${size} bytes, expected 32")
+    .Ok(texts.Hex(key))
+}
+
+// Puts the digits of a root key in place of the ones between the quotes.
+fn withKey(source String, digits String) Option<String> {
+    const head = texts.Cut(source, "\"")
+    const tail = texts.Cut(head.After, "\"")
+    if !head.Found || !tail.Found || text.ByteLen(tail.Before) != 64 {
+        return .None
+    }
+    .Some(f"${head.Before}\"${digits}\"${tail.After}")
+}
+
+fn putRootKey(key String, directory String) Result<void, String> {
+    if key == "" || directory == "" return .Err("name a key and a package")
+    const digits = keyDigits(key)?
+    const path = directory + "/src/rootkey.fn"
+    const changed = withKey(atomcore.ReadText(path)?, digits) else {
+        return .Err(path + " holds no key")
+    }
+    writeText(path, changed)
+}
+
+fn compileLoader(source String, triple String) Result<void, String> {
+    const compiler = programOr("clang", "clang-21")
+    runLine(f"foundationc package resolve ${source} --target freestanding")?
+    runLine(
+        f"foundationc build-library ${source} -o ${source}/made " +
+        "--kind static --target freestanding " +
+        f"--triple ${triple} --cc ${compiler}"
+    )
+}
+
+// Builds the program the firmware starts. It works on a copy, so the key of
+// a distribution never ends up in the sources. Next to it comes the small
+// program that stands for a kernel in trials.
+fn makeLoader(architecture String, key String) Result<void, String> {
+    var name = "bootx64.efi"
+    match architecture {
+        "x86_64": {}
+        "aarch64": {
+            name = "bootaa64.efi"
+        }
+        _: {
+            return .Err("the loader runs on x86_64 and aarch64")
+        }
+    }
+    const copy = "out/loader-" + architecture
+    emptyDirectory(copy)?
+    runLine(f"cp -r loader/. ${copy}")?
+    if key != "" {
+        putRootKey(key, copy)?
+    }
+    const source = copy + "/" + architecture
+    removeFile(source + "/foundation.lock")?
+    compileLoader(source, architecture + "-unknown-windows-msvc")?
+    const library = source + "/made/lib/libbootloader.a"
+    const target = "out/" + name
+    runLine(linkLine(architecture, "efi_main", library, target))?
+    const stage = f"out/stage2-${architecture}.efi"
+    runLine(linkLine(architecture, "efi_stage2", library, stage))?
+    show("loader", target)
+}

@@ -1,0 +1,169 @@
+package main
+
+import atomcore
+import gojson
+import std.array
+import std.text
+import texts
+
+const historyLimit usize = 100
+
+// One release that ran on this computer.
+struct pastRelease {
+    version String
+    build String
+    time i64
+    success bool
+
+    fn write(self, &writer gojson.Writer) void {
+        writer.Open()
+        atomcore.WriteWord(&writer, "version", self.version)
+        atomcore.WriteSomeWord(&writer, "build", self.build)
+        atomcore.WriteNumber(&writer, "time", self.time)
+        atomcore.WriteFlag(&writer, "success", self.success)
+        writer.Close()
+    }
+}
+
+fn readPast(
+    &decoder gojson.Decoder,
+    value gojson.Value,
+    &into pastRelease
+) void {
+    const fields = atomcore.FieldsOf("historyEntry", "")
+    const target = gojson.Top("main.historyEntry")
+    const object = decoder.Object(value, target) else {
+        return
+    }
+    var member = object
+    while member.Next(decoder) {
+        fields.Word(&decoder, member, "version", &into.version)
+        fields.Word(&decoder, member, "build", &into.build)
+        fields.Number(&decoder, member, "time", &into.time)
+        fields.Flag(&decoder, member, "success", &into.success)
+    }
+}
+
+fn historyIn(document String) Result<array.Array<pastRelease>, String> {
+    var out = array.New<pastRelease>()
+    const made = gojson.NewTextDecoder(document)?
+    var decoder = made
+    const root = decoder.Root()
+    const target = gojson.Top("[]main.historyEntry")
+    if const found = decoder.List(root, target) {
+        var items = found
+        while items.Next(decoder) {
+            var one = pastRelease {
+                version = ""
+                build = ""
+                time = 0
+                success = false
+            }
+            readPast(&decoder, items.Value, &one)
+            out.Push($one)
+        }
+    }
+    decoder.Finish()?
+    .Ok(out)
+}
+
+fn readHistory(path String) array.Array<pastRelease> {
+    const content = atomcore.ReadText(path) else {
+        return array.New<pastRelease>()
+    }
+    const found = historyIn(content) else {
+        return array.New<pastRelease>()
+    }
+    found
+}
+
+fn writeEntries(
+    &writer gojson.Writer,
+    entries array.Array<pastRelease>
+) void {
+    writer.OpenList()
+    for one in entries {
+        one.write(&writer)
+    }
+    writer.CloseList()
+}
+
+// Returns the installed version the record names, or nothing.
+fn runningVersion(record String) String {
+    const slots = slotsIn(record) else {
+        return ""
+    }
+    text.Copy(slots.current)
+}
+
+// Returns a value of the file that describes the system.
+fn systemFact(path String, key String) String {
+    const lines = texts.Split(atomcore.TextOrNothing(path), 10)
+    for index in 0..lines.Len() {
+        const line = text.Copy(lines.At(index))
+        if !text.StartsWith(line, key + "=") continue
+        return withoutQuotes(texts.Cut(line, "=").After)
+    }
+    ""
+}
+
+fn withoutQuotes(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && texts.ByteAt(value, start) == 34 {
+        start += 1
+    }
+    while end > start && texts.ByteAt(value, end - 1) == 34 {
+        end -= 1
+    }
+    texts.Slice(value, start, end)
+}
+
+// Remembers that a release runs, once for every change.
+fn recordRunning(
+    path String,
+    version String,
+    build String,
+    now i64
+) Result<void, String> {
+    if path == "" || version == "" return .Ok
+    var entries = readHistory(path)
+    const count = entries.Len()
+    if count > 0 {
+        const same = entries[count - 1].version == version &&
+            entries[count - 1].build == build
+        if same return .Ok
+    }
+    entries.Push(pastRelease {
+        version = text.Copy(version)
+        build = text.Copy(build)
+        time = now
+        success = true
+    })
+    while entries.Len() > historyLimit {
+        discard entries.Remove(0)
+    }
+    atomcore.MakeDirectories(atomcore.ParentOf(path))?
+    var writer = gojson.NewWriter()
+    writeEntries(&writer, entries)
+    replaceFile(path, path + ".tmp", indented(writer))
+}
+
+fn rememberRunning(chosen settings) void {
+    const version = runningVersion(chosen.record)
+    const build = systemFact("/etc/os-release", "BUILD_ID")
+    const path = text.Copy(chosen.history)
+    match recordRunning(path, version, build, atomcore.UnixNow()) {
+        Ok: {}
+        Err(reason): atomcore.Note(f"updated: history ${path}: ${reason}")
+    }
+}
+
+fn historyReply(path String) String {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("entries")
+    writeEntries(&writer, readHistory(path))
+    writer.Close()
+    compact(writer)
+}

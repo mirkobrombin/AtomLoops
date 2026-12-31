@@ -1,0 +1,464 @@
+package loader
+
+// The sealed log of the loader: the records of one start, encrypted to the
+// key of the reader and written on the sectors of the ring file before any
+// kernel exists. The running system leaves the map of the ring and the key
+// beside the loader.
+const blockSize usize = 4096
+const headerSize usize = 118
+const tagSize usize = 16
+
+const bootStartEvent u8 = 32
+const slotChosenEvent u8 = 33
+const trialEvent u8 = 34
+const signatureBadEvent u8 = 35
+const rollbackRefusedEvent u8 = 36
+const slotMissingEvent u8 = 37
+const chainloadEvent u8 = 38
+const chainloadFailedEvent u8 = 39
+const fallbackEvent u8 = 40
+const haltedEvent u8 = 41
+const recoveryEvent u8 = 42
+const chooserEvent u8 = 43
+const measuredEvent u8 = 44
+const unlockArmedEvent u8 = 45
+
+// Where the ring lies on its partition. Each of its pieces takes sixteen bytes
+// of a list: the offset and the size.
+struct ringMap {
+    identifier [16]u8
+    partition [16]u8
+    blocks u64
+    pieces region
+    count usize
+}
+
+struct journal {
+    ready bool
+    ring ringMap
+    device *blockDevice
+    block region
+    reader [32]u8
+    boot u64
+    counter u64
+    sequence u64
+    previous [32]u8
+    records region
+    filled usize
+    pending bool
+    last u64
+    random [32]u8
+}
+
+fn emptyMap() ringMap {
+    ringMap {
+        identifier = [0; 16]
+        partition = [0; 16]
+        blocks = 0
+        pieces = emptyRegion()
+        count = 0
+    }
+}
+
+fn emptyJournal() journal {
+    journal {
+        ready = false
+        ring = emptyMap()
+        device = noDevice()
+        block = emptyRegion()
+        reader = [0; 32]
+        boot = 0
+        counter = 0
+        sequence = 1
+        previous = [0; 32]
+        records = emptyRegion()
+        filled = 0
+        pending = false
+        last = 0
+        random = [0; 32]
+    }
+}
+
+// Reads a number that fills the whole text.
+fn wholeNumber(value region) Option<u64> {
+    var at usize = 0
+    while at < value.size {
+        if !isDigit(byteAt(value, at)) return .None
+        at += 1
+    }
+    leadingNumber(value)
+}
+
+fn isBlank(letter u8) bool {
+    letter == 32 || letter == 13 || letter == 9
+}
+
+fn trimmed(line region) region {
+    var start usize = 0
+    while start < line.size && isBlank(byteAt(line, start)) {
+        start += 1
+    }
+    var end = line.size
+    while end > start && isBlank(byteAt(line, end - 1)) {
+        end -= 1
+    }
+    part(line, start, end)
+}
+
+// Adds a piece of the partition to the map and returns its size.
+fn addExtent(&map ringMap, value region) Option<u64> {
+    const slot = map.count * 16
+    const comma = findByte(value, 0, 44)
+    if comma == value.size || slot == map.pieces.size return .None
+    const offset = wholeNumber(part(value, 0, comma))?
+    const size = wholeNumber(after(value, comma + 1))?
+    if size > 0xFFFFFFFFFFFF || offset > 0xFFFFFFFFFFFFFF return .None
+    putLittle(map.pieces, slot, 8, offset)
+    putLittle(map.pieces, slot + 8, 8, size)
+    map.count += 1
+    .Some(size)
+}
+
+// Reports whether the pieces cover exactly the blocks of the ring.
+fn covers(map ringMap, total u64) bool {
+    if map.blocks < 2 || map.blocks > 0xFFFFFFFFFF return false
+    total == map.blocks * 4096
+}
+
+fn parseMap(content region, pieces region) Option<ringMap> {
+    var map = emptyMap()
+    map.pieces = pieces
+    var identified = false
+    var placed = false
+    var total u64 = 0
+    var at usize = 0
+    while at < content.size {
+        const end = findByte(content, at, 10)
+        const line = trimmed(part(content, at, end))
+        const middle = findByte(line, 0, 61)
+        const key = part(line, 0, middle)
+        const value = after(line, middle + 1)
+        if isText(key, "ring") {
+            map.identifier = parseRing(value)?
+            identified = true
+        }
+        if isText(key, "partuuid") {
+            map.partition = parseIdentifier(value)?
+            placed = true
+        }
+        if isText(key, "blocks") {
+            map.blocks = wholeNumber(value)?
+        }
+        if isText(key, "extent") {
+            total += addExtent(&map, value)?
+        }
+        at = end + 1
+    }
+    if !identified || !placed || !covers(map, total) return .None
+    .Some(map)
+}
+
+fn parseRing(value region) Option< [16]u8> {
+    if value.size != 32 return .None
+    var out [16]u8 = [0; 16]
+    var at usize = 0
+    while at < 16 {
+        const high = nibbleOf(byteAt(value, at * 2))
+        const low = nibbleOf(byteAt(value, at * 2 + 1))
+        if high > 15 || low > 15 return .None
+        out[at] = lowByte(high * 16 + low)
+        at += 1
+    }
+    .Some(out)
+}
+
+// Finds the byte of the partition where a block of the ring starts.
+fn blockOffset(map ringMap, index u64) Option<u64> {
+    var logical u64 = 0
+    const wanted = index * 4096
+    var at usize = 0
+    while at < map.count {
+        const size = little(map.pieces, at * 16 + 8, 8)
+        if wanted >= logical && wanted + 4096 <= logical + size {
+            const start = little(map.pieces, at * 16, 8)
+            return .Some(start + wanted - logical)
+        }
+        logical += size
+        at += 1
+    }
+    .None
+}
+
+// Moves the working block between memory and the disk.
+fn moveBlock(&log journal, index u64, writing bool) bool {
+    const offset = blockOffset(log.ring, index) else {
+        return false
+    }
+    // SAFETY: the working block holds exactly the bytes named here.
+    unsafe {
+        const media = pointerCast<*blockMedia>((*log.device).media)
+        const sector = u64.From((*media).blockSize)
+        const whole u64 = 4096
+        if sector == 0 || offset % sector != 0 || whole % sector != 0 {
+            return false
+        }
+        const number = (*media).identifier
+        const from = offset / sector
+        const place = log.block.base
+        if writing {
+            const write = (*log.device).write
+            const flush = (*log.device).flush
+            if !success(write(log.device, number, from, 4096, place)) {
+                return false
+            }
+            discard flush(log.device)
+            return true
+        }
+        const read = (*log.device).read
+        return success(read(log.device, number, from, 4096, place))
+    }
+}
+
+fn sealedLength(block region) usize {
+    sizeFrom(little(block, 116, 2))
+}
+
+fn chainHash(block region) [32]u8 {
+    shortHash(part(block, 0, headerSize + sealedLength(block)))
+}
+
+// Reports whether the working block was sealed for this place of the ring.
+fn belongs(&log journal, index u64) bool {
+    if !holds(log.block, 0, "SLG1") return false
+    var identifier = log.ring.identifier
+    if !sameBytes(part(log.block, 4, 20), regionOf(&identifier)) return false
+    const sequence = little(log.block, 20, 8)
+    sequence != 0 && (sequence - 1) % log.ring.blocks == index
+}
+
+// Reports whether a block may be written over: one of this ring, sealed or
+// not yet written. Nothing else is touched, whatever the map says.
+fn writable(&log journal, index u64) bool {
+    if !moveBlock(&log, index, false) return false
+    if belongs(&log, index) return true
+    var identifier = log.ring.identifier
+    holds(log.block, 0, "SLG0") && little(log.block, 20, 4) == index &&
+        sameBytes(part(log.block, 4, 20), regionOf(&identifier))
+}
+
+// Finds the newest block, to continue its chain with the next boot number.
+fn scanRing(&log journal) void {
+    var newest u64 = 0
+    var boot u64 = 0
+    var index u64 = 0
+    while index < log.ring.blocks {
+        const usable = moveBlock(&log, index, false) && belongs(&log, index)
+        const size = sealedLength(log.block)
+        if usable && size >= tagSize && headerSize + size <= blockSize {
+            const sequence = little(log.block, 20, 8)
+            const number = little(log.block, 28, 4)
+            boot = number if number > boot else boot
+            if sequence > newest {
+                newest = sequence
+                log.previous = chainHash(log.block)
+            }
+        }
+        index += 1
+    }
+    log.sequence = newest + 1
+    log.boot = (boot + 1) & 0xFFFFFFFF
+}
+
+fn seedRandom(&log journal, m machine, now u64) void {
+    const source = located(m, randomKind())
+    if !isNull(source) {
+        var fresh [32]u8 = [0; 32]
+        // SAFETY: the firmware writes thirty-two bytes.
+        unsafe {
+            const device = pointerCast<*randomSource>(source)
+            const fill = (*device).fill
+            const place = addressOf(fresh[0])
+            discard fill(device, null<*void>(), 32, place)
+        }
+        log.random = fresh
+    }
+    var mix [80]u8 = [0; 80]
+    const mixed = regionOf(&mix)
+    var random = log.random
+    var previous = log.previous
+    copyAt(mixed, 0, regionOf(&random))
+    copyAt(mixed, 32, regionOf(&previous))
+    putLittle(mixed, 64, 8, now)
+    putLittle(mixed, 72, 8, ticks())
+    log.random = shortHash(mixed)
+}
+
+// Draws bytes that no earlier or later draw tells anything about.
+fn drawRandom(&log journal) [32]u8 {
+    var block [40]u8 = [0; 40]
+    const mixed = regionOf(&block)
+    var random = log.random
+    copyAt(mixed, 0, regionOf(&random))
+    putLittle(mixed, 32, 8, ticks())
+    const drawn = shortHash(mixed)
+    var next = drawn
+    log.random = shortHash(regionOf(&next))
+    drawn
+}
+
+// Reads the map and the key, and finds the ring. Without them the start goes
+// on and nothing is logged.
+fn openJournal(&m machine, root *file, counter u64) bool {
+    const key = readFile(m, root, "sealedlog.pub", "")
+    const content = readFile(m, root, "sealedlog.map", "")
+    const pieces = takePages(m, 1024)
+    const parsed = parseMap(content.data, pieces.data)
+    var reader [32]u8 = [0; 32]
+    copyAt(regionOf(&reader), 0, key.data)
+    const known = key.data.size >= 32
+    release(m, key)
+    release(m, content)
+    if !known return false
+    const map = parsed else {
+        return false
+    }
+    var partition = map.partition
+    const device = partitionDevice(m, regionOf(&partition))
+    const block = takePages(m, blockSize)
+    const records = takePages(m, blockSize)
+    if isNull(device) || block.pages == 0 || records.pages == 0 return false
+    var log = emptyJournal()
+    log.ring = map
+    log.device = device
+    log.reader = reader
+    log.counter = counter
+    log.block = block.data
+    log.records = part(records.data, 0, blockSize - headerSize - tagSize)
+    scanRing(&log)
+    const now = unixMilliseconds(m)
+    seedRandom(&log, m, now)
+    startRecords(&log, now)
+    log.ready = true
+    m.log = log
+    true
+}
+
+fn startRecords(&log journal, now u64) void {
+    log.filled = putVarint(log.records, 0, now)
+    log.last = now
+    log.pending = false
+}
+
+fn putVarint(target region, from usize, value u64) usize {
+    var at = from
+    var rest = value
+    while rest >= 128 {
+        putByte(target, at, lowByte(rest & 127 | 128))
+        rest = rest >> 7
+        at += 1
+    }
+    putByte(target, at, lowByte(rest))
+    at + 1
+}
+
+// Keeps an event with up to three numbers. It reaches the disk at the next
+// commit.
+fn record(
+    &m machine,
+    code u8,
+    count usize,
+    first u64 = 0,
+    second u64 = 0,
+    third u64 = 0
+) void {
+    if !m.log.ready return
+    if m.log.filled + 43 > m.log.records.size return
+    const now = unixMilliseconds(m)
+    const records = m.log.records
+    var at = m.log.filled
+    putByte(records, at, 1)
+    putByte(records, at + 1, code)
+    putByte(records, at + 2, lowByte(u64.From(count)))
+    const passed = now - m.log.last if now >= m.log.last else 0
+    at = putVarint(records, at + 3, passed)
+    if now != 0 {
+        m.log.last = now
+    }
+    const numbers = [first, second, third]
+    var index usize = 0
+    while index < count {
+        at = putVarint(records, at, numbers[index])
+        index += 1
+    }
+    m.log.filled = at
+    m.log.pending = true
+}
+
+// Seals the pending records into the next block, and leaves the number of
+// this boot for the running system. A start that works never returns, so this
+// comes before each of them.
+fn commit(&m machine) void {
+    if !m.log.ready || !m.log.pending return
+    const index = (m.log.sequence - 1) % m.log.ring.blocks
+    if !writable(&m.log, index) return
+    const secret = drawRandom(&m.log)
+    const nonce = drawRandom(&m.log)
+    sealBlock(&m.log, secret, nonce)
+    if !moveBlock(&m.log, index, true) return
+    m.log.previous = chainHash(m.log.block)
+    var value [12]u8 = [0; 12]
+    const place = regionOf(&value)
+    putLittle(place, 0, 4, m.log.boot)
+    putLittle(place, 4, 8, m.log.sequence)
+    setVariable(m, "SintyLogBoot", logVariables(), place)
+    m.log.sequence += 1
+    const now = unixMilliseconds(m)
+    startRecords(&m.log, now)
+}
+
+fn sealBlock(&log journal, secret [32]u8, nonce [32]u8) void {
+    const block = log.block
+    clear(block)
+    discard putText(block, 0, "SLG1")
+    var identifier = log.ring.identifier
+    copyAt(block, 4, regionOf(&identifier))
+    putLittle(block, 20, 8, log.sequence)
+    putLittle(block, 28, 4, log.boot)
+    putLittle(block, 32, 8, log.counter)
+    var previous = log.previous
+    copyAt(block, 40, regionOf(&previous))
+    var scalar = secret
+    var mine = publicOf(regionOf(&scalar))
+    copyAt(block, 72, regionOf(&mine))
+    var once = nonce
+    copyAt(block, 104, part(regionOf(&once), 0, 12))
+    putLittle(block, 116, 2, u64.From(log.filled + tagSize))
+    var key = blockKey(&scalar, &mine, log.reader)
+    const end = headerSize + log.filled
+    copyAt(block, headerSize, part(log.records, 0, log.filled))
+    seal(
+        regionOf(&key),
+        part(block, 104, 116),
+        part(block, 0, headerSize),
+        part(block, headerSize, end),
+        part(block, end, end + tagSize)
+    )
+    clear(regionOf(&key))
+    clear(regionOf(&scalar))
+}
+
+// Derives the key of a block from both sides of the exchange, as HKDF does.
+fn blockKey(&secret [u8], &mine [u8], reader [32]u8) [32]u8 {
+    var theirs = reader
+    const peer = regionOf(&theirs)
+    var shared = agreed(regionOf(&secret), peer)
+    var salt [64]u8 = [0; 64]
+    const joined = regionOf(&salt)
+    copyAt(joined, 0, regionOf(&mine))
+    copyAt(joined, 32, peer)
+    var extracted = keyedHash(joined, regionOf(&shared))
+    var label [20]u8 = [0; 20]
+    const purpose = regionOf(&label)
+    putByte(purpose, putText(purpose, 0, "sinty sealed log v1"), 1)
+    keyedHash(regionOf(&extracted), purpose)
+}

@@ -1,0 +1,105 @@
+package loader
+
+// A point in extended coordinates (X : Y : Z : T) with x = X/Z, y = Y/Z and
+// x*y = T/Z.
+struct point {
+    x [16]i64
+    y [16]i64
+    z [16]i64
+    t [16]i64
+}
+
+fn neutral() point {
+    point { x = zero() y = one() z = one() t = zero() }
+}
+
+fn basePoint() point {
+    point { x = baseX() y = baseY() z = one() t = product(baseX(), baseY()) }
+}
+
+fn added(left point, right point) point {
+    const a = product(difference(left.y, left.x), difference(right.y, right.x))
+    const b = product(sum(left.x, left.y), sum(right.x, right.y))
+    const c = product(product(left.t, right.t), curveD2())
+    const doubled = product(left.z, right.z)
+    const d = sum(doubled, doubled)
+    const e = difference(b, a)
+    const f = difference(d, c)
+    const g = sum(d, c)
+    const h = sum(b, a)
+    point {
+        x = product(e, f)
+        y = product(h, g)
+        z = product(g, f)
+        t = product(e, h)
+    }
+}
+
+// Multiplies a point by a scalar given as thirty-two little-endian bytes.
+//
+// The inputs of a signature check are public, so this does not try to run
+// in constant time.
+fn multiplied(base point, scalar [32]i64) point {
+    var result = neutral()
+    var index = 255
+    while index >= 0 {
+        result = added(result, result)
+        if scalarBit(scalar, index) == 1 {
+            result = added(result, base)
+        }
+        index -= 1
+    }
+    result
+}
+
+fn scalarBit(scalar [32]i64, index i32) i64 {
+    const position = usize.From(index / 8) else {
+        return 0
+    }
+    var value = scalar[position]
+    var shift = index % 8
+    while shift > 0 {
+        value = value / 2
+        shift -= 1
+    }
+    value & 1
+}
+
+// Returns the thirty-two byte encoding of a point: y with the sign of x in
+// the top bit.
+fn encoded(value point) [32]i64 {
+    const inverted = inverse(value.z)
+    const x = product(value.x, inverted)
+    const y = product(value.y, inverted)
+    var out = pack(y)
+    out[31] = out[31] + parity(x) * 128
+    out
+}
+
+// Decodes a point and negates it, as signature checking needs. Returns
+// nothing when the bytes are not a point on the curve.
+fn decodedNegated(bytes [32]i64) Option<point> {
+    const y = unpack(bytes)
+    const ySquared = square(y)
+    const numerator = difference(ySquared, one())
+    const denominator = sum(one(), product(ySquared, curveD()))
+    const den2 = square(denominator)
+    const den4 = square(den2)
+    const den6 = product(den4, den2)
+    var t = product(product(den6, numerator), denominator)
+    t = power2523(t)
+    t = product(t, numerator)
+    t = product(t, denominator)
+    t = product(t, denominator)
+    var x = product(t, denominator)
+    var check = product(square(x), denominator)
+    if !same(check, numerator) {
+        x = product(x, rootMinusOne())
+    }
+    check = product(square(x), denominator)
+    if !same(check, numerator) return .None
+    if parity(x) == bytes[31] / 128 {
+        x = difference(zero(), x)
+    }
+    .Some(point { x = x y = y z = one() t = product(x, y) })
+}

@@ -1,0 +1,119 @@
+package atomcore
+
+import std.text
+import texts
+
+// Where the default arguments of a program are looked for.
+struct DefaultPlaces {
+    // Holds the directories with the `PROGRAM.args` files, in order.
+    Directories texts.List
+    // Names the file that holds the kernel command line.
+    CommandLine String
+}
+
+// The places a system keeps its defaults in: the vendor's, then its own.
+fn SystemPlaces() DefaultPlaces {
+    var directories = texts.NewList()
+    directories.Append("/usr/share/atomloops")
+    directories.Append("/etc/atomloops")
+    DefaultPlaces { Directories = directories CommandLine = "/proc/cmdline" }
+}
+
+// What the defaults say about one command of a program.
+struct Defaults {
+    // Holds the arguments to put before the caller's.
+    Arguments texts.List
+    // Tells that the command must do nothing on this boot.
+    Skip bool
+}
+
+methods DefaultPlaces {
+    // Collects the default arguments of a command on an architecture.
+    fn For(
+        self,
+        program String,
+        command String,
+        arch String
+    ) Result<Defaults, String> {
+        var out = Defaults { Arguments = texts.NewList() Skip = false }
+        const words = texts.Fields(TextOrNothing(self.CommandLine))
+        const cmdline = " " + texts.Join(words, " ") + " "
+        var index = 0
+        while index < self.Directories.Len() {
+            const path = JoinPath(
+                self.Directories.At(index),
+                program + ".args"
+            )
+            index += 1
+            if Missing(path) continue
+            const content = ReadText(path) else reason {
+                return .Err(reason)
+            }
+            const lines = texts.Lines(content)
+            var line = 0
+            while line < lines.Len() {
+                const fields = texts.Fields(lines.At(line))
+                line += 1
+                out.takeLine(fields, command, arch, cmdline)
+            }
+        }
+        .Ok(out)
+    }
+}
+
+methods Defaults {
+    fn takeLine(
+        &self,
+        fields texts.List,
+        command String,
+        arch String,
+        cmdline String
+    ) void {
+        if fields.Len() == 0 return
+        const head = fields.At(0)
+        if text.StartsWith(head, "#") return
+        if head == "skip-on-cmdline" {
+            if skipsCommand(fields, command, cmdline) {
+                self.Skip = true
+            }
+            return
+        }
+        if !appliesTo(head, command, arch) return
+        var index = 1
+        while index < fields.Len() {
+            self.Arguments.Append(expandedField(fields.At(index)))
+            index += 1
+        }
+    }
+}
+
+// Joins a directory and a name the way Go's filepath.Join does.
+fn JoinPath(directory String, name String) String {
+    if directory == "" return texts.CleanPath(name)
+    texts.CleanPath(directory + "/" + name)
+}
+
+fn listedIn(list String, command String) bool {
+    const names = texts.Split(list, 44)
+    names.Contains("*") || names.Contains(command)
+}
+
+fn appliesTo(selector String, command String, arch String) bool {
+    const halves = texts.Cut(selector, "@")
+    if halves.Found && halves.After != arch return false
+    listedIn(halves.Before, command)
+}
+
+fn skipsCommand(fields texts.List, command String, cmdline String) bool {
+    if fields.Len() < 2 return false
+    if !text.Contains(cmdline, " " + fields.At(1) + " ") return false
+    const spared = fields.Len() >= 4 && fields.At(2) == "except" &&
+        listedIn(fields.At(3), command)
+    !spared
+}
+
+fn expandedField(field String) String {
+    if !text.StartsWith(field, "@/") return text.Copy(field)
+    const path = texts.Slice(field, 1, text.ByteLen(field))
+    texts.TrimSpace(texts.Cut(TextOrNothing(path), "\n").Before)
+}

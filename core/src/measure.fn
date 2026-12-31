@@ -1,0 +1,51 @@
+package atomcore
+
+import linux
+import std.bytes
+import std.text
+
+// Builds the command that extends a register of the TPM with a SHA-256
+// digest, authorized by the empty password.
+fn extendCommand(register i32, digest bytes.Bytes) own bytes.Bytes {
+    const number = u64.From(register) else 0
+    var out = newWords()
+    out.u16(32_770)
+    out.u32(65)
+    out.u32(386)
+    out.u32(number)
+    out.u32(9)
+    out.u32(1_073_741_833)
+    out.u16(0)
+    out.u8(0)
+    out.u16(0)
+    out.u32(1)
+    out.u16(11)
+    out.put(digest)
+    out.done()
+}
+
+// Returns what a live swap is measured as: the two roots it went between.
+fn LiveMeasurement(offer LiveOffer, from String, to String) own bytes.Bytes {
+    const words = f"${offer.Class}\0${offer.From}\0${from}\0" +
+        f"${offer.To}\0${to}"
+    Sum(bytes.FromText("atomloops-live-v1\0" + words))
+}
+
+// Extends a register of the SHA-256 bank of the TPM.
+fn ExtendTPM(
+    machine Machine,
+    register i32,
+    digest bytes.Bytes
+) Result<void, String> {
+    if register < 0 || register > 23 {
+        return .Err(f"live: PCR ${register} out of range")
+    }
+    var device = NewTPMDevice(machine)
+    device.Open()?
+    const sent = device.transmit(extendCommand(register, digest))
+    device.Close()
+    match sent {
+        Ok(_): .Ok
+        Err(why): .Err("live: TPM2_PCR_Extend failed: " + why.text)
+    }
+}

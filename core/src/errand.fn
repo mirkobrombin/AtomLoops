@@ -1,0 +1,145 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+// What an update is about: the release to install, the slots it goes into
+// and what may be trusted.
+struct Errand {
+    // Describes the computer.
+    Machine Machine
+    // Names the deployment record.
+    WAL String
+    // Names the slots.
+    Dirs StageDirs
+    // Tells where the signed manifest is.
+    Manifest String
+    // Tells where the revocation list is; empty for none.
+    Revocation String
+    // Holds the root public key.
+    Root own bytes.Bytes
+    // Holds the SHA-256 the manifest had when the update was found; empty
+    // when it was not looked at before.
+    Expected String
+    // Names the directory of a release kept on a disk; empty for a feed.
+    Directory String
+    // Tells that the slots belong to another computer, such as a mounted
+    // Key: what this one booted says nothing about it.
+    Foreign bool
+    // Names the state directory of a SIX trial; empty for a usual update.
+    Bridge String
+    // Holds the time, in seconds since 1970.
+    Now i64
+
+    // Returns a copy.
+    fn Clone(self) Errand {
+        Errand {
+            Machine = self.Machine.Clone()
+            WAL = text.Copy(self.WAL)
+            Dirs = self.Dirs.Clone()
+            Manifest = text.Copy(self.Manifest)
+            Revocation = text.Copy(self.Revocation)
+            Root = CopyOf(self.Root)
+            Expected = text.Copy(self.Expected)
+            Directory = text.Copy(self.Directory)
+            Foreign = self.Foreign
+            Bridge = text.Copy(self.Bridge)
+            Now = self.Now
+        }
+    }
+}
+
+// Copies some bytes, or returns none when there is no memory.
+fn CopyOf(data bytes.Bytes) own bytes.Bytes {
+    const copy = data.Copy() else {
+        panic("out of memory")
+    }
+    copy
+}
+
+// Makes the errand of a usual update from a feed.
+fn NewErrand(
+    machine Machine,
+    wal String,
+    dirs StageDirs,
+    manifest String,
+    root bytes.Bytes,
+    now i64
+) Errand {
+    Errand {
+        Machine = machine.Clone()
+        WAL = text.Copy(wal)
+        Dirs = dirs.Clone()
+        Manifest = text.Copy(manifest)
+        Revocation = ""
+        Root = CopyOf(root)
+        Expected = ""
+        Directory = ""
+        Foreign = false
+        Bridge = ""
+        Now = now
+    }
+}
+
+// A release and the files that prove it, offered to neighbours or fetched
+// from them.
+struct CarriedRelease {
+    // Holds what the release is made of.
+    Manifest Manifest
+    // Holds the files that prove it.
+    Proof Proof
+    // Names the system image.
+    Path String
+}
+
+// Fetches system images from neighbours and offers them.
+contract Carrier {
+    // Reports whether there is anybody to ask.
+    fn Ready(&self) bool
+
+    // Fetches the system image of a release into a file.
+    fn FetchRootFS(
+        &self,
+        release Manifest,
+        proof Proof,
+        destination String,
+        &watch Watch
+    ) Result<void, String>
+
+    // Offers a system image that was just installed.
+    fn Offer(&self, release Manifest, proof Proof, path String) void
+}
+
+// Stands for the lack of neighbours.
+struct NoCarrier implements Carrier {
+    // Never read: a struct needs a field.
+    Idle bool
+
+    // Says that there is nobody.
+    fn Ready(&self) bool {
+        false
+    }
+
+    // Refuses.
+    fn FetchRootFS(
+        &self,
+        release Manifest,
+        proof Proof,
+        destination String,
+        &watch Watch
+    ) Result<void, String> {
+        discard release
+        discard proof
+        discard destination
+        discard watch.Stopped()
+        .Err("no neighbours")
+    }
+
+    // Does nothing.
+    fn Offer(&self, release Manifest, proof Proof, path String) void {
+        discard release
+        discard proof
+        discard path
+    }
+}

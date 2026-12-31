@@ -1,0 +1,294 @@
+package atomcore
+
+import gojson
+import std.array
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// The kernel image a release carries for one family of boards.
+struct KernelFamily {
+    // Names the family.
+    Name String
+    // Tells where the image is.
+    URL String
+    // Holds the SHA-256 of the image.
+    Hash String
+    // Tells where its signature for the loader is.
+    SigURL String
+    // Holds the SHA-256 of the signature.
+    SigHash String
+    // Names the kernel release.
+    KernelRelease String
+
+    // Returns a copy.
+    fn Clone(self) KernelFamily {
+        KernelFamily {
+            Name = text.Copy(self.Name)
+            URL = text.Copy(self.URL)
+            Hash = text.Copy(self.Hash)
+            SigURL = text.Copy(self.SigURL)
+            SigHash = text.Copy(self.SigHash)
+            KernelRelease = text.Copy(self.KernelRelease)
+        }
+    }
+}
+
+// One firmware add-on of a release, with a version of its own.
+struct FirmwareBundleSpec {
+    // Names the bundle, which is also its directory.
+    Name String
+    // Tells where the image is.
+    URL String
+    // Holds the SHA-256 of the image.
+    Hash String
+    // Holds the dm-verity root hash of the image.
+    VerityHash String
+    // Tells where its hash tree is.
+    HashTreeURL String
+    // Holds the SHA-256 of the hash tree.
+    HashTreeHash String
+    // Counts its versions.
+    Version i64
+    // Refuses versions below this one.
+    MinVersion i64
+    // Lists the chips and drivers it is for.
+    Chips texts.List
+    // Names the oldest kernel it works with; empty sets no bound.
+    KernelMin String
+    // Names the newest kernel it works with; empty sets no bound.
+    KernelMax String
+    // Tells that the user has to ask for it.
+    OptIn bool
+    // Lists the devices that have to appear before it counts as good,
+    // such as `net:wlan0`.
+    CriticalDevices texts.List
+
+    // Returns a copy.
+    fn Clone(self) FirmwareBundleSpec {
+        FirmwareBundleSpec {
+            Name = text.Copy(self.Name)
+            URL = text.Copy(self.URL)
+            Hash = text.Copy(self.Hash)
+            VerityHash = text.Copy(self.VerityHash)
+            HashTreeURL = text.Copy(self.HashTreeURL)
+            HashTreeHash = text.Copy(self.HashTreeHash)
+            Version = self.Version
+            MinVersion = self.MinVersion
+            Chips = self.Chips.Copy()
+            KernelMin = text.Copy(self.KernelMin)
+            KernelMax = text.Copy(self.KernelMax)
+            OptIn = self.OptIn
+            CriticalDevices = self.CriticalDevices.Copy()
+        }
+    }
+}
+
+// Makes a bundle that says nothing but its name.
+fn NewFirmwareBundle(name String) FirmwareBundleSpec {
+    FirmwareBundleSpec {
+        Name = text.Copy(name)
+        URL = ""
+        Hash = ""
+        VerityHash = ""
+        HashTreeURL = ""
+        HashTreeHash = ""
+        Version = 0
+        MinVersion = 0
+        Chips = texts.NewList()
+        KernelMin = ""
+        KernelMax = ""
+        OptIn = false
+        CriticalDevices = texts.NewList()
+    }
+}
+
+// How a release may be applied. AtomLoops carries the class without
+// reading it: the system decides what it means.
+struct ApplySpec {
+    // Tells that the manifest says it at all.
+    Present bool
+    // Names the class.
+    Class String
+    // Names the release it can replace without a restart.
+    LiveFrom String
+}
+
+// A release: what to download, and the hashes to check before anything is
+// written to the device.
+struct Manifest {
+    // Names the release.
+    Version String
+    // Names the oldest release that may still be installed.
+    MinVersion String
+    // Names the architecture; empty means x86_64.
+    Arch String
+    // Names the product people see.
+    ProductName String
+    // Holds the version people see.
+    ProductVersion String
+    // Holds the build people see.
+    ProductBuild String
+    // Tells where the system image is.
+    RootFSURL String
+    // Tells where the parts of the system image are, when it is split.
+    RootFSParts texts.List
+    // Holds the SHA-256 of the whole system image.
+    RootFSHash String
+    // Holds its dm-verity root hash, the one the signed command line of
+    // the release names.
+    RootFSVerityHash String
+    // Tells where its hash tree is: image and tree only boot as a pair.
+    RootFSHashTreeURL String
+    // Holds the SHA-256 of the hash tree.
+    RootFSHashTreeHash String
+    // Holds the size of the blocks below.
+    RootFSBlockSize i64
+    // Lists the SHA-256 of every block of the system image.
+    RootFSBlocks texts.List
+    // Tells when neighbours stop offering it, in RFC 3339.
+    Expires String
+    // Tells where the kernel image is.
+    KernelcacheURL String
+    // Holds the SHA-256 of the kernel image.
+    KernelcacheHash String
+    // Tells where its signature for the loader is.
+    KernelcacheSigURL String
+    // Holds the SHA-256 of that signature.
+    KernelcacheSigHash String
+    // Names the kernel release, to match drivers against it.
+    KernelRelease String
+    // Lists the kernel images for families of boards.
+    KernelFamilies array.Array<KernelFamily>
+    // Holds the version of the boot loader, or 0.
+    LoaderVersion i64
+    // Tells where the boot loader is.
+    LoaderURL String
+    // Holds the SHA-256 of the boot loader.
+    LoaderHash String
+    // Tells where its signature is.
+    LoaderSigURL String
+    // Holds the SHA-256 of that signature.
+    LoaderSigHash String
+    // Holds the version of the recovery image, or 0.
+    RecoveryVersion i64
+    // Tells where the recovery image is.
+    RecoveryURL String
+    // Holds the SHA-256 of the recovery image.
+    RecoveryHash String
+    // Tells where its signature is.
+    RecoverySigURL String
+    // Holds the SHA-256 of that signature.
+    RecoverySigHash String
+    // Holds the single unnamed firmware bundle older manifests carry.
+    Firmware FirmwareBundleSpec
+    // Lists the firmware bundles; when there are any, `Firmware` is not
+    // read.
+    FirmwareBundles array.Array<FirmwareBundleSpec>
+    // Tells how the release may be applied.
+    Apply ApplySpec
+}
+
+// Makes a manifest that says nothing.
+fn NewManifest() Manifest {
+    Manifest {
+        Version = ""
+        MinVersion = ""
+        Arch = ""
+        ProductName = ""
+        ProductVersion = ""
+        ProductBuild = ""
+        RootFSURL = ""
+        RootFSParts = texts.NewList()
+        RootFSHash = ""
+        RootFSVerityHash = ""
+        RootFSHashTreeURL = ""
+        RootFSHashTreeHash = ""
+        RootFSBlockSize = 0
+        RootFSBlocks = texts.NewList()
+        Expires = ""
+        KernelcacheURL = ""
+        KernelcacheHash = ""
+        KernelcacheSigURL = ""
+        KernelcacheSigHash = ""
+        KernelRelease = ""
+        KernelFamilies = array.New<KernelFamily>()
+        LoaderVersion = 0
+        LoaderURL = ""
+        LoaderHash = ""
+        LoaderSigURL = ""
+        LoaderSigHash = ""
+        RecoveryVersion = 0
+        RecoveryURL = ""
+        RecoveryHash = ""
+        RecoverySigURL = ""
+        RecoverySigHash = ""
+        Firmware = NewFirmwareBundle("default")
+        FirmwareBundles = array.New<FirmwareBundleSpec>()
+        Apply = ApplySpec { Present = false Class = "" LiveFrom = "" }
+    }
+}
+
+// Reports whether a word can be an apply class: one to 32 characters out
+// of small letters, digits and dashes.
+fn ValidApplyClass(class String) bool {
+    const size = text.ByteLen(class)
+    if size == 0 || size > 32 return false
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(class, index)
+        const letter = code >= 97 && code <= 122
+        const digit = code >= 48 && code <= 57
+        if !letter && !digit && code != 45 return false
+        index += 1
+    }
+    true
+}
+
+// Returns the architecture a manifest names: one without a name was made
+// before there was more than one, and is for x86_64.
+fn ManifestArch(arch String) String {
+    if arch == "" return "x86_64"
+    text.Copy(arch)
+}
+
+methods Manifest {
+    // Returns the apply class, or nothing when the release names none.
+    fn ApplyClass(self) String {
+        text.Copy(self.Apply.Class)
+    }
+
+    // Reports whether the release can replace the running one without a
+    // restart.
+    fn LiveFrom(self, running String) bool {
+        if self.Apply.LiveFrom == "" || running == "" return false
+        sameRelease(self.Apply.LiveFrom, running)
+    }
+
+    // Returns the firmware bundles, with the single one of an older
+    // manifest under the name `default`.
+    fn Bundles(self) array.Array<FirmwareBundleSpec> {
+        var out = array.New<FirmwareBundleSpec>()
+        for bundle in self.FirmwareBundles {
+            out.Push(bundle.Clone())
+        }
+        if out.IsEmpty() && self.Firmware.URL != "" {
+            out.Push(self.Firmware.Clone())
+        }
+        out
+    }
+
+    // Reports whether the release carries firmware.
+    fn HasFirmware(self) bool {
+        !self.FirmwareBundles.IsEmpty() || self.Firmware.URL != ""
+    }
+
+    // Returns the kernel image for a family of boards.
+    fn Family(self, name String) Option<KernelFamily> {
+        for family in self.KernelFamilies {
+            if family.Name == name return .Some(family.Clone())
+        }
+        .None
+    }
+}

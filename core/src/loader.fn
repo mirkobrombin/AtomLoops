@@ -1,0 +1,517 @@
+package atomcore
+
+import gofiles
+import gojson
+import linux
+import std.array
+import std.bytes
+import std.format
+import std.text
+import sysfiles
+import texts
+
+const loaderCandidate = "loader-candidate"
+const loaderRan = "loader-ran"
+const loaderFailed = "loader-failed"
+const loaderPrevious = "loader-prev.efi"
+const loaderMark = "ATOM-LOADER-VERSION="
+
+// What the disk says about the boot loader.
+struct LoaderStatus {
+    // Holds the version installed, or 0.
+    Installed i64
+    // Holds the version that waits for its first start, or 0.
+    Candidate i64
+    // Holds the version that did not start here, or 0.
+    Failed i64
+    // Names the file of the loader.
+    Path String
+}
+
+// Names the file the firmware of a computer looks for on a boot disk.
+fn LoaderFileName(arch String) String {
+    "BOOTAA64.EFI" if arch == "aarch64" else "BOOTX64.EFI"
+}
+
+fn loaderPath(machine Machine, dirs StageDirs) String {
+    const boot = JoinPath(ParentOf(dirs.ESP), "BOOT")
+    JoinPath(boot, LoaderFileName(machine.Arch))
+}
+
+fn numberOf(value String) i64 {
+    const number = partNumber(value) else 0
+    number
+}
+
+fn mapped(path String) Result<own linux.FileImage, linux.Error> {
+    linux.MapFile(path, fileLimit())
+}
+
+fn matchesAt(image linux.FileImage, offset u64, word String) bool {
+    for index in 0..text.ByteLen(word) {
+        const wanted = texts.ByteAt(word, index)
+        if u64.From(image.Byte(offset + index)) != wanted return false
+    }
+    true
+}
+
+fn versionAt(image linux.FileImage, start u64) i64 {
+    var digits = ""
+    for index in start..start + 17 {
+        const code = u64.From(image.Byte(index))
+        if code == 59 {
+            const version = numberOf(digits)
+            return version if version >= 1 else 1
+        }
+        if code < 48 || code > 57 return 1
+        digits += format.U64(code - 48)
+    }
+    1
+}
+
+// Returns the version the mark inside a boot loader gives; the loader
+// without a mark is version 1.
+fn imageVersion(image linux.FileImage) i64 {
+    const size = image.Len()
+    const length = text.ByteLen(loaderMark)
+    if size < length return 1
+    for offset in 0..size - length + 1 {
+        // An A begins the mark.
+        if image.Byte(offset) != 65 continue
+        if !matchesAt(image, offset, loaderMark) continue
+        return versionAt(image, offset + length)
+    }
+    1
+}
+
+// Returns the version of a boot loader file, or 0 without one.
+fn LoaderVersionOf(path String) i64 {
+    const image = mapped(path) else {
+        const there = Present(path)
+        return 1 if there else 0
+    }
+    imageVersion(image)
+}
+
+fn word16(image linux.FileImage, offset u64) u64 {
+    image.Word64(offset) % 65536
+}
+
+fn word32(image linux.FileImage, offset u64) u64 {
+    image.Word64(offset) % 4294967296
+}
+
+fn headerOf(image linux.FileImage) Option<u64> {
+    if !matchesAt(image, 0, "MZ") return .Some(0)
+    const start = word32(image, 60)
+    if !matchesAt(image, start, "PE\0\0") return .None
+    .Some(start + 4)
+}
+
+// Returns the architecture an EFI image is built for, in the words
+// manifests use, or nothing when it is not an image for a known one.
+fn LoaderArchOf(path String) String {
+    const image = mapped(path) else {
+        return ""
+    }
+    const header = headerOf(image) else {
+        return ""
+    }
+    match word16(image, header) {
+        34404: "x86_64"
+        43620: "aarch64"
+        _: ""
+    }
+}
+
+fn sectionText(image linux.FileImage, header u64, name String) Option<String> {
+    const count = word16(image, header + 2)
+    const table = header + 20 + word16(image, header + 16)
+    for index in 0..count {
+        const section = table + index * 40
+        if !matchesAt(image, section, name) continue
+        const size = word32(image, section + 16)
+        const data = image.Read(word32(image, section + 20), size) else {
+            return .None
+        }
+        return .Some(texts.Lossy(data))
+    }
+    .None
+}
+
+fn withoutFill(value String) String {
+    texts.TrimSpace(texts.Cut(texts.TrimSpace(value), "\0").Before)
+}
+
+// Returns the release a kernel image belongs to, or nothing when it does
+// not say.
+fn KernelcacheVersion(path String) String {
+    const image = mapped(path) else {
+        return ""
+    }
+    const header = headerOf(image) else {
+        return ""
+    }
+    if const stamp = sectionText(image, header, ".atomver") {
+        const version = withoutFill(stamp)
+        if version != "" return "v" + withoutMark(version)
+    }
+    const line = sectionText(image, header, ".cmdline") else {
+        return ""
+    }
+    const fields = texts.Fields(withoutFill(line))
+    for index in 0..fields.Len() {
+        const halves = texts.Cut(fields.At(index), "=")
+        if halves.Before == "atom.version" && halves.Found {
+            return text.Copy(halves.After)
+        }
+    }
+    ""
+}
+
+fn markerVersion(path String) i64 {
+    numberOf(readKeyFile(path).Get("version"))
+}
+
+// Reads what the disk says about the boot loader.
+fn ReadLoaderStatus(machine Machine, dirs StageDirs) LoaderStatus {
+    const path = loaderPath(machine, dirs)
+    LoaderStatus {
+        Installed = LoaderVersionOf(path)
+        Candidate = markerVersion(JoinPath(dirs.ESP, loaderCandidate))
+        Failed = markerVersion(JoinPath(dirs.ESP, loaderFailed))
+        Path = path
+    }
+}
+
+fn cancelLoaderCandidate(dirs StageDirs) void {
+    if dirs.ESP == "" return
+    forget(JoinPath(dirs.ESP, loaderCandidate))
+    forget(JoinPath(dirs.ESP, loaderRan))
+}
+
+fn installLoader(
+    machine Machine,
+    dirs StageDirs,
+    image String
+) Result<void, String> {
+    const boot = loaderPath(machine, dirs)
+    if Present(boot) {
+        const kept = JoinPath(dirs.ESP, loaderPrevious)
+        copyFileSync(boot, kept) else reason {
+            return .Err("loader: keep previous: " + reason)
+        }
+    }
+    MakeDirectories(ParentOf(boot))?
+    copyFileSync(image, boot) else reason {
+        return .Err("loader: install: " + reason)
+    }
+    linux.Sync()
+    .Ok
+}
+
+fn versionLine(version i64) texts.List {
+    oneLine(f"version=${version}")
+}
+
+fn judgeLoader(
+    machine Machine,
+    dirs StageDirs,
+    version i64,
+    hash String
+) Result<String, String> {
+    const image = JoinPath(dirs.ESP, "kernelcache-next.efi")
+    const intact = nonEmpty(image) && matchesHash(image, hash)
+    const ran = markerVersion(JoinPath(dirs.ESP, loaderRan))
+    const failed = JoinPath(dirs.ESP, loaderFailed)
+    const name = f"loader: version ${version} "
+    if ran != version && !intact {
+        return .Ok(
+            name + "was no longer on disk when the machine started, " +
+            "it will be staged again"
+        )
+    }
+    if ran != version {
+        writeMarker(failed, versionLine(version))?
+        return .Ok(name + "did not start, the previous loader stays")
+    }
+    const found = linux.Status(image) else error {
+        return .Err(
+            "loader: candidate image missing: " +
+            gofiles.PathFailure("open", image, error)
+        )
+    }
+    discard found
+    if !intact {
+        return .Err(
+            "loader: candidate image changed since it was staged, " +
+            "not installing"
+        )
+    }
+    installLoader(machine, dirs, image)?
+    forget(failed)
+    .Ok(name + "started this boot and is now installed")
+}
+
+// Settles a boot loader on trial: one that started this computer is
+// installed, one that did not is remembered as failed.
+fn HandleLoaderCandidate(
+    machine Machine,
+    dirs StageDirs
+) Result<String, String> {
+    if dirs.ESP == "" return .Ok("")
+    const candidate = readKeyFile(JoinPath(dirs.ESP, loaderCandidate))
+    const version = numberOf(candidate.Get("version"))
+    if version == 0 return .Ok("")
+    const said = judgeLoader(machine, dirs, version, candidate.Get("sha256"))
+    cancelLoaderCandidate(dirs)
+    said
+}
+
+// Installs a boot loader at once, after checking its signature with the
+// certificate kept on the ESP.
+fn RepairLoader(
+    machine Machine,
+    dirs StageDirs,
+    image bytes.Bytes,
+    signature bytes.Bytes,
+    root bytes.Bytes,
+    now i64
+) Result<String, String> {
+    if dirs.ESP == "" return .Err("loader: no ESP configured")
+    const place = JoinPath(dirs.ESP, "signing-cert.json")
+    const cert = ReadFile(place) else reason {
+        return .Err("loader: signing cert: " + reason)
+    }
+    const certSignature = ReadFile(place + ".sig") else reason {
+        return .Err("loader: signing cert signature: " + reason)
+    }
+    const key = VerifyCert(cert, certSignature, root, now) else reason {
+        return .Err("loader: " + reason)
+    }
+    if !Verify(image, signature, key.Public) {
+        return .Err("loader: signature invalid, refusing")
+    }
+    const temporary = JoinPath(dirs.ESP, ".loader-repair")
+    const written = repairFrom(machine, dirs, image, temporary)
+    forget(temporary)
+    .Ok(f"loader: version ${written?} installed")
+}
+
+fn repairFrom(
+    machine Machine,
+    dirs StageDirs,
+    image bytes.Bytes,
+    temporary String
+) Result<i64, String> {
+    writePlain(temporary, image)?
+    installLoader(machine, dirs, temporary)?
+    .Ok(LoaderVersionOf(temporary))
+}
+
+// The kernel image in a slot.
+struct SlotContent {
+    // Names the slot.
+    Slot String
+    // Names what is in it.
+    Content String
+}
+
+// What the loader boots next, and what every slot holds.
+struct BootInfo {
+    // Names the slot that boots.
+    Target String
+    // Tells that a candidate is on trial.
+    Trial bool
+    // Lists the slots in name order.
+    Slots array.Array<SlotContent>
+}
+
+fn slotContent(path String, slot String, loader i64) String {
+    if slot == "next" && loader != 0 return f"loader ${loader}"
+    const version = KernelcacheVersion(path)
+    version if version != "" else "present"
+}
+
+// Reads what boots next.
+fn ReadBootInfo(dirs StageDirs) BootInfo {
+    const state = ReadBootState(bootStatePath(dirs)) else {
+        steadyState("")
+    }
+    const loader = markerVersion(JoinPath(dirs.ESP, loaderCandidate))
+    var slots = array.New<SlotContent>()
+    const names = texts.Fields("active next prev recovery")
+    for index in 0..names.Len() {
+        const slot = names.At(index)
+        const path = JoinPath(dirs.ESP, f"kernelcache-${slot}.efi")
+        if !Present(path) continue
+        slots.Push(SlotContent {
+            Slot = text.Copy(slot)
+            Content = slotContent(path, slot, loader)
+        })
+    }
+    BootInfo {
+        Target = eitherOf(state.Target, "active")
+        Trial = state.Trial
+        Slots = slots
+    }
+}
+
+// Checks that a loader image is the one its manifest describes.
+fn checkLoader(
+    machine Machine,
+    path String,
+    version i64
+) Result<void, String> {
+    const got = LoaderVersionOf(path)
+    if got != version {
+        return .Err(
+            f"loader: image reports version ${got}, manifest says ${version}"
+        )
+    }
+    const arch = LoaderArchOf(path)
+    if arch == machine.Arch return .Ok
+    const quoted = texts.Quoted(arch)
+    .Err(
+        f"loader: image is built for ${quoted}, this machine is " +
+        machine.Arch
+    )
+}
+
+methods Stager {
+    // Stages the boot loader of a release. The next start tries it once, in
+    // the place of a kernel image, and only a loader that started is
+    // installed.
+    fn StageLoader(
+        &self,
+        errand Errand,
+        retry bool,
+        &watch Watch
+    ) Result<String, String> {
+        if errand.Dirs.ESP == "" return .Err("loader: no ESP configured")
+        const record = LoadDeployment(errand.WAL)?
+        if record.HasPending() {
+            return .Err(errand.Machine.pendingUpdate(record, "loader"))
+        }
+        const work = gofiles.MakeTemporaryDirectory(
+            temporaryParent(),
+            "atomd-loader-"
+        )?
+        const said = self.loaderIn(errand, retry, work, &watch)
+        forgetTree(work)
+        said
+    }
+
+    fn loaderIn(
+        &self,
+        errand Errand,
+        retry bool,
+        work String,
+        &watch Watch
+    ) Result<String, String> {
+        const arch = text.Copy(errand.Machine.Arch)
+        const signed = self.Fetcher.signedRelease(errand, work, arch, &watch)?
+        const version = signed.Manifest.LoaderVersion
+        const whole = signed.Manifest.LoaderURL != "" &&
+            signed.Manifest.LoaderSigURL != ""
+        if !whole || version < 1 {
+            return .Err("loader: this release carries no boot loader")
+        }
+        const status = ReadLoaderStatus(errand.Machine, errand.Dirs)
+        if version <= status.Installed {
+            return .Ok(
+                f"loader: version ${status.Installed} already installed"
+            )
+        }
+        if status.Failed == version && !retry {
+            return .Err(
+                f"loader: version ${version} did not start on this machine " +
+                "before, not retrying"
+            )
+        }
+        const image = JoinPath(errand.Dirs.ESP, "kernelcache-next.efi")
+        self.fetchLoader(errand, signed, image, &watch) else reason {
+            forget(image)
+            forget(image + ".sig")
+            return .Err(reason)
+        }
+        armLoader(errand.Dirs, version, signed.Manifest.LoaderHash)?
+        .Ok(
+            f"loader: version ${version} staged, it is tried once on the " +
+            "next boot"
+        )
+    }
+
+    fn fetchLoader(
+        &self,
+        errand Errand,
+        signed SignedRelease,
+        image String,
+        &watch Watch
+    ) Result<void, String> {
+        self.file(
+            signed.Manifest.LoaderURL,
+            image,
+            signed.Manifest.LoaderHash,
+            &watch
+        )?
+        checkLoader(errand.Machine, image, signed.Manifest.LoaderVersion)?
+        self.file(
+            signed.Manifest.LoaderSigURL,
+            image + ".sig",
+            signed.Manifest.LoaderSigHash,
+            &watch
+        )?
+        const data = ReadFile(image)?
+        const signature = ReadFile(image + ".sig")?
+        const key = signed.Proof.key(errand.Root, errand.Now) else reason {
+            return .Err("loader: " + reason)
+        }
+        if Verify(data, signature, key.Public) return .Ok
+        .Err("loader: signature invalid, refusing")
+    }
+}
+
+// Has the next start try the loader in the slot of the next kernel. The
+// hash was already checked against the image.
+fn armLoader(
+    dirs StageDirs,
+    version i64,
+    hash String
+) Result<void, String> {
+    forget(JoinPath(dirs.ESP, loaderRan))
+    var lines = versionLine(version)
+    lines.Append("sha256=" + texts.Lower(hash))
+    writeMarker(JoinPath(dirs.ESP, loaderCandidate), lines)?
+    const trial = BootState { Target = "next" Trial = true Attempts = 1 }
+    WriteBootState(bootStatePath(dirs), trial)?
+    commitDirectory(dirs.ESP)?
+    linux.Sync()
+    .Ok
+}
+
+methods LoaderStatus {
+    // Writes the fields into an object that is already open.
+    fn Write(self, &writer gojson.Writer) void {
+        WriteNumber(&writer, "installed", self.Installed)
+        WriteSomeNumber(&writer, "candidate", self.Candidate)
+        WriteSomeNumber(&writer, "failed", self.Failed)
+        WriteWord(&writer, "path", self.Path)
+    }
+}
+
+methods BootInfo {
+    // Writes the whole object.
+    fn Write(self, &writer gojson.Writer) void {
+        writer.Open()
+        WriteWord(&writer, "target", self.Target)
+        WriteFlag(&writer, "trial", self.Trial)
+        writer.Key("slots")
+        writer.Open()
+        for slot in self.Slots {
+            WriteWord(&writer, slot.Slot, slot.Content)
+        }
+        writer.Close()
+        writer.Close()
+    }
+}

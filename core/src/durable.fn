@@ -1,0 +1,191 @@
+package atomcore
+
+import gofiles
+import linux
+import std.text
+import sysfiles
+import texts
+
+// Copies what is left of a file into another inside the kernel.
+fn copyInKernel(source i32, target i32) isize {
+    var copied isize = 0
+    // SAFETY: no pointer is passed: both descriptors keep their own place.
+    unsafe {
+        copied = syscall(
+            "copy_file_range",
+            source,
+            null<*u8>(),
+            target,
+            null<*u8>(),
+            1073741824,
+            0
+        )
+    }
+    copied
+}
+
+fn copyByHand(source i32, target i32, path String) Result<void, String> {
+    while true {
+        const part = linux.ReadSome(source, 1048576) else error {
+            return .Err(gofiles.PathFailure("read", path, error))
+        }
+        if LengthOf(part) == 0 return .Ok
+        linux.WriteAll(target, part) else error {
+            return .Err(gofiles.PathFailure("write", path, error))
+        }
+    }
+    .Ok
+}
+
+// Copies the rest of a file to another. The kernel does it when it can; a
+// file system that refuses, or a file without a size, is read instead.
+fn copyRest(source i32, target i32, path String) Result<void, String> {
+    var moved = false
+    while true {
+        const copied = copyInKernel(source, target)
+        if copied == 0 {
+            if moved return .Ok
+            return copyByHand(source, target, path)
+        }
+        if copied < 0 {
+            if moved {
+                return .Err("copy " + path + ": input/output error")
+            }
+            return copyByHand(source, target, path)
+        }
+        moved = true
+    }
+    .Ok
+}
+
+fn finishCopy(
+    source i32,
+    made gofiles.Temporary,
+    path String,
+    target String
+) Result<void, String> {
+    copyRest(source, made.Descriptor, path) else reason {
+        linux.CloseDescriptor(made.Descriptor)
+        return .Err(reason)
+    }
+    const synced = linux.SyncDescriptor(made.Descriptor)
+    linux.CloseDescriptor(made.Descriptor)
+    match synced {
+        Ok: {}
+        Err(error): {
+            return .Err(gofiles.PathFailure("sync", made.Path, error))
+        }
+    }
+    renamePath(made.Path, target)
+}
+
+// Copies a file so that the target is either the old one or the whole new
+// one, whatever happens to the power.
+fn copyFileSync(source String, target String) Result<void, String> {
+    const file = linux.Open(source, .Read) else error {
+        return .Err(gofiles.PathFailure("open", source, error))
+    }
+    const directory = ParentOf(target)
+    const made = gofiles.CreateTemporary(
+        directory,
+        "." + sysfiles.Base(target) + ".tmp-"
+    ) else reason {
+        return .Err(reason)
+    }
+    const result = finishCopy(file.Descriptor(), made, source, target)
+    forget(made.Path)
+    match result {
+        Ok: {}
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    SyncDirectory(directory)
+}
+
+// Gives a file a second name, replacing the file that has it, without
+// copying its content.
+fn linkFileSync(source String, target String) Result<void, String> {
+    const directory = ParentOf(target)
+    const made = gofiles.CreateTemporary(
+        directory,
+        "." + sysfiles.Base(target) + ".link-"
+    ) else reason {
+        return .Err(reason)
+    }
+    linux.CloseDescriptor(made.Descriptor)
+    linux.RemovePath(made.Path) else error {
+        return .Err(gofiles.PathFailure("remove", made.Path, error))
+    }
+    linux.HardLink(source, made.Path) else error {
+        return .Err(pairFailure("link", source, made.Path, error))
+    }
+    renamePath(made.Path, target) else reason {
+        forget(made.Path)
+        return .Err(reason)
+    }
+    // A rename between two names of one file leaves both in place.
+    forget(made.Path)
+    SyncDirectory(directory)
+}
+
+fn sameContent(left String, right String) bool {
+    const first = fileSize(left)
+    const second = fileSize(right)
+    match first {
+        Some(size): match second {
+            Some(other): {
+                if size != other return false
+            }
+            None: {
+                return false
+            }
+        }
+        None: {
+            return false
+        }
+    }
+    const one = HashFile(left) else {
+        return false
+    }
+    const two = HashFile(right) else {
+        return false
+    }
+    one == two
+}
+
+fn checkpointRefused(number i32) bool {
+    match number {
+        // ENOTTY, EINVAL and EOPNOTSUPP: this is not f2fs.
+        25 | 22 | 95: false
+        // EPERM and EACCES: a program without the rights asks.
+        1 | 13: false
+        _: true
+    }
+}
+
+fn checkpoint(path String) Result<void, String> {
+    const directory = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    match directory.ControlValue(62727, 0) {
+        Ok(_): .Ok
+        Err(error): {
+            const number = linux.ErrorNumber(error)
+            if checkpointRefused(number) return .Err(linux.ErrorText(number))
+            .Ok
+        }
+    }
+}
+
+// Makes every rename and write under a directory durable before the boot
+// loader is pointed at it. f2fs keeps a renamed entry in its node log until
+// the next checkpoint, and a read-only mount at early boot does not replay
+// that log, so the slot would be missing on the very next boot. The
+// checkpoint exists on f2fs only; elsewhere the syncs are enough.
+fn commitDirectory(path String) Result<void, String> {
+    SyncDirectory(path) else reason {
+        return .Err(reason)
+    }
+    checkpoint(path)
+}

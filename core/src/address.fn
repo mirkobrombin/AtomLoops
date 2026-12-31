@@ -1,0 +1,122 @@
+package atomcore
+
+import std.text
+import texts
+
+// The parts of a web address that a request needs.
+struct webAddress {
+    secure bool
+    host String
+    port String
+    // The path with its query, never empty.
+    target String
+
+    // Returns the host with its port, as a dialer takes it.
+    fn place(self) String {
+        if text.Contains(self.host, ":") return f"[${self.host}]:${self.port}"
+        f"${self.host}:${self.port}"
+    }
+
+    // Returns the host as the Host line of a request names it.
+    fn hostLine(self) String {
+        const usual = "443" if self.secure else "80"
+        if self.port != usual return self.place()
+        if text.Contains(self.host, ":") return f"[${self.host}]"
+        text.Copy(self.host)
+    }
+
+    fn scheme(self) String {
+        "https" if self.secure else "http"
+    }
+
+    fn url(self) String {
+        f"${self.scheme()}://${self.hostLine()}${self.target}"
+    }
+}
+
+struct hostPort {
+    host String
+    port String
+}
+
+fn eitherOf(value String, usual String) String {
+    if value == "" return text.Copy(usual)
+    text.Copy(value)
+}
+
+fn splitPlace(place String, usual String) hostPort {
+    const start = texts.Cut(place, "]")
+    if text.StartsWith(place, "[") && start.Found {
+        const host = texts.Slice(start.Before, 1, text.ByteLen(start.Before))
+        const after = texts.Cut(start.After, ":")
+        return hostPort { host = host port = eitherOf(after.After, usual) }
+    }
+    const halves = texts.Cut(place, ":")
+    hostPort {
+        host = text.Copy(halves.Before)
+        port = eitherOf(halves.After, usual)
+    }
+}
+
+fn cleanTarget(value String) String {
+    const cut = texts.Cut(value, "#")
+    const spaced = text.Replace(cut.Before, " ", "%20")
+    if text.StartsWith(spaced, "/") return spaced
+    "/" + spaced
+}
+
+fn firstOf(value String, marks String) u64 {
+    const size = text.ByteLen(value)
+    for index in 0..size {
+        const code = texts.ByteAt(value, index)
+        for mark in 0..text.ByteLen(marks) {
+            if texts.ByteAt(marks, mark) == code return index
+        }
+    }
+    size
+}
+
+fn parseAddress(url String) Result<webAddress, String> {
+    const halves = texts.Cut(url, "://")
+    const scheme = texts.Lower(halves.Before)
+    if !halves.Found || (scheme != "http" && scheme != "https") {
+        const shown = scheme if halves.Found else ""
+        return .Err("unsupported protocol scheme " + texts.Quoted(shown))
+    }
+    const secure = scheme == "https"
+    const end = firstOf(halves.After, "/?#")
+    const whole = text.ByteLen(halves.After)
+    const place = texts.Slice(halves.After, 0, end)
+    const user = texts.Cut(place, "@")
+    const server = if user.Found { text.Copy(user.After) } else { place }
+    const split = splitPlace(server, "443" if secure else "80")
+    if split.host == "" return .Err("no Host in request URL")
+    const hostPort { host port } = split
+    .Ok(webAddress {
+        secure
+        host
+        port
+        target = cleanTarget(texts.Slice(halves.After, end, whole))
+    })
+}
+
+// Resolves where a redirect leads, from the address that answered it.
+fn redirectTarget(from webAddress, location String) String {
+    const scheme = texts.Cut(location, "://")
+    if scheme.Found && firstOf(scheme.Before, "/?#") ==
+        text.ByteLen(scheme.Before) {
+        return text.Copy(location)
+    }
+    if text.StartsWith(location, "//") {
+        return f"${from.scheme()}:${location}"
+    }
+    const base = f"${from.scheme()}://${from.hostLine()}"
+    if text.StartsWith(location, "/") return base + location
+    const old = texts.Cut(from.target, "?")
+    const path = text.Copy(old.Before)
+    if text.StartsWith(location, "?") return base + path + location
+    const query = texts.Cut(location, "?")
+    const joined = JoinPath(ParentOf(path), query.Before)
+    if !query.Found return base + joined
+    base + joined + "?" + query.After
+}

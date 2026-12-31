@@ -1,0 +1,173 @@
+package main
+
+import atomcore
+import gojson
+import std.bytes
+import std.text
+import texts
+
+const defaultLoaderRoot = "/etc/atom-fw-root.pub"
+
+fn loaderUsage() i32 {
+    atomcore.Note("usage: atomd loader status|update|repair [flags]")
+    2
+}
+
+fn loaderCommand(name String) atomcore.CommandLine {
+    var command = commandNamed(name)
+    command.Text("esp-dir", defaultESP, "ESP atom dir")
+    command.Text(
+        "pubkey",
+        defaultLoaderRoot,
+        "root public key file (32 raw bytes)"
+    )
+    command
+}
+
+fn readFor(
+    name String,
+    before String,
+    path String
+) Option<own bytes.Bytes> {
+    const data = atomcore.ReadFile(path) else reason {
+        atomcore.Note(f"atomd ${name}: ${before}${reason}")
+        return .None
+    }
+    .Some(data)
+}
+
+fn errandOf(
+    command atomcore.CommandLine,
+    machine atomcore.Machine,
+    root bytes.Bytes
+) atomcore.Errand {
+    atomcore.NewErrand(
+        machine,
+        command.Flags.Text("wal"),
+        atomcore.StageDirs {
+        Rootfs = ""
+        ESP = command.Flags.Text("esp-dir")
+        Firmware = ""
+    },
+        command.Flags.Text("manifest"),
+        root,
+        atomcore.UnixNow()
+    )
+}
+
+fn loaderStatus(command atomcore.CommandLine) i32 {
+    const dirs = slotsOf(command)
+    var writer = gojson.NewWriter()
+    writer.Open()
+    atomcore.ReadLoaderStatus(atomcore.ThisMachine(), dirs).Write(&writer)
+    writer.Close()
+    const shown = writer.Indented("", "  ") else ""
+    atomcore.Say(shown)
+    0
+}
+
+fn loaderUpdate(command atomcore.CommandLine) i32 {
+    if command.Flags.Text("manifest") == "" {
+        atomcore.Note("atomd loader update: --manifest URL required")
+        return 2
+    }
+    const root = readFor(
+        "loader update",
+        "read pubkey: ",
+        command.Flags.Text("pubkey")
+    ) else {
+        return 1
+    }
+    const machine = atomcore.ThisMachine()
+    var stager = atomcore.NewStager(machine)
+    var watch = atomcore.Unwatched { Idle = true }
+    report(stager.StageLoader(
+            errandOf(command, machine, root),
+            command.Flags.On("retry"),
+            &watch
+        ))
+}
+
+fn loaderRepair(command atomcore.CommandLine) i32 {
+    const name = "loader repair"
+    const image = command.Flags.Text("image")
+    if image == "" {
+        atomcore.Note("atomd loader repair: --image required")
+        return 2
+    }
+    var signaturePath = command.Flags.Text("sig")
+    if signaturePath == "" {
+        signaturePath = image + ".sig"
+    }
+    const pubkey = command.Flags.Text("pubkey")
+    const root = readFor(name, "read pubkey: ", pubkey) else {
+        return 1
+    }
+    const data = readFor(name, "", image) else {
+        return 1
+    }
+    const signature = readFor(name, "", signaturePath) else {
+        return 1
+    }
+    report(atomcore.RepairLoader(
+            atomcore.ThisMachine(),
+            slotsOf(command),
+            data,
+            signature,
+            root,
+            atomcore.UnixNow()
+        ))
+}
+
+fn runLoader(arguments texts.List) i32 {
+    if arguments.Len() == 0 return loaderUsage()
+    const kind = text.Copy(arguments.At(0))
+    var command = loaderCommand("loader " + kind)
+    command.Text("manifest", "", "signed manifest URL (update)")
+    command.Switch(
+        "retry",
+        "stage a loader version that failed before (update)"
+    )
+    command.Text("image", "", "signed loader image (repair)")
+    command.Text(
+        "sig",
+        "",
+        "detached signature of the image (repair, default IMAGE.sig)"
+    )
+    if const status = command.Read(wordsAfter(arguments)) return status
+    match kind {
+        "status": loaderStatus(command)
+        "update": loaderUpdate(command)
+        "repair": loaderRepair(command)
+        _: {
+            const quoted = texts.Quoted(kind)
+            atomcore.Note("atomd loader: unknown subcommand " + quoted)
+            2
+        }
+    }
+}
+
+fn runRecovery(arguments texts.List) i32 {
+    if arguments.Len() == 0 || arguments.At(0) != "update" {
+        atomcore.Note("usage: atomd recovery update --manifest URL [flags]")
+        return 2
+    }
+    var command = loaderCommand("recovery update")
+    command.Text("manifest", "", "signed manifest URL")
+    if const status = command.Read(wordsAfter(arguments)) return status
+    if command.Flags.Text("manifest") == "" {
+        atomcore.Note("atomd recovery update: --manifest URL required")
+        return 2
+    }
+    const root = readFor(
+        "recovery update",
+        "read pubkey: ",
+        command.Flags.Text("pubkey")
+    ) else {
+        return 1
+    }
+    const machine = atomcore.ThisMachine()
+    var stager = atomcore.NewStager(machine)
+    var watch = atomcore.Unwatched { Idle = true }
+    report(stager.StageRecovery(errandOf(command, machine, root), &watch))
+}

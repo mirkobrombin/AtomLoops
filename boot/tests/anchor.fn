@@ -1,0 +1,67 @@
+package bootkit
+
+import std.format
+import std.fs
+
+fn anchorVerdict(name String) String {
+    const base = "tests/testdata/anchor/" + name
+    const root = fs.ReadBytesSync(base + "/root.pub", 64) else {
+        return "no root key"
+    }
+    const chosen = ChooseAnchorRoot(
+        base + "/rootfs/deployment.json",
+        base + "/rootfs",
+        base + "/esp",
+        root,
+        1795996800
+    )
+    match chosen {
+        Ok(choice): {
+            choice.Version + " " + choice.RootHash + " trial=" + format.Bool(
+                choice.Trial
+            )
+        }
+        Err(reason): reason
+    }
+}
+
+fn otherHash() String {
+    "2222222222222222222222222222222222222222222222222222222222222222"
+}
+
+test "an anchor boot starts the installed release or the one on trial" {
+    expect(anchorVerdict("stable") == "v400 " + goodHash() + " trial=false")
+    expect(anchorVerdict("trial") == "v401 " + otherHash() + " trial=true")
+    expect(anchorVerdict("spent") == "v400 " + goodHash() + " trial=false")
+}
+
+test "an anchor boot refuses a release it cannot vouch for" {
+    expect(
+        anchorVerdict("no-hash") ==
+        "anchor boot: release v400 carries no rootfs verity hash"
+    )
+    expect(
+        anchorVerdict("empty") == "anchor boot: no installed release recorded"
+    )
+    expect(
+        anchorVerdict("renamed") == "kept manifest is v400, the slots run v399"
+    )
+    const missing = "no signed copy of release v400 is kept here: open " +
+        "tests/testdata/anchor/no-release/rootfs/release/v400/manifest.json: " +
+        "no such file or directory"
+    expect(anchorVerdict("no-release") == missing)
+}
+
+test "a boot state reads back as it is written" {
+    const state = BootState { Target = "next" Trial = true Attempts = 2 }
+    expect(RenderBootState(state) == "target=next\ntrial=1\nattempts=2\n")
+    const read = ReadBootState("tests/testdata/anchor/trial/esp/boot-state")
+    match read {
+        None: fail("no boot state")
+        Some(found): {
+            expect(found.Target == "next")
+            expect(found.Trial)
+            expect(found.Attempts == 2)
+        }
+    }
+}

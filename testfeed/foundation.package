@@ -1,0 +1,10 @@
+format foundation.package/v1
+name testfeed
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+dependency gofiles ^0.1.3 registry foundation
+dependency linux ^0.2.21 registry foundation
+dependency texts ^0.1.15 registry foundation

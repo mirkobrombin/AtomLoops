@@ -1,0 +1,313 @@
+package loader
+
+const versionMark String = "4"
+
+// Runs the loader, which never gives control back to the firmware.
+//
+// SAFETY: both addresses are the ones the firmware gives to its programs.
+fn Start(image *void, table *void, arm bool) void {
+    var m = machineOf(image, table, arm)
+    m.trace = takePages(m, 8192).data
+    note(&m, "Atom Loops loader\r\n")
+    const root = openRoot(m)
+    if isNull(root) {
+        show(m, "no ESP volume\r\n")
+        stay(m)
+        return
+    }
+    exportPartition(m)
+    paintSurface(m, root)
+    const counter = counterOf(m, logCounter) else 0
+    const logging = openJournal(&m, root, counter)
+    note(&m, "sealed log: ring found\r\n" if logging else "no sealed log\r\n")
+    const key = signingKey(m, root)
+    if isNull(deviceOf(m)) {
+        startCandidate(&m, root, key)
+        return
+    }
+    const timer = startTimer(m, 2000)
+    m.ready = prepare(m, root, expectedSlot(m, root), key)
+    if keyPressed(&m, timer) {
+        startChosen(&m, root, key)
+        return
+    }
+    startSelected(&m, root, key)
+}
+
+// Says that a slot started, in place of a kernel, so that the loader can be
+// tried without one.
+//
+// SAFETY: both addresses are the ones the firmware gives to its programs.
+fn RunStage(image *void, table *void, arm bool) void {
+    const m = machineOf(image, table, arm)
+    show(m, "stage2 started\r\n")
+    stay(m)
+}
+
+fn machineOf(image *void, table *void, arm bool) machine {
+    // SAFETY: the firmware keeps its tables alive while the loader runs.
+    unsafe {
+        const system = pointerCast<*systemTable>(table)
+        return machine {
+            image = image
+            system = system
+            boot = pointerCast<*bootServices>((*system).boot)
+            arm = arm
+            verbose = false
+            trace = emptyRegion()
+            traced = 0
+            fault = ""
+            ready = nothingPrepared()
+            log = emptyJournal()
+        }
+    }
+}
+
+// Runs a loader on trial: the one in place started it from memory, and
+// expects it to say that it ran.
+fn startCandidate(&m machine, root *file, key [32]u8) void {
+    var content [16]u8 = [0; 16]
+    const text = regionOf(&content)
+    var end = putText(text, 0, "version=")
+    end = putText(text, putText(text, end, versionMark), "\n")
+    writeFile(root, "loader-ran", part(text, 0, end))
+    record(&m, bootStartEvent, 3, 2, 4, 0)
+    discard startFrom(&m, root, activeSlot, key)
+    halt(&m)
+}
+
+// Starts the slot a person picks. It may not exist, as after a fresh install,
+// so the active one follows.
+fn startChosen(&m machine, root *file, key [32]u8) void {
+    centerCursor(m)
+    const slot = choose(m)
+    record(&m, bootStartEvent, 3, 2, 3, 0)
+    record(&m, chooserEvent, 1, u64.From(slot))
+    startSlot(&m, root, slot, key)
+    if slot != activeSlot {
+        show(m, "picked slot unavailable, falling back to active\r\n")
+        record(&m, fallbackEvent, 1, 1)
+        startSlot(&m, root, activeSlot, key)
+    }
+    halt(&m)
+}
+
+// Starts what the running system asked for.
+fn startSelected(&m machine, root *file, key [32]u8) void {
+    const consent = readFile(m, root, "state\\unlock-armed", "")
+    const armed = unlockArmed(consent.data)
+    release(m, consent)
+    const content = readFile(m, root, "boot-state", "")
+    const state = parseBootState(content.data)
+    release(m, content)
+    if armed {
+        note(&m, "unlock armed\r\n")
+        record(&m, unlockArmedEvent, 0)
+    }
+    if armed || state.recovery {
+        note(&m, "recovery requested\r\n")
+        record(&m, bootStartEvent, 3, 2, 2, 0)
+        record(&m, recoveryEvent, 1, 1 if armed else 0)
+        startSlot(&m, root, recoverySlot, key)
+        halt(&m)
+        return
+    }
+    const asked = state.trial && state.next
+    if asked && state.attempts > 0 {
+        const left = state.attempts - 1
+        writeTrial(root, left)
+        record(&m, bootStartEvent, 3, 2, 0, left)
+        record(&m, trialEvent, 1, left)
+        discard startFrom(&m, root, nextSlot, key)
+        halt(&m)
+        return
+    }
+    record(&m, bootStartEvent, 3, 2, 1, 0)
+    if asked {
+        record(&m, fallbackEvent, 1, 2)
+    }
+    discard startFrom(&m, root, activeSlot, key)
+    halt(&m)
+}
+
+// Tries the slots in order down to recovery, which learns why it runs.
+fn startFrom(&m machine, root *file, first usize, key [32]u8) bool {
+    var slot = first
+    while slot <= recoverySlot {
+        if slot == recoverySlot && m.fault != "" {
+            writeReason(root, m.fault)
+        }
+        startSlot(&m, root, slot, key)
+        slot += 1
+    }
+    false
+}
+
+fn writeReason(root *file, cause String) void {
+    var content [160]u8 = [0; 160]
+    const line = regionOf(&content)
+    const end = putText(line, putText(line, 0, "loader: "), cause)
+    removeFile(root, "state\\recovery-reason")
+    const size = putText(line, end, "\n")
+    writeFile(root, "state\\recovery-reason", part(line, 0, size))
+}
+
+fn halt(&m machine) void {
+    record(&m, haltedEvent, 0)
+    commit(&m)
+    show(m, "boot HALTED (no valid slot)\r\n")
+    stay(m)
+}
+
+// Keeps the message on the screen until the machine is turned off.
+fn stay(m machine) void {
+    while true {
+        pause(m, 1000000)
+    }
+}
+
+// An image read and checked ahead of its start.
+struct prepared {
+    slot usize
+    image loaded
+    state u64
+}
+
+const imageGood u64 = 0
+const imageMissing u64 = 1
+const signatureMissing u64 = 2
+const signatureBad u64 = 3
+const notPrepared u64 = 4
+
+fn nothingPrepared() prepared {
+    prepared { slot = 0 image = nothingLoaded() state = notPrepared }
+}
+
+// Tells which slot starts when nobody presses a key. The wait for that key
+// is long enough to read and check its image.
+fn expectedSlot(m machine, root *file) usize {
+    const content = readFile(m, root, "boot-state", "")
+    const state = parseBootState(content.data)
+    release(m, content)
+    if state.recovery return recoverySlot
+    if state.trial && state.next && state.attempts > 0 return nextSlot
+    activeSlot
+}
+
+// Reads the image of a slot and checks its signature. The bytes stay in
+// memory, so what starts is what was checked.
+fn prepare(
+    m machine,
+    root *file,
+    slot usize,
+    key [32]u8
+) prepared {
+    const names = endingsOf(m, root, slot)
+    const image = readFile(m, root, slotName(slot), names.image)
+    if image.data.size == 0 {
+        return prepared { slot = slot image = image state = imageMissing }
+    }
+    const signature = readFile(m, root, slotName(slot), names.signature)
+    var state = signatureMissing
+    if signature.pages > 0 {
+        var trusted = key
+        const checked = regionOf(&trusted)
+        const valid = verified(image.data, signature.data, checked)
+        state = imageGood if valid else signatureBad
+    }
+    release(m, signature)
+    prepared { slot = slot image = image state = state }
+}
+
+// Hands over what was prepared for this slot, or prepares it now.
+fn takePrepared(
+    &m machine,
+    root *file,
+    slot usize,
+    key [32]u8
+) prepared {
+    const ready = m.ready
+    m.ready = nothingPrepared()
+    if ready.state != notPrepared && ready.slot == slot return ready
+    release(m, ready.image)
+    prepare(m, root, slot, key)
+}
+
+// Starts a slot once its signature and version are accepted. It returns only
+// when that did not work, and keeps the first reason.
+fn startSlot(&m machine, root *file, slot usize, key [32]u8) void {
+    note(&m, "trying slot: ")
+    note(&m, slotName(slot))
+    note(&m, "\r\n")
+    record(&m, slotChosenEvent, 1, u64.From(slot))
+    const ready = takePrepared(&m, root, slot, key)
+    const cause = startImage(&m, ready)
+    release(m, ready.image)
+    note(&m, cause)
+    note(&m, "\r\n")
+    if m.fault == "" {
+        m.fault = cause
+    }
+}
+
+fn startImage(&m machine, ready prepared) String {
+    const number = u64.From(ready.slot)
+    if ready.state == imageMissing {
+        record(&m, slotMissingEvent, 2, number, 0)
+        return "the system kernel is missing"
+    }
+    if ready.state == signatureMissing {
+        record(&m, slotMissingEvent, 2, number, 1)
+        return "the system kernel signature is missing"
+    }
+    if ready.state != imageGood {
+        record(&m, signatureBadEvent, 1, number)
+        return "the system kernel has an invalid signature"
+    }
+    note(&m, "signature OK\r\n")
+    if tooOld(&m, ready.image.data, number) {
+        return "the system kernel is older than this device allows"
+    }
+    run(&m, ready.image.data, number)
+}
+
+// Reports whether a signed image is older than the counter of the TPM allows.
+// An image without a version, or a machine without a TPM, is let through.
+fn tooOld(&m machine, image region, number u64) bool {
+    const version = imageVersion(image) else {
+        return false
+    }
+    const floor = counterOf(m, versionCounter) else {
+        return false
+    }
+    if version >= floor return false
+    record(&m, rollbackRefusedEvent, 3, number, version, floor)
+    true
+}
+
+fn run(&m machine, image region, number u64) String {
+    var handle = noHandle()
+    // SAFETY: the firmware copies the checked image during the call.
+    unsafe {
+        const load = (*m.boot).loadImage
+        const source = pointerCast<*void>(image.base)
+        const none = null<*void>()
+        const place = addressOf(handle)
+        if !success(load(0, m.image, none, source, image.size, place)) {
+            record(&m, chainloadFailedEvent, 2, number, 0)
+            return "the system kernel could not be loaded"
+        }
+    }
+    const measured = measure(m, image)
+    note(&m, "TPM: measured\r\n" if measured else "TPM: absent\r\n")
+    record(&m, measuredEvent, 1, 1 if measured else 0)
+    record(&m, chainloadEvent, 1, number)
+    commit(&m)
+    // SAFETY: the handle came from the call above.
+    unsafe {
+        const start = (*m.boot).startImage
+        discard start(handle, null<*usize>(), null<*void>())
+    }
+    record(&m, chainloadFailedEvent, 2, number, 1)
+    "the system kernel could not be started"
+}

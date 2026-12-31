@@ -1,0 +1,141 @@
+package main
+
+import atomcore
+import linux
+import std.bytes
+import std.format
+import std.text
+
+// The end of a job at the job's side. The job tells the service how far it
+// is and what came out; the service tells it to stop.
+struct jobLink implements atomcore.Watch {
+    descriptor i32
+    until i64
+    percent i64
+    cancelled bool
+
+    // Tells the service about every new percent.
+    fn Progress(&self, done i64, total i64) void {
+        if total <= 0 return
+        const percent = done * 100 / total
+        if percent == self.percent return
+        self.percent = percent
+        self.tell("p " + format.I64(percent))
+    }
+
+    // Reports whether the job was cancelled or took too long.
+    fn Stopped(&self) bool {
+        if self.cancelled return true
+        self.cancelled = asksToStop(self.descriptor)
+        self.cancelled || atomcore.Clock() > self.until
+    }
+
+    // Bounds what comes next, in milliseconds.
+    fn within(&self, milliseconds i64) void {
+        self.until = atomcore.Clock() + milliseconds
+    }
+
+    fn tell(self, line String) void {
+        var left = bytes.FromText(line + "\n")
+        while atomcore.LengthOf(left) > 0 {
+            const count = linux.WriteSome(self.descriptor, left) else error {
+                // Nobody listens any more unless it is only busy.
+                if !linux.NothingYet(error) return
+                linux.Pause(5)
+                continue
+            }
+            const rest = left.Slice(count, atomcore.LengthOf(left)) else {
+                return
+            }
+            left = rest
+        }
+    }
+}
+
+fn asksToStop(descriptor i32) bool {
+    match linux.ReadSome(descriptor, 16) {
+        // A byte asks to stop, and so does a service that went away.
+        Ok(_): true
+        Err(error): !linux.NothingYet(error)
+    }
+}
+
+// What a job is about.
+enum jobKind {
+    // Looks at the feed.
+    Check
+    // Downloads and installs the offered release.
+    Download
+    // Lists the optional firmware.
+    FirmwareList
+    // Chooses an optional firmware and installs it.
+    FirmwareAdd
+    // Drops an optional firmware.
+    FirmwareRemove
+    // Installs the boot loader of the release.
+    Loader
+    // Installs a boot loader and a recovery system that are due.
+    Upkeep
+    // Changes to the installed release without a restart.
+    ApplyLive
+}
+
+// Everything a job needs. It goes to another thread, so nothing in it is
+// shared.
+struct jobRequest {
+    kind jobKind
+    chosen settings
+    status updateStatus
+    name String
+    retry bool
+    neighbours bool
+    descriptor i32
+}
+
+// Reads the lines of a job at the service's side.
+struct jobLines {
+    descriptor i32
+    waiting String
+    ended bool
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    fn hear(&self) void {
+        const came = linux.ReadSome(self.descriptor, 65_536) else error {
+            if !linux.NothingYet(error) {
+                self.ended = true
+            }
+            return
+        }
+        if atomcore.LengthOf(came) == 0 {
+            self.ended = true
+            return
+        }
+        // What a job says is always text.
+        const words = came.Text() else ""
+        self.waiting += words
+    }
+
+    fn stop(self) void {
+        match linux.WriteSome(self.descriptor, bytes.FromText("s")) {
+            Ok(_): {}
+            // A job that ended needs no telling.
+            Err(_): {}
+        }
+    }
+}
+
+fn linkFor(descriptor i32) jobLink {
+    jobLink {
+        descriptor
+        until = atomcore.Clock() + 60_000
+        percent = -1
+        cancelled = false
+    }
+}
+
+fn startsLine(line String, kind String) bool {
+    text.StartsWith(line, kind + " ")
+}

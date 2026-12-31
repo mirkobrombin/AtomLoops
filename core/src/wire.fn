@@ -1,0 +1,430 @@
+package atomcore
+
+import linux
+import std.text
+import texts
+
+extern c fn lookupNative(
+    host *u8,
+    port *u8,
+    hints *u8,
+    found *u8
+) i32 as getaddrinfo
+
+extern c fn lookupFree(found *u8) void as freeaddrinfo
+
+extern c fn lookupWords(code i32) *u8 as gai_strerror
+
+extern c fn numericNative(
+    address *u8,
+    size u32,
+    host *u8,
+    hostSize u32,
+    port *u8,
+    portSize u32,
+    flags i32
+) i32 as getnameinfo
+
+// Follows a transfer, and may end it.
+contract Watch {
+    // Hears how many bytes came so far, of how many; the total is -1 while
+    // it is not known.
+    fn Progress(&self, done i64, total i64) void
+
+    // Reports whether to give the transfer up.
+    fn Stopped(&self) bool
+}
+
+// Lets a transfer run without following it.
+struct Unwatched implements Watch {
+    // Never read: a struct needs a field.
+    Idle bool
+
+    // Forgets how far the transfer is.
+    fn Progress(&self, done i64, total i64) void {
+        discard done
+        discard total
+    }
+
+    // Never asks the transfer to stop.
+    fn Stopped(&self) bool {
+        false
+    }
+}
+
+const bufferSize usize = 262_144
+
+// Gives the words for a transfer that was given up.
+const stoppedWords = "context canceled"
+
+// Returns the milliseconds of a clock that never goes back.
+fn Clock() i64 {
+    milliseconds()
+}
+
+fn milliseconds() i64 {
+    const now = i64.From(linux.MonotonicMicroseconds() / 1000) else 0
+    now
+}
+
+// A connection to a server, and what it sent but nobody took yet.
+struct wire {
+    descriptor i32
+    session own tlsSession
+    memory own nativeMemory
+    start usize
+    end usize
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    fn waiting(self) usize {
+        self.end - self.start
+    }
+
+    // Drops bytes from the front of what is waiting.
+    fn take(&self, count usize) void {
+        self.start += count
+        if self.start >= self.end {
+            self.start = 0
+            self.end = 0
+        }
+    }
+
+    // Asks once for more bytes. Returns how many came, 0 at the end of the
+    // data, or -1 when none came in time.
+    fn receive(&self) Result<i64, String> {
+        const place = self.memory.at(self.end)
+        const room = self.memory.size - self.end
+        if self.session.live() return self.session.receive(place, room)
+        var answer isize = 0
+        // SAFETY: the kernel writes at most `room` bytes at `place`.
+        unsafe {
+            answer = syscall("read", self.descriptor, place, room)
+        }
+        if answer >= 0 return .Ok(i64.From(answer))
+        const code = kernelError(answer)
+        if code == 11 || code == 4 return .Ok(-1)
+        .Err("read: " + linux.ErrorText(code))
+    }
+
+    // Waits for more bytes until a moment. Returns false at the end of the
+    // data.
+    fn fill(
+        &self,
+        deadline i64,
+        &watch Watch
+    ) Result<bool, String> {
+        if self.end == self.memory.size {
+            return .Err("the server sent too much at once")
+        }
+        while true {
+            const count = self.receive()?
+            if count == 0 return .Ok(false)
+            if count > 0 {
+                const more = usize.From(count) else 0
+                self.end += more
+                return .Ok(true)
+            }
+            if watch.Stopped() return .Err(stoppedWords)
+            if milliseconds() > deadline {
+                return .Err("no data arrived in time")
+            }
+        }
+        .Ok(false)
+    }
+
+    // Sends a whole request.
+    fn send(&self, words String) Result<void, String> {
+        const data = nativeText(words)
+        const size = len(words)
+        if self.session.live() return self.session.send(data.address, size)
+        var done usize = 0
+        while done < size {
+            var answer isize = 0
+            const place = data.at(done)
+            // SAFETY: the kernel reads what is left of the request.
+            unsafe {
+                answer = syscall("write", self.descriptor, place, size - done)
+            }
+            if answer <= 0 {
+                const code = kernelError(answer)
+                if code == 4 continue
+                return .Err("write: " + linux.ErrorText(code))
+            }
+            const put = usize.From(answer) else 0
+            done += put
+        }
+        .Ok
+    }
+
+    // Writes bytes from the front of what is waiting to a file.
+    fn store(&self, file i32, count usize) Result<void, String> {
+        within(count <= self.waiting())
+        var left = count
+        while left > 0 {
+            var answer isize = 0
+            const place = self.memory.at(self.start)
+            // SAFETY: the bytes from `start` lie inside the memory.
+            unsafe {
+                answer = syscall("write", file, place, left)
+            }
+            if answer <= 0 {
+                const code = kernelError(answer)
+                if code == 4 continue
+                return .Err("write: " + linux.ErrorText(code))
+            }
+            const put = usize.From(answer) else 0
+            left -= put
+            self.take(put)
+        }
+        .Ok
+    }
+
+    // Takes one line, without its end.
+    fn line(&self, deadline i64, &watch Watch) Result<String, String> {
+        var looked = self.start
+        while true {
+            while looked < self.end {
+                if self.memory.byte(looked) == 10 {
+                    return .Ok(self.lineUpTo(looked))
+                }
+                looked += 1
+            }
+            const more = self.fill(deadline, &watch)?
+            if !more return .Err("unexpected EOF")
+        }
+        .Err("unexpected EOF")
+    }
+
+    fn lineUpTo(&self, stop usize) String {
+        var end = stop
+        if end > self.start && self.memory.byte(end - 1) == 13 {
+            end -= 1
+        }
+        const content = self.memory.copied(self.start, end - self.start)
+        self.take(stop + 1 - self.start)
+        texts.Lossy(content)
+    }
+}
+
+// Lists the numeric addresses of a host, as `address:port`.
+fn numericPlaces(host String, port String) Result<texts.List, String> {
+    const name = nativeText(host)
+    const number = nativeText(port)
+    const hints = memoryOf(48)
+    const found = memoryOf(8)
+    var code i32 = 0
+    // SAFETY: hints is a zeroed struct addrinfo for streams, and found
+    // takes the address of the answer.
+    unsafe {
+        for index in 0..hints.size {
+            *(hints.at(index)) = 0
+        }
+        *(pointerCast<*i32>(hints.at(8))) = 1
+        *(pointerCast<*i32>(hints.at(0))) = 32
+        *(pointerCast<**u8>(found.address)) = noAddress()
+        code = lookupNative(
+            name.address,
+            number.address,
+            hints.address,
+            found.address
+        )
+    }
+    if code != 0 return .Err(f"lookup ${host}: ${lookupText(code)}")
+    var out = texts.NewList()
+    // SAFETY: the answer is a list of struct addrinfo that ends with null,
+    // freed once here.
+    unsafe {
+        const first = *(pointerCast<**u8>(found.address))
+        var entry = first
+        while entry != noAddress() {
+            const size = *(pointerCast<*u32>(entry + 16))
+            const address = *(pointerCast<**u8>(entry + 24))
+            const place = numericPlace(address, size)
+            if place != "" && !out.Contains(place) {
+                out.Append($place)
+            }
+            entry = *(pointerCast<**u8>(entry + 40))
+        }
+        lookupFree(first)
+    }
+    if out.Len() == 0 return .Err(f"lookup ${host}: no such host")
+    .Ok(out)
+}
+
+fn lookupText(code i32) String {
+    // The name does not exist, or has no address.
+    if code == -2 || code == -5 return "no such host"
+    var words = noAddress()
+    // SAFETY: the words are part of the C library.
+    unsafe {
+        words = lookupWords(code)
+    }
+    textAt(words)
+}
+
+fn numericPlace(address *u8, size u32) String {
+    const host = memoryOf(64)
+    const port = memoryOf(16)
+    var code i32 = 0
+    // SAFETY: both answers fit their memory, and the call ends them with
+    // a zero.
+    unsafe {
+        code = numericNative(
+            address,
+            size,
+            host.address,
+            64,
+            port.address,
+            16,
+            3
+        )
+    }
+    if code != 0 return ""
+    const name = textAt(host.address)
+    const number = textAt(port.address)
+    if text.Contains(name, ":") return f"[${name}]:${number}"
+    f"${name}:${number}"
+}
+
+// The attempts to reach a server that are under way at once.
+struct dialing {
+    poller own linux.Poller
+    open texts.List
+    failure String
+
+    // Starts one more attempt.
+    fn start(&self, place String) void {
+        const descriptor = linux.ConnectInternet(place) else error {
+            self.failed(linux.ErrorNumber(error))
+            return
+        }
+        const token = u64.From(descriptor) else 0
+        self.poller.Watch(descriptor, token) else {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        self.poller.WatchWritable(descriptor, token, true) else {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        self.open.Append(f"${descriptor}")
+    }
+
+    fn failed(&self, code i32) void {
+        self.failure = "connect: " + linux.ErrorText(code)
+    }
+
+    fn forget(&self, descriptor i32) void {
+        match self.poller.Forget(descriptor) {
+            Ok: {}
+            // Closing the descriptor ends the watch as well.
+            Err(_): {}
+        }
+        self.open = self.open.Without(f"${descriptor}")
+    }
+
+    // Waits for one attempt to end well, at most some milliseconds.
+    // Returns its descriptor, or -1.
+    fn wait(&self, limit i64) i32 {
+        const ready = self.poller.Wait(limit) else {
+            return -1
+        }
+        if ready.Token == 0 return -1
+        const descriptor = i32.From(ready.Token) else {
+            return -1
+        }
+        self.forget(descriptor)
+        match linux.ConnectOutcome(descriptor) {
+            Ok: descriptor
+            Err(error): {
+                self.failed(linux.ErrorNumber(error))
+                linux.CloseDescriptor(descriptor)
+                - 1
+            }
+        }
+    }
+
+    fn closeAll(&self) void {
+        for index in 0..self.open.Len() {
+            const number = partNumber(self.open.At(index)) else -1
+            const descriptor = i32.From(number) else {
+                continue
+            }
+            linux.CloseDescriptor(descriptor)
+        }
+        self.open = texts.NewList()
+    }
+}
+
+// Has reads on a socket wait, at most a tenth of a second at a time, so
+// that a transfer that is cancelled ends at once.
+fn waitOnSocket(descriptor i32) Result<void, String> {
+    const pause = memoryOf(16)
+    var answer isize = 0
+    // SAFETY: pause is a struct timeval of 100,000 microseconds.
+    unsafe {
+        *(pointerCast<*i64>(pause.at(0))) = 0
+        *(pointerCast<*i64>(pause.at(8))) = 100_000
+        answer = syscall("fcntl", descriptor, 4, 2)
+        if answer == 0 {
+            answer = syscall("setsockopt", descriptor, 1, 20, pause.address, 16)
+        }
+    }
+    if answer < 0 {
+        return .Err("socket: " + linux.ErrorText(kernelError(answer)))
+    }
+    .Ok
+}
+
+// Reaches a server. A second address is tried beside the first when that
+// one is slow, so that a broken IPv6 network costs little.
+fn dial(
+    host String,
+    port String,
+    deadline i64,
+    &watch Watch
+) Result<i32, String> {
+    const places = numericPlaces(host, port)?
+    const poller = linux.NewPoller() else error {
+        return .Err("poll: " + linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    var attempts = dialing {
+        poller
+        open = texts.NewList()
+        failure = "connect: no address answered"
+    }
+    var next = 0
+    var winner = -1
+    var due = milliseconds()
+    while winner < 0 {
+        const now = milliseconds()
+        const idle = attempts.open.Len() == 0
+        if next < places.Len() && (now >= due || idle) {
+            attempts.start(places.At(next))
+            next += 1
+            due = now + 300
+            continue
+        }
+        if idle || now > deadline || watch.Stopped() break
+        winner = attempts.wait(100)
+    }
+    attempts.closeAll()
+    if winner >= 0 return .Ok(winner)
+    if watch.Stopped() return .Err(stoppedWords)
+    .Err(f"dial tcp ${host}:${port}: ${attempts.failure}")
+}
+
+fn plainWire(descriptor i32) Result<own wire, String> {
+    const made = own wire {
+        descriptor
+        session = own tlsSession { address = noAddress() }
+        memory = memoryOf(bufferSize)
+        start = 0
+        end = 0
+    }
+    waitOnSocket(descriptor)?
+    .Ok(made)
+}

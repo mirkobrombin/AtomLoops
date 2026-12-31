@@ -1,0 +1,270 @@
+package loader
+
+// Joins sums of low and of high halves into one number modulo 2^64. Integer
+// arithmetic traps on overflow, so long sums run on halves of 32 bits.
+fn joined(low u64, high u64) u64 {
+    (((high + (low >> 32)) & 0xFFFFFFFF) << 32) | (low & 0xFFFFFFFF)
+}
+
+fn sumOfTwo(a u64, b u64) u64 {
+    joined((a & 0xFFFFFFFF) + (b & 0xFFFFFFFF), (a >> 32) + (b >> 32))
+}
+
+fn largeSigmaA(v u64) u64 {
+    ((v >> 28) | ((v & 0xFFFFFFF) << 36)) ^
+        ((v >> 34) | ((v & 0x3FFFFFFFF) << 30)) ^
+        ((v >> 39) | ((v & 0x7FFFFFFFFF) << 25))
+}
+
+fn largeSigmaE(v u64) u64 {
+    ((v >> 14) | ((v & 0x3FFF) << 50)) ^ ((v >> 18) | ((v & 0x3FFFF) << 46)) ^
+        ((v >> 41) | ((v & 0x1FFFFFFFFFF) << 23))
+}
+
+fn smallSigmaA(v u64) u64 {
+    ((v >> 1) | ((v & 1) << 63)) ^ ((v >> 8) | ((v & 0xFF) << 56)) ^ (v >> 7)
+}
+
+fn smallSigmaE(v u64) u64 {
+    ((v >> 19) | ((v & 0x7FFFF) << 45)) ^
+        ((v >> 61) | ((v & 0x1FFFFFFFFFFFFFFF) << 3)) ^ (v >> 6)
+}
+
+fn swapped(v u64) u64 {
+    ((v & 0xFF) << 56) | ((v >> 8 & 0xFF) << 48) | ((v >> 16 & 0xFF) << 40) |
+        ((v >> 24 & 0xFF) << 32) | ((v >> 32 & 0xFF) << 24) |
+        ((v >> 40 & 0xFF) << 16) | ((v >> 48 & 0xFF) << 8) | (v >> 56)
+}
+
+// Extends the message of a block by sixteen words.
+fn extend(&window [u64]) void {
+    var index usize = 0
+    while index < 16 {
+        const far = smallSigmaA(window[(index + 1) & 15])
+        const near = smallSigmaE(window[(index + 14) & 15])
+        const old = window[index]
+        const middle = window[(index + 9) & 15]
+        const low = (old & 0xFFFFFFFF) + (far & 0xFFFFFFFF) +
+            (middle & 0xFFFFFFFF) + (near & 0xFFFFFFFF)
+        const high = (old >> 32) + (far >> 32) + (middle >> 32) + (near >> 32)
+        window[index] = joined(low, high)
+        index += 1
+    }
+}
+
+// Runs SHA-512 over every whole block of the data. A kernel image goes
+// through here on every start, so eight rounds are written out: that way no
+// value moves from one name to the next.
+fn mixLong(&state [u64], data region, table [80]u64) void {
+    var window [16]u64 = [0; 16]
+    var start usize = 0
+    while start + 128 <= data.size {
+        loadBlock(&window, after(data, start))
+        var a = state[0]
+        var b = state[1]
+        var c = state[2]
+        var d = state[3]
+        var e = state[4]
+        var f = state[5]
+        var g = state[6]
+        var h = state[7]
+        var index usize = 0
+        while index < 80 {
+            const slot = index & 8
+            if index >= 16 && slot == 0 {
+                extend(&window)
+            }
+            var picked u64 = 0
+            var turned u64 = 0
+            var word u64 = 0
+            var key u64 = 0
+            var low u64 = 0
+            var high u64 = 0
+            picked = g ^ (e & (f ^ g))
+            turned = largeSigmaE(e)
+            word = window[slot + 0]
+            key = table[index + 0]
+            low = (h & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (h >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            d = joined(low + (d & 0xFFFFFFFF), high + (d >> 32))
+            picked = (a & b) | (c & (a | b))
+            turned = largeSigmaA(a)
+            h = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = f ^ (d & (e ^ f))
+            turned = largeSigmaE(d)
+            word = window[slot + 1]
+            key = table[index + 1]
+            low = (g & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (g >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            c = joined(low + (c & 0xFFFFFFFF), high + (c >> 32))
+            picked = (h & a) | (b & (h | a))
+            turned = largeSigmaA(h)
+            g = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = e ^ (c & (d ^ e))
+            turned = largeSigmaE(c)
+            word = window[slot + 2]
+            key = table[index + 2]
+            low = (f & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (f >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            b = joined(low + (b & 0xFFFFFFFF), high + (b >> 32))
+            picked = (g & h) | (a & (g | h))
+            turned = largeSigmaA(g)
+            f = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = d ^ (b & (c ^ d))
+            turned = largeSigmaE(b)
+            word = window[slot + 3]
+            key = table[index + 3]
+            low = (e & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (e >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            a = joined(low + (a & 0xFFFFFFFF), high + (a >> 32))
+            picked = (f & g) | (h & (f | g))
+            turned = largeSigmaA(f)
+            e = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = c ^ (a & (b ^ c))
+            turned = largeSigmaE(a)
+            word = window[slot + 4]
+            key = table[index + 4]
+            low = (d & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (d >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            h = joined(low + (h & 0xFFFFFFFF), high + (h >> 32))
+            picked = (e & f) | (g & (e | f))
+            turned = largeSigmaA(e)
+            d = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = b ^ (h & (a ^ b))
+            turned = largeSigmaE(h)
+            word = window[slot + 5]
+            key = table[index + 5]
+            low = (c & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (c >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            g = joined(low + (g & 0xFFFFFFFF), high + (g >> 32))
+            picked = (d & e) | (f & (d | e))
+            turned = largeSigmaA(d)
+            c = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = a ^ (g & (h ^ a))
+            turned = largeSigmaE(g)
+            word = window[slot + 6]
+            key = table[index + 6]
+            low = (b & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (b >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            f = joined(low + (f & 0xFFFFFFFF), high + (f >> 32))
+            picked = (c & d) | (e & (c | d))
+            turned = largeSigmaA(c)
+            b = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            picked = h ^ (f & (g ^ h))
+            turned = largeSigmaE(f)
+            word = window[slot + 7]
+            key = table[index + 7]
+            low = (a & 0xFFFFFFFF) + (picked & 0xFFFFFFFF) +
+                (turned & 0xFFFFFFFF) + (word & 0xFFFFFFFF) +
+                (key & 0xFFFFFFFF)
+            high = (a >> 32) + (picked >> 32) + (turned >> 32) +
+                (word >> 32) + (key >> 32)
+            e = joined(low + (e & 0xFFFFFFFF), high + (e >> 32))
+            picked = (b & c) | (d & (b | c))
+            turned = largeSigmaA(b)
+            a = joined(
+                low + (picked & 0xFFFFFFFF) + (turned & 0xFFFFFFFF),
+                high + (picked >> 32) + (turned >> 32)
+            )
+            index += 8
+        }
+        state[0] = sumOfTwo(state[0], a)
+        state[1] = sumOfTwo(state[1], b)
+        state[2] = sumOfTwo(state[2], c)
+        state[3] = sumOfTwo(state[3], d)
+        state[4] = sumOfTwo(state[4], e)
+        state[5] = sumOfTwo(state[5], f)
+        state[6] = sumOfTwo(state[6], g)
+        state[7] = sumOfTwo(state[7], h)
+        start += 128
+    }
+}
+
+fn loadBlock(&window [u64], data region) void {
+    if data.size < 128 return
+    var index usize = 0
+    while index < 16 {
+        var word u64 = 0
+        // SAFETY: the whole block was checked against the length above.
+        unsafe {
+            copyMemory(addressOf(word), data.base + index * 8, 8)
+        }
+        window[index] = swapped(word)
+        index += 1
+    }
+}
+
+// Computes SHA-512 over a head of 64 bytes followed by the data.
+fn longHash(head region, data region) [64]u8 {
+    var state = longStart()
+    const table = longConstants()
+    var opening [128]u8 = [0; 128]
+    const front = regionOf(&opening)
+    copyAt(front, 0, part(head, 0, 64))
+    copyAt(front, head.size, data)
+    const total = head.size + data.size
+    var rest = part(front, 0, total)
+    if total >= 128 {
+        mixLong(&state, front, table)
+        rest = after(data, 128 - head.size)
+        mixLong(&state, rest, table)
+        rest = after(rest, rest.size - rest.size % 128)
+    }
+    var closing [256]u8 = [0; 256]
+    const ending = regionOf(&closing)
+    copyAt(ending, 0, rest)
+    putByte(ending, rest.size, 128)
+    const size usize = 128 if rest.size < 112 else 256
+    putBig(ending, size - 8, 8, u64.From(total) * 8)
+    mixLong(&state, part(ending, 0, size), table)
+    var out [64]u8 = [0; 64]
+    const digest = regionOf(&out)
+    var word usize = 0
+    while word < 8 {
+        putBig(digest, word * 8, 8, state[word])
+        word += 1
+    }
+    out
+}

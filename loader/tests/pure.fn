@@ -1,0 +1,289 @@
+package loader
+
+fn isNumber(found Option<u64>, wanted u64) bool {
+    match found {
+        None: false
+        Some(value): value == wanted
+    }
+}
+
+fn written(&storage [u8], content String) region {
+    const all = regionOf(&storage)
+    part(all, 0, putText(all, 0, content))
+}
+
+test "boot state picks the slot and the starts left" {
+    var storage [256]u8 = [0; 256]
+    const next = parseBootState(
+        written(&storage, "target=next\r\ntrial=1\nattempts=12\n")
+    )
+    expect(next.next && next.trial && !next.recovery)
+    expect(next.attempts == 12)
+    const recovery = parseBootState(written(&storage, "target=recovery"))
+    expect(recovery.recovery && !recovery.next && !recovery.trial)
+    const odd = parseBootState(
+        written(&storage, "old_target=next\ntarget=nextone\ntrial=10\n")
+    )
+    expect(!odd.next && !odd.trial && odd.attempts == 0)
+    const empty = parseBootState(emptyRegion())
+    expect(!empty.next && !empty.recovery && !empty.trial)
+}
+
+test "a number too large stays at the largest" {
+    var storage [256]u8 = [0; 256]
+    const state = parseBootState(
+        written(&storage, "attempts=99999999999999999999999\n")
+    )
+    expect(state.attempts == 0xFFFFFFFFFFFFFFFF)
+}
+
+test "a trial is written the way it is read" {
+    var storage [64]u8 = [0; 64]
+    const all = regionOf(&storage)
+    const size = formatTrial(all, 207)
+    const line = "target=next\ntrial=1\nattempts=207\n"
+    expect(isText(part(all, 0, size), line))
+    expect(parseBootState(part(all, 0, size)).attempts == 207)
+}
+
+test "an unlock needs a consent and the person who gave it" {
+    var storage [256]u8 = [0; 256]
+    expect(unlockArmed(
+            written(&storage, "{\"armed\": true, \"owner_uid\": 1000}")
+        ))
+    expect(!unlockArmed(
+            written(&storage, "{\"armed\": true, \"owner_uid\": 999}")
+        ))
+    expect(!unlockArmed(written(&storage, "{\"armed\": true}")))
+    expect(!unlockArmed(
+            written(&storage, "{\"armed\":false,\"owner_uid\":1000}")
+        ))
+    expect(!unlockArmed(emptyRegion()))
+}
+
+test "a key in base64 is read whole or not at all" {
+    var storage [128]u8 = [0; 128]
+    const good = "I/5Q5iwMkbs8v8aFkOJY77LVf0l89MJNytSEXp7PjZQ="
+    const found = decodeKey(written(&storage, good))
+    match found {
+        None: expect(false)
+        Some(key): {
+            var decoded = key
+            var expected = rootKey()
+            expect(sameBytes(regionOf(&decoded), regionOf(&expected)))
+        }
+    }
+    const odd = "I/5Q5iwMkbs8v8aFkOJY77LVf0l89MJNytSEXp7PjZR="
+    expect(decodeKey(written(&storage, odd)).IsNone())
+    const short = "I/5Q5iwMkbs8v8aFkOJY77LVf0l89MJNytSEXp7PjQ=="
+    expect(decodeKey(written(&storage, short)).IsNone())
+    const strange = "I/5Q5iwMkbs8v8aFkOJY77LVf0l89MJNytSEXp7Pj-Q="
+    expect(decodeKey(written(&storage, strange)).IsNone())
+}
+
+test "a string of a flat object is found by its key" {
+    var storage [128]u8 = [0; 128]
+    const content = written(&storage, "{\"a\": \"one\", \"b\":\"two\"}")
+    expect(isText(stringValue(content, "\"b\""), "two"))
+    expect(stringValue(content, "\"c\"").size == 0)
+    const cut = written(&storage, "{\"a\": \"one")
+    expect(stringValue(cut, "\"a\"").size == 0)
+}
+
+// Builds the headers of an image with one section that holds a version.
+fn imageWith(&storage [u8], version String, size u64) region {
+    const image = regionOf(&storage)
+    clear(image)
+    discard putText(image, 0, "MZ")
+    putLittle(image, 60, 4, 64)
+    discard putText(image, 64, "PE")
+    putLittle(image, 70, 2, 2)
+    putLittle(image, 84, 2, 16)
+    discard putText(image, 104, ".text")
+    discard putText(image, 144, ".atomver")
+    putLittle(image, 160, 4, size)
+    putLittle(image, 164, 4, 200)
+    discard putText(image, 200, version)
+    image
+}
+
+test "the version comes from its section" {
+    var storage [256]u8 = [0; 256]
+    const found = imageVersion(imageWith(&storage, "419\n", 4)) else 0
+    expect(found == 419)
+    expect(imageVersion(imageWith(&storage, "x", 1)).IsNone())
+    expect(imageVersion(imageWith(&storage, "419", 0)).IsNone())
+    expect(imageVersion(imageWith(&storage, "419", 57)).IsNone())
+    const cut = part(imageWith(&storage, "419", 3), 0, 150)
+    expect(imageVersion(cut).IsNone())
+    expect(imageVersion(emptyRegion()).IsNone())
+}
+
+// Builds a device tree whose root has one property.
+fn treeWith(&storage [u8], compatible String) region {
+    const tree = regionOf(&storage)
+    clear(tree)
+    const size = lengthOf(compatible)
+    const end = rounded(60 + size)
+    putBig(tree, 0, 4, 0xD00DFEED)
+    putBig(tree, 4, 4, u64.From(end + 19))
+    putBig(tree, 8, 4, 40)
+    putBig(tree, 12, 4, u64.From(end + 8))
+    putBig(tree, 40, 4, 1)
+    putBig(tree, 48, 4, 3)
+    putBig(tree, 52, 4, u64.From(size))
+    discard putText(tree, 60, compatible)
+    putBig(tree, end, 4, 2)
+    putBig(tree, end + 4, 4, 9)
+    discard putText(tree, end + 8, "compatible\0")
+    part(tree, 0, end + 19)
+}
+
+test "only the boards that need them get their own kernels" {
+    var storage [256]u8 = [0; 256]
+    const orin = "nvidia,p3768-0000+p3767-0005\0nvidia,tegra234\0"
+    expect(familyOf(treeWith(&storage, orin)) == "l4t")
+    expect(familyOf(treeWith(&storage, "rockchip,rk3588\0")) == "")
+    expect(familyOf(treeWith(&storage, "nvidia,tegra210\0")) == "")
+    const whole = treeWith(&storage, "nvidia,tegra234\0")
+    expect(familyOf(part(whole, 0, whole.size - 20)) == "")
+    expect(familyOf(written(&storage, "not a device tree")) == "")
+}
+
+test "an identifier survives the way to text and back" {
+    var storage [64]u8 = [0; 64]
+    const line = "00112233-4455-6677-8899-aabbccddeeff"
+    match parseIdentifier(written(&storage, line)) {
+        None: expect(false)
+        Some(value): {
+            var identifier = value
+            const kept = regionOf(&identifier)
+            expect(little(kept, 0, 4) == 0x00112233)
+            var out [36]u8 = [0; 36]
+            formatIdentifier(regionOf(&out), kept)
+            expect(isText(regionOf(&out), line))
+        }
+    }
+    expect(parseIdentifier(written(&storage, "0011")).IsNone())
+    expect(parseIdentifier(written(&storage, "001122zz")).IsNone())
+}
+
+fn mapText() String {
+    "version=1\nring=0102030405060708090a0b0c0d0e0f10\n" +
+        "partuuid=00112233-4455-6677-8899-aabbccddeeff\n" +
+        "blocks=3\nextent=8192,4096\nextent=65536,8192\n"
+}
+
+test "the ring is found through its pieces" {
+    var storage [512]u8 = [0; 512]
+    var pieces [64]u8 = [0; 64]
+    match parseMap(written(&storage, mapText()), regionOf(&pieces)) {
+        None: expect(false)
+        Some(map): {
+            expect(map.blocks == 3 && map.count == 2)
+            expect(isNumber(blockOffset(map, 0), 8192))
+            expect(isNumber(blockOffset(map, 1), 65536))
+            expect(isNumber(blockOffset(map, 2), 69632))
+            expect(blockOffset(map, 3).IsNone())
+        }
+    }
+}
+
+fn refused(content String) bool {
+    var storage [512]u8 = [0; 512]
+    var pieces [64]u8 = [0; 64]
+    parseMap(written(&storage, content), regionOf(&pieces)).IsNone()
+}
+
+test "a map that does not add up is refused" {
+    expect(refused(""))
+    expect(refused(mapText() + "extent=1,1\n"))
+    expect(refused(mapText() + "blocks=4\n"))
+    expect(refused(mapText() + "ring=01\n"))
+    expect(refused(mapText() + "extent=9\n"))
+    expect(refused(mapText() + "extent=0,99999999999999999999\n"))
+}
+
+test "a time of the firmware becomes milliseconds" {
+    var storage [16]u8 = [0; 16]
+    const moment = regionOf(&storage)
+    putLittle(moment, 0, 2, 2027)
+    putLittle(moment, 2, 5, 0x0504030101)
+    putLittle(moment, 8, 4, 678000000)
+    putLittle(moment, 12, 2, 2047)
+    expect(millisecondsOf(moment) == 1798772645678)
+    putLittle(moment, 12, 2, 65476)
+    expect(millisecondsOf(moment) == 1798769045678)
+    putLittle(moment, 2, 1, 13)
+    expect(millisecondsOf(moment) == 0)
+}
+
+test "the counter command and its answer have the right shape" {
+    var storage [64]u8 = [0; 64]
+    const command = regionOf(&storage)
+    expect(formatCounterRead(command, versionCounter) == 35)
+    expect(big(command, 2, 4) == 35)
+    expect(big(command, 10, 4) == versionCounter)
+    expect(big(command, 18, 4) == 9)
+    expect(big(command, 31, 2) == 8)
+    clear(command)
+    putBig(command, 14, 2, 8)
+    putBig(command, 16, 8, 419)
+    expect(isNumber(counterFrom(command), 419))
+    putBig(command, 6, 4, 0x18B)
+    expect(counterFrom(command).IsNone())
+}
+
+test "numbers of the log take as few bytes as they can" {
+    var storage [16]u8 = [0; 16]
+    const target = regionOf(&storage)
+    expect(putVarint(target, 0, 127) == 1)
+    expect(putVarint(target, 0, 300) == 2)
+    expect(byteAt(target, 0) == 172 && byteAt(target, 1) == 2)
+    expect(putVarint(target, 0, 0xFFFFFFFFFFFFFFFF) == 10)
+}
+
+test "a picture that does not fit is left out" {
+    var storage [80]u8 = [0; 80]
+    const asset = regionOf(&storage)
+    putLittle(asset, 0, 4, 6)
+    putLittle(asset, 4, 4, 3)
+    var shown = screenOfSize(100, 50)
+    match placed(shown, asset, .None) {
+        None: expect(false)
+        Some(place): expect(place.left == 47 && place.top == 23)
+    }
+    expect(placed(shown, asset, .Some(48)).IsNone())
+    shown = screenOfSize(5, 50)
+    expect(placed(shown, asset, .None).IsNone())
+    shown = screenOfSize(100, 50)
+    expect(placed(shown, part(asset, 0, 79), .None).IsNone())
+}
+
+fn screenOfSize(width usize, height usize) screen {
+    var source = noHandle()
+    // SAFETY: the interface is never called here.
+    unsafe {
+        return screen {
+            source = pointerCast<*graphics>(source)
+            width = width
+            height = height
+            stride = width
+            base = 0
+            direct = false
+        }
+    }
+}
+
+test "memory is never read or written past its end" {
+    var storage [8]u8 = [9; 8]
+    const all = regionOf(&storage)
+    const half = part(all, 0, 4)
+    putByte(half, 4, 1)
+    expect(byteAt(all, 4) == 9)
+    expect(byteAt(half, 4) == 0)
+    copyAt(half, 2, all)
+    expect(byteAt(all, 4) == 9)
+    expect(part(all, 6, 99).size == 2)
+    expect(part(all, 99, 100).size == 0)
+}

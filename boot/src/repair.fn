@@ -1,0 +1,470 @@
+package bootkit
+
+import std.bytes
+import std.format
+import std.process
+import std.text
+import texts
+
+// Where the initramfs carries fsck.f2fs.
+fn F2FSChecker() String {
+    "/sbin/fsck.f2fs"
+}
+
+// What a read-only fsck.f2fs run says about a partition.
+enum CheckVerdict {
+    // The checker found nothing to fix.
+    Clean
+    // Every failure is a counter the checker can rewrite without removing
+    // data.
+    Accounting
+    // A fix could remove files or the output is not understood; only the
+    // user may decide.
+    NeedsUser
+    // The checker found no valid superblock or checkpoint to start from, so
+    // no repair can bring the partition back.
+    Unrepairable
+}
+
+// Names a verdict as rescue reports spell it.
+fn verdictName(verdict CheckVerdict) String {
+    match verdict {
+        Clean: "clean"
+        Accounting: "accounting"
+        NeedsUser: "needs-user"
+        Unrepairable: "unrepairable"
+    }
+}
+
+// Reports whether a failed check only means that the checkpoint or the
+// segment table disagrees with the tree. Fixing those rewrites counters and
+// segment types; no file, inode or directory entry is touched.
+fn accountingCheck(name String) bool {
+    name == "SIT valid block bitmap checking" ||
+        name == "valid_block_count matching with CP" ||
+        name == "valid_node_count matching with CP (de lookup)" ||
+        name == "valid_node_count matching with CP (nat lookup)" ||
+        name == "valid_inode_count matched with CP" ||
+        name == "free segment_count matched with CP" ||
+        name == "next block offset is free" || name == "other corrupted bugs"
+}
+
+// Reports whether a line is one of the segment table reports the checker
+// rebuilds from the node tree: the node or block it names is still counted,
+// so fixing it drops nothing.
+fn tableOnlyReport(line String) bool {
+    if text.Contains(line, "--> SIT bitmap is 0x0. ") return true
+    if text.Contains(line, "--> Wrong segment type [") return true
+    text.Contains(line, "--> Incorrect curseg [") &&
+        text.Contains(line, "type(SIT)")
+}
+
+fn unrepairableF2FS(output String) bool {
+    text.Contains(output, "Can't find valid checkpoint") ||
+        text.Contains(output, "Can't find a valid F2FS superblock at 0x1")
+}
+
+// What one check found.
+struct Classified {
+    // Tells what may be done.
+    Verdict CheckVerdict
+    // Lists the checks that failed.
+    Failed texts.List
+}
+
+// Returns the name of the failed check a `[FSCK] name [Fail]` line reports,
+// or nothing for any other line.
+fn failedCheck(line String) String {
+    if !text.StartsWith(line, "[FSCK] ") return ""
+    const mark = text.Find(line, "[Fail]")
+    match mark {
+        None: ""
+        Some(index): Trim(Slice(line, 7, index))
+    }
+}
+
+fn riskyLine(line String) bool {
+    const reported = text.Contains(line, "[ASSERT]") ||
+        text.Contains(line, "[FIX]")
+    reported && !tableOnlyReport(line)
+}
+
+// Reads the output and exit status of `fsck.f2fs --dry-run`.
+fn ClassifyF2FSCheck(output String, exit i32) Classified {
+    if unrepairableF2FS(output) {
+        return Classified { Verdict = .Unrepairable Failed = texts.NewList() }
+    }
+    var failed = texts.NewList()
+    var risky = false
+    var position u64 = 0
+    const size = text.ByteLen(output)
+    while position < size {
+        var end = position
+        while end < size && ByteAt(output, end) != 10 {
+            end += 1
+        }
+        const line = Slice(output, position, end)
+        position = end + 1
+        const name = failedCheck(line)
+        const beyond = name != "" && !accountingCheck(name)
+        risky = risky || riskyLine(line) || beyond
+        if name == "" continue
+        failed.Append($name)
+    }
+    Classified {
+        Verdict = verdictFor(risky, exit != 0, failed.Len() > 0)
+        Failed = failed
+    }
+}
+
+fn verdictFor(risky bool, ended bool, failed bool) CheckVerdict {
+    // The exit code has to agree with what was printed.
+    if risky || ended != failed return .NeedsUser
+    if failed return .Accounting
+    .Clean
+}
+
+// Runs a program and returns its output and exit status.
+contract Runner {
+    // Runs a program and returns what it printed.
+    fn Run(&self, program String, arguments [String]) ranProgram
+}
+
+// The record of one boot-time repair attempt on a data partition.
+struct Repair {
+    // Names the partition.
+    Device String
+    // Tells what the first check found.
+    Verdict CheckVerdict
+    // Lists the checks that failed.
+    Failed texts.List
+    // Holds what the first check printed.
+    Before String
+    // Holds what the repair printed.
+    Fix String
+    // Holds what the second check printed.
+    After String
+    // Tells whether the file system is whole again.
+    Fixed bool
+
+    // Renders the check, the fix and the recheck under a heading line. Each
+    // output keeps its first and last 16 KiB: fsck.f2fs can print a line per
+    // block, and the report has to fit on the ESP next to the boot images.
+    fn Report(self, tag String) String {
+        tag + " dev=" + self.Device + " verdict=" + verdictName(
+            self.Verdict
+        ) + " fixed=" +
+            format.Bool(
+            self.Fixed
+        ) + " failed=" + quotedList(self.Failed) + "\n--- check\n" +
+            clip(
+            self.Before
+        ) + "\n--- fix\n" + clip(self.Fix) + "\n--- recheck\n" +
+            clip(self.After) + "\n"
+    }
+}
+
+fn quotedList(names texts.List) String {
+    var out = "["
+    var index = 0
+    while index < names.Len() {
+        if index > 0 {
+            out += " "
+        }
+        out += "\"" + names.At(index) + "\""
+        index += 1
+    }
+    out + "]"
+}
+
+fn reportSection() u64 {
+    32768
+}
+
+fn clip(value String) String {
+    const size = text.ByteLen(value)
+    if size <= reportSection() return text.Copy(value)
+    const half = reportSection() / 2
+    Slice(value, 0, half) + "\n[... " + format.U64(size - reportSection()) +
+        " bytes left out ...]\n" + Slice(value, size - half, size)
+}
+
+fn isAccounting(verdict CheckVerdict) bool {
+    match verdict {
+        Accounting: true
+        _: false
+    }
+}
+
+fn isClean(verdict CheckVerdict) bool {
+    match verdict {
+        Clean: true
+        _: false
+    }
+}
+
+// Checks a device without writing and repairs it only when every failure is
+// accounting. The repair counts only when a second read-only check comes
+// back clean.
+fn RepairF2FS(device String, &runner Runner) Repair {
+    const check = [text.Copy("--dry-run"), text.Copy("-f"), text.Copy(device)]
+    const before = runner.Run(F2FSChecker(), check)
+    const first = ClassifyF2FSCheck(before.output, before.exitCode)
+    const summary = verdictName(first.Verdict) + " " + quotedList(first.Failed)
+    Logf("data check " + device + ": " + summary)
+    var repair = Repair {
+        Device = text.Copy(device)
+        Verdict = first.Verdict
+        Failed = CopyNames(first.Failed)
+        Before = text.Copy(before.output)
+        Fix = ""
+        After = ""
+        Fixed = false
+    }
+    if !isAccounting(first.Verdict) return repair
+    const fix = [text.Copy("-f"), text.Copy("-y"), text.Copy(device)]
+    const fixed = runner.Run(F2FSChecker(), fix)
+    repair.Fix = text.Copy(fixed.output)
+    const after = runner.Run(F2FSChecker(), check)
+    repair.Fixed = isClean(
+        ClassifyF2FSCheck(after.output, after.exitCode).Verdict
+    )
+    repair.After = text.Copy(after.output)
+    Logf("data repair " + device + ": fixed=" + format.Bool(repair.Fixed))
+    repair
+}
+
+// Names a verdict as reports and the recovery API spell it.
+fn VerdictName(verdict CheckVerdict) String {
+    verdictName(verdict)
+}
+
+// Checks a device without writing to it and says what the check found.
+fn CheckF2FS(device String, &runner Runner) Repair {
+    const check = [text.Copy("--dry-run"), text.Copy("-f"), text.Copy(device)]
+    const before = runner.Run(F2FSChecker(), check)
+    const first = ClassifyF2FSCheck(before.output, before.exitCode)
+    Repair {
+        Device = text.Copy(device)
+        Verdict = first.Verdict
+        Failed = CopyNames(first.Failed)
+        Before = text.Copy(before.output)
+        Fix = ""
+        After = ""
+        Fixed = false
+    }
+}
+
+// Repairs a device whatever the check found, which can remove files, and
+// checks it again. The repair counts only when that check comes back clean.
+fn ForceRepairF2FS(checked Repair, &runner Runner) Repair {
+    const device = text.Copy(checked.Device)
+    const fix = [text.Copy("-f"), text.Copy("-y"), text.Copy(device)]
+    const fixed = runner.Run(F2FSChecker(), fix)
+    const check = [text.Copy("--dry-run"), text.Copy("-f"), text.Copy(device)]
+    const after = runner.Run(F2FSChecker(), check)
+    Repair {
+        Device = device
+        Verdict = checked.Verdict
+        Failed = CopyNames(checked.Failed)
+        Before = text.Copy(checked.Before)
+        Fix = text.Copy(fixed.output)
+        After = text.Copy(after.output)
+        Fixed = isClean(ClassifyF2FSCheck(after.output, after.exitCode).Verdict)
+    }
+}
+
+task drain($reader own process.Reader) String {
+    var out = ""
+    var source = reader
+    while true {
+        const reading = spawn process.Read($source, 65536)
+        const outcome = $reading.wait()
+        const process.ReadOutcome { Reader Value } = outcome
+        const chunk = Value else {
+            return out
+        }
+        match chunk {
+            None: {
+                return out
+            }
+            Some(data): {
+                out += printable(data)
+            }
+        }
+        source = Reader
+    }
+    out
+}
+
+// Runs a program answering `n` on its standard input, which is the answer
+// to the question fsck.f2fs asks even with -y: whether to copy lost files
+// out of the partition. Reading an empty input there aborts the repair
+// halfway.
+task answerNo($command own process.Command) ranProgram {
+    const feeding = spawn feed($command, "n\n")
+    const fed = $feeding.wait()
+    fed
+}
+
+// Runs a program, writes a text to its standard input, closes it, and
+// returns the exit status with standard output followed by standard error.
+task feed($command own process.Command, $input String) ranProgram {
+    const starting = spawn process.Start($command)
+    const started = $starting.wait()
+    const child = started else {
+        return ranProgram { exitCode = -1 output = "cannot start the program" }
+    }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    const answering = spawn process.Write($Stdin, bytes.FromText(input))
+    const answered = $answering.wait()
+    const process.WriteOutcome { Writer Value } = answered
+    // Only reaching this matters, not the value.
+    discard Value
+    var stream = Writer
+    discard stream.Close()
+    const reading = spawn drain($Stdout)
+    const complaining = spawn drain($Stderr)
+    const output = $reading.wait()
+    const errors = $complaining.wait()
+    const waiting = spawn process.Wait($Waiter)
+    const ended = $waiting.wait()
+    discard Controller
+    const code = ended else {
+        return ranProgram { exitCode = -1 output = output + errors }
+    }
+    ranProgram { exitCode = code output = output + errors }
+}
+
+// The runner that executes on the running system.
+struct SystemRunner implements Runner {
+    // Runs a program and returns what it printed.
+    fn Run(&self, program String, arguments [String]) ranProgram {
+        const opened = process.Open(program, process.DefaultOptions()) else {
+            return ranProgram { exitCode = -1 output = "cannot run " + program }
+        }
+        var command = opened
+        for argument in arguments {
+            command.AddArgument(argument) else {
+                return ranProgram { exitCode = -1 output = "invalid argument" }
+            }
+        }
+        const running = spawn answerNo($command)
+        const result = $running.wait()
+        result
+    }
+}
+
+// How a program ended and what it printed.
+struct Ran {
+    // Holds the exit status, or -1 when the program could not be started.
+    ExitCode i32
+    // Holds standard output followed by standard error.
+    Output String
+}
+
+// Runs a program with a text on its standard input and waits for it.
+fn RunWithInput(program String, arguments [String], input String) Ran {
+    const opened = process.Open(program, process.DefaultOptions()) else {
+        return Ran { ExitCode = -1 Output = "" }
+    }
+    var command = opened
+    for argument in arguments {
+        command.AddArgument(argument) else {
+            return Ran { ExitCode = -1 Output = "" }
+        }
+    }
+    const running = spawn feed($command, text.Copy(input))
+    const result = $running.wait()
+    Ran { ExitCode = result.exitCode Output = text.Copy(result.output) }
+}
+
+task drainBytes($reader own process.Reader) own bytes.Bytes {
+    var builder = builderOf(1048576)
+    var source = reader
+    while true {
+        const reading = spawn process.Read($source, 65536)
+        const outcome = $reading.wait()
+        const process.ReadOutcome { Reader Value } = outcome
+        const chunk = Value else {
+            return finished(&builder)
+        }
+        match chunk {
+            None: {
+                return finished(&builder)
+            }
+            Some(data): {
+                // Output past the limit of the builder is left out.
+                discard builder.Write(data)
+            }
+        }
+        source = Reader
+    }
+    finished(&builder)
+}
+
+// What a program left on each of its streams.
+struct Captured {
+    // Holds the exit status, or -1 when the program could not be started.
+    ExitCode i32
+    // Holds standard output as the bytes the program wrote, up to 1 MiB.
+    Stdout own bytes.Bytes
+    // Holds standard error as text.
+    Stderr String
+}
+
+task collect($command own process.Command, $input String) Captured {
+    const starting = spawn process.Start($command)
+    const started = $starting.wait()
+    const child = started else {
+        return Captured {
+            ExitCode = -1
+            Stdout = bytes.FromText("")
+            Stderr = ""
+        }
+    }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    const answering = spawn process.Write($Stdin, bytes.FromText(input))
+    const answered = $answering.wait()
+    const process.WriteOutcome { Writer Value } = answered
+    // Only reaching this matters, not the value.
+    discard Value
+    var stream = Writer
+    discard stream.Close()
+    const reading = spawn drainBytes($Stdout)
+    const complaining = spawn drain($Stderr)
+    const output = $reading.wait()
+    const errors = $complaining.wait()
+    const waiting = spawn process.Wait($Waiter)
+    const ended = $waiting.wait()
+    discard Controller
+    const code = ended else {
+        return Captured { ExitCode = -1 Stdout = output Stderr = errors }
+    }
+    Captured { ExitCode = code Stdout = output Stderr = errors }
+}
+
+// Runs a program with a text on its standard input and returns its two
+// output streams apart, standard output as bytes.
+fn Capture(program String, arguments [String], input String) Captured {
+    const opened = process.Open(program, process.DefaultOptions()) else {
+        return Captured {
+            ExitCode = -1
+            Stdout = bytes.FromText("")
+            Stderr = ""
+        }
+    }
+    var command = opened
+    for argument in arguments {
+        command.AddArgument(argument) else {
+            return Captured {
+                ExitCode = -1
+                Stdout = bytes.FromText("")
+                Stderr = ""
+            }
+        }
+    }
+    const running = spawn collect($command, text.Copy(input))
+    const result = $running.wait()
+    result
+}

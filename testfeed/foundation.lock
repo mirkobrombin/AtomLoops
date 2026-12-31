@@ -1,0 +1,12 @@
+format foundation.lock/v1
+root testfeed 1.0.0
+target linux
+package gofiles 0.1.3 sha256:ef3fd058f1b6b1bb710e8caf260c857ff53e68900a666602bbdf1e2a6214d483 registry foundation
+package linux 0.2.21 sha256:1f4ed9bc27ee03a3fe6b619148c4583ab5f3bcd9b47a2c003fc79cf567e3185d registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
+edge gofiles linux
+edge gofiles texts
+edge linux texts
+edge testfeed gofiles
+edge testfeed linux
+edge testfeed texts

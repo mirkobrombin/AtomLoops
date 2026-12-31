@@ -1,0 +1,92 @@
+package loader
+
+fn turned(value u64, by u64) u64 {
+    ((value >> by) | (value << (32 - by))) & 0xFFFFFFFF
+}
+
+fn mixShort(&state [u64], data region, table [u64]) void {
+    var window [16]u64 = [0; 16]
+    var start usize = 0
+    while start + 64 <= data.size {
+        var v = [
+            state[0], state[1], state[2], state[3], state[4], state[5],
+            state[6], state[7]
+        ]
+        var index usize = 0
+        while index < 64 {
+            const slot = index & 15
+            if index < 16 {
+                window[slot] = big(data, start + index * 4, 4)
+            } else {
+                const far = window[(index + 1) & 15]
+                const near = window[(index + 14) & 15]
+                const early = turned(far, 7) ^ turned(far, 18) ^ (far >> 3)
+                const late = turned(near, 17) ^ turned(near, 19) ^ (near >> 10)
+                window[slot] = (window[slot] + early + late +
+                    window[(index + 9) & 15]) & 0xFFFFFFFF
+            }
+            const e = v[4]
+            const a = v[0]
+            const chosen = v[6] ^ (e & (v[5] ^ v[6]))
+            const first = v[7] + chosen + table[index] + window[slot] +
+                (turned(e, 6) ^ turned(e, 11) ^ turned(e, 25))
+            const major = (a & v[1]) | (v[2] & (a | v[1]))
+            const second = major +
+                (turned(a, 2) ^ turned(a, 13) ^ turned(a, 22))
+            v = [
+                (first + second) & 0xFFFFFFFF, a, v[1], v[2],
+                (v[3] + first) & 0xFFFFFFFF, e, v[5], v[6]
+            ]
+            index += 1
+        }
+        index = 0
+        while index < 8 {
+            state[index] = (state[index] + v[index]) & 0xFFFFFFFF
+            index += 1
+        }
+        start += 64
+    }
+}
+
+// Computes SHA-256.
+fn shortHash(data region) [32]u8 {
+    var state = shortStart()
+    const table = shortConstants()
+    mixShort(&state, data, table)
+    const rest = after(data, data.size - data.size % 64)
+    var closing [128]u8 = [0; 128]
+    const ending = regionOf(&closing)
+    copyAt(ending, 0, rest)
+    putByte(ending, rest.size, 128)
+    const size usize = 64 if rest.size < 56 else 128
+    putBig(ending, size - 8, 8, u64.From(data.size) * 8)
+    mixShort(&state, part(ending, 0, size), table)
+    var out [32]u8 = [0; 32]
+    const digest = regionOf(&out)
+    var word usize = 0
+    while word < 8 {
+        putBig(digest, word * 4, 4, state[word])
+        word += 1
+    }
+    out
+}
+
+// Computes HMAC-SHA-256 for a key of at most 64 bytes and a message of at
+// most 64, the only sizes the sealed log needs.
+fn keyedHash(key region, message region) [32]u8 {
+    var inner [128]u8 = [0; 128]
+    var outer [96]u8 = [0; 96]
+    const inside = regionOf(&inner)
+    const outside = regionOf(&outer)
+    var at usize = 0
+    while at < 64 {
+        const letter = byteAt(key, at)
+        putByte(inside, at, letter ^ 0x36)
+        putByte(outside, at, letter ^ 0x5c)
+        at += 1
+    }
+    copyAt(inside, 64, message)
+    var first = shortHash(part(inside, 0, 64 + message.size))
+    copyAt(outside, 64, regionOf(&first))
+    shortHash(outside)
+}

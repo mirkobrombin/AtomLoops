@@ -1,0 +1,399 @@
+package atomcore
+
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Names the directory work files go into.
+fn temporaryParent() String {
+    const place = EnvironmentWord("TMPDIR")
+    if place != "" return place
+    "/tmp"
+}
+
+fn noSpaceLeft(reason String) bool {
+    text.Contains(reason, NoSpace())
+}
+
+// Returns an address beside the one of a manifest.
+fn besideManifest(manifest String, name String) String {
+    var end = text.ByteLen(manifest)
+    while end > 0 && texts.ByteAt(manifest, end - 1) != 47 {
+        end -= 1
+    }
+    texts.Slice(manifest, 0, end) + name
+}
+
+// One file of a release, as `FetchRelease` writes it.
+struct ReleaseFile {
+    // Names the file.
+    Name String
+    // Tells where it is.
+    URL String
+    // Holds its SHA-256.
+    Hash String
+}
+
+fn releaseFile(name String, url String, hash String) ReleaseFile {
+    ReleaseFile {
+        Name = text.Copy(name)
+        URL = text.Copy(url)
+        Hash = text.Copy(hash)
+    }
+}
+
+// Lists what a copy of a release that can boot needs, in the order to
+// fetch it: the small boot files first, the system image last.
+fn ReleaseFiles(
+    machine Machine,
+    manifest Manifest
+) Result<array.Array<ReleaseFile>, String> {
+    const about = f"release ${manifest.Version} carries no "
+    if manifest.RootFSHashTreeURL == "" {
+        return .Err(about + "rootfs hash tree")
+    }
+    if manifest.KernelcacheSigURL == "" {
+        return .Err(about + "kernelcache signature")
+    }
+    if manifest.LoaderURL == "" || manifest.LoaderSigURL == "" {
+        return .Err(about + "boot loader")
+    }
+    var out = array.New<ReleaseFile>()
+    out.Push(releaseFile(
+            "kernelcache.efi.sig",
+            manifest.KernelcacheSigURL,
+            manifest.KernelcacheSigHash
+        ))
+    out.Push(releaseFile(
+            "loader.efi.sig",
+            manifest.LoaderSigURL,
+            manifest.LoaderSigHash
+        ))
+    out.Push(releaseFile("loader.efi", manifest.LoaderURL, manifest.LoaderHash))
+    out.Push(releaseFile(
+            "kernelcache.efi",
+            manifest.KernelcacheURL,
+            manifest.KernelcacheHash
+        ))
+    if manifest.RecoveryURL != "" && manifest.RecoverySigURL != "" {
+        out.Push(releaseFile(
+                "kernelcache-recovery.efi.sig",
+                manifest.RecoverySigURL,
+                manifest.RecoverySigHash
+            ))
+        out.Push(releaseFile(
+                "kernelcache-recovery.efi",
+                manifest.RecoveryURL,
+                manifest.RecoveryHash
+            ))
+    }
+    addFamily(&out, machine, manifest)
+    out.Push(releaseFile(
+            "rootfs.hash",
+            manifest.RootFSHashTreeURL,
+            manifest.RootFSHashTreeHash
+        ))
+    out.Push(releaseFile(
+            "rootfs.erofs",
+            manifest.RootFSURL,
+            manifest.RootFSHash
+        ))
+    .Ok(out)
+}
+
+fn addFamily(
+    &out array.Array<ReleaseFile>,
+    machine Machine,
+    manifest Manifest
+) void {
+    const family = manifest.Family(machine.Family()) else {
+        return
+    }
+    if family.SigURL == "" return
+    const name = "kernelcache." + family.Name + ".efi"
+    out.Push(releaseFile(name + ".sig", family.SigURL, family.SigHash))
+    out.Push(releaseFile(name, family.URL, family.Hash))
+}
+
+// Hears which file of a release starts to download.
+contract ReleaseListener {
+    // Hears the place of a file, how many there are, and its name.
+    fn Starts(&self, index i32, count i32, name String) void
+}
+
+// A release whose signatures were checked.
+struct SignedRelease {
+    // Holds what the release is made of.
+    Manifest Manifest
+    // Holds the files that prove it.
+    Proof Proof
+}
+
+methods Fetcher {
+    // Fetches a file and checks it. A file with the wrong content does not
+    // stay.
+    fn fetchChecked(
+        &self,
+        url String,
+        path String,
+        hash String,
+        &watch Watch
+    ) Result<void, String> {
+        self.fetchFile(url, path, &watch)?
+        VerifySHA256(path, hash) else reason {
+            forget(path)
+            return .Err(reason)
+        }
+        .Ok
+    }
+
+    fn fetchFile(
+        &self,
+        url String,
+        path String,
+        &watch Watch
+    ) Result<void, String> {
+        match self.FetchTo(url, path, &watch) {
+            Ok(_): .Ok
+            Err(why): .Err(text.Copy(why.Text))
+        }
+    }
+
+    fn fetchBytes(
+        &self,
+        url String,
+        path String,
+        &watch Watch
+    ) Result<own bytes.Bytes, String> {
+        self.fetchFile(url, path, &watch)?
+        ReadFile(path)
+    }
+
+    fn checkRevoked(
+        &self,
+        errand Errand,
+        work String,
+        version i64,
+        &watch Watch
+    ) Result<void, String> {
+        if errand.Revocation == "" return .Ok
+        const path = JoinPath(work, "revocation.json")
+        const url = text.Copy(errand.Revocation)
+        const data = self.fetchBytes(url, path, &watch) else reason {
+            return .Err("stage: fetch revocation: " + reason)
+        }
+        const signature = self.fetchBytes(url + ".sig", path + ".sig", &watch)?
+        CheckRevocation(data, signature, errand.Root, version) else reason {
+            return .Err("stage: " + reason)
+        }
+        .Ok
+    }
+
+    // Fetches the manifest of a release with what proves it, and follows
+    // the chain of trust: the root key signs the certificate, which is not
+    // revoked, and the key it vouches for signs the manifest.
+    fn signedRelease(
+        &self,
+        errand Errand,
+        work String,
+        arch String,
+        &watch Watch
+    ) Result<SignedRelease, String> {
+        const url = text.Copy(errand.Manifest)
+        const place = JoinPath(work, "manifest.json")
+        const manifest = self.fetchBytes(url, place, &watch)?
+        const signature = self.fetchBytes(
+            url + ".sig",
+            place + ".sig",
+            &watch
+        )?
+        const certURL = besideManifest(url, "signing-cert.json")
+        const certPlace = JoinPath(work, "signing-cert.json")
+        const cert = self.fetchBytes(certURL, certPlace, &watch) else reason {
+            return .Err("stage: fetch signing cert: " + reason)
+        }
+        const certSignature = self.fetchBytes(
+            certURL + ".sig",
+            certPlace + ".sig",
+            &watch
+        )?
+        const proof = Proof {
+            Manifest = manifest
+            Signature = signature
+            Cert = cert
+            CertSignature = certSignature
+        }
+        const key = proof.key(errand.Root, errand.Now) else reason {
+            return .Err("stage: " + reason)
+        }
+        self.checkRevoked(errand, work, key.Version, &watch)?
+        if !Verify(proof.Manifest, proof.Signature, key.Public) {
+            return .Err(
+                "stage: manifest signature invalid -- refusing update"
+            )
+        }
+        const found = texts.Lower(errand.Expected)
+        if found != "" && HexSum(proof.Manifest) != found {
+            return .Err(
+                "stage: manifest changed since update check -- check again"
+            )
+        }
+        const parsed = ParseManifest(proof.Manifest, arch)?
+        .Ok(SignedRelease { Manifest = parsed Proof = proof })
+    }
+
+    // Downloads the release a feed offers for an architecture into a
+    // directory, and checks every file against its signed manifest. A file
+    // that is already there and good is not fetched again.
+    fn FetchRelease(
+        &self,
+        machine Machine,
+        feed String,
+        arch String,
+        root bytes.Bytes,
+        directory String,
+        now i64,
+        &listener ReleaseListener,
+        &watch Watch
+    ) Result<Manifest, String> {
+        MakeDirectories(directory)?
+        var base = text.Copy(feed)
+        while text.EndsWith(base, "/") {
+            base = texts.Slice(base, 0, text.ByteLen(base) - 1)
+        }
+        const errand = NewErrand(
+            machine,
+            "",
+            NoSlots(),
+            base + "/manifest.json",
+            root,
+            now
+        )
+        const signed = self.signedRelease(errand, directory, arch, &watch)?
+        const files = ReleaseFiles(machine, signed.Manifest)?
+        const count = i32.From(files.Len()) else 0
+        var index = 0
+        for file in files {
+            if file.Hash == "" {
+                return .Err(
+                    f"release ${signed.Manifest.Version}: no hash for " +
+                    file.Name
+                )
+            }
+            listener.Starts(index, count, file.Name)
+            index += 1
+            const path = JoinPath(directory, file.Name)
+            if matchesHash(path, file.Hash) continue
+            self.fetchFile(file.URL, path, &watch)?
+            VerifySHA256(path, file.Hash) else reason {
+                forget(path)
+                return .Err(file.Name + ": " + reason)
+            }
+        }
+        const SignedRelease { Manifest as manifest Proof as proof } = signed
+        discard proof
+        .Ok(manifest)
+    }
+
+    // Fetches the image parts of a release and joins them.
+    fn fetchParts(
+        &self,
+        parts texts.List,
+        destination String,
+        &watch Watch
+    ) Result<void, String> {
+        const whole = destination + ".whole"
+        const joined = self.joinParts(parts, whole, destination, &watch)
+        joined else reason {
+            forget(whole)
+            return .Err(reason)
+        }
+        renamePath(whole, destination)?
+        SyncDirectory(ParentOf(destination))
+    }
+
+    fn joinParts(
+        &self,
+        parts texts.List,
+        whole String,
+        destination String,
+        &watch Watch
+    ) Result<void, String> {
+        const target = openWhole(whole)?
+        for index in 0..parts.Len() {
+            const part = f"${destination}.part${index}"
+            self.fetchFile(parts.At(index), part, &watch)?
+            const added = appendFile(part, target.descriptor)
+            forget(part)
+            added else reason {
+                return .Err(reason)
+            }
+        }
+        target.sync(whole)
+    }
+}
+
+// Names no slots, for a release that is only downloaded.
+fn NoSlots() StageDirs {
+    StageDirs { Rootfs = "" ESP = "" Firmware = "" }
+}
+
+fn appendFile(path String, target i32) Result<void, String> {
+    const source = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    copyRest(source.Descriptor(), target, path)
+}
+
+// Returns the releases this computer can offer to neighbours: the one
+// installed and the one waiting for a restart, each with what proves it.
+fn CarriedReleases(
+    machine Machine,
+    wal String,
+    dirs StageDirs
+) array.Array<CarriedRelease> {
+    var out = array.New<CarriedRelease>()
+    const record = LoadDeployment(wal) else {
+        return out
+    }
+    addCarried(
+        &out,
+        machine,
+        dirs,
+        record.RootFS.Current,
+        "rootfs-active.erofs"
+    )
+    addCarried(
+        &out,
+        machine,
+        dirs,
+        record.RootFS.Pending,
+        "rootfs-next.erofs"
+    )
+    out
+}
+
+fn addCarried(
+    &out array.Array<CarriedRelease>,
+    machine Machine,
+    dirs StageDirs,
+    version String,
+    image String
+) void {
+    if version == "" return
+    const proof = readProof(keptDirectory(dirs.Rootfs, version)) else {
+        return
+    }
+    const parsed = ParseManifest(proof.Manifest, machine.Arch) else {
+        return
+    }
+    if parsed.Version != version return
+    out.Push(CarriedRelease {
+        Manifest = parsed
+        Proof = proof
+        Path = JoinPath(dirs.Rootfs, image)
+    })
+}

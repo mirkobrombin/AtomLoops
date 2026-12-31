@@ -1,0 +1,238 @@
+package loader
+
+// What the loader knows about the machine and this start. Anything large lives
+// in pages of the firmware, because the language copies arrays whole.
+struct machine {
+    image *void
+    system *systemTable
+    boot *bootServices
+    arm bool
+    verbose bool
+    trace region
+    traced usize
+    fault String
+    ready prepared
+    log journal
+}
+
+extern c fn ticks() u64 as atom_clock
+
+fn success(status usize) bool {
+    status == 0
+}
+
+// Finds the first interface of a kind the firmware offers.
+fn located(m machine, kind [16]u8) *void {
+    var name = kind
+    var found = noHandle()
+    // SAFETY: the firmware writes one address and keeps no pointer.
+    unsafe {
+        const locate = (*m.boot).locateProtocol
+        const wanted = addressOf(name[0])
+        if !success(locate(wanted, null<*void>(), addressOf(found))) {
+            return null<*void>()
+        }
+    }
+    found
+}
+
+// Finds the interface of a kind one handle offers.
+fn offered(m machine, handle *void, kind [16]u8) *void {
+    if isNull(handle) return handle
+    var name = kind
+    var found = noHandle()
+    // SAFETY: the firmware writes one address and keeps no pointer.
+    unsafe {
+        const ask = (*m.boot).handleProtocol
+        const wanted = addressOf(name[0])
+        if !success(ask(handle, wanted, addressOf(found))) {
+            return null<*void>()
+        }
+    }
+    found
+}
+
+fn noHandle() *void {
+    // SAFETY: the null address is only carried, never read.
+    unsafe {
+        return null<*void>()
+    }
+}
+
+// Lists the handles that offer a kind of interface.
+struct handleList {
+    first **void
+    count usize
+}
+
+fn handlesOf(m machine, kind [16]u8) handleList {
+    var name = kind
+    var list = handleList { first = noHandles() count = 0 }
+    var count usize = 0
+    // SAFETY: the firmware writes the count and the address of its list.
+    unsafe {
+        const ask = (*m.boot).locateHandleBuffer
+        const wanted = addressOf(name[0])
+        const none = null<*void>()
+        const place = addressOf(list.first)
+        if success(ask(2, wanted, none, addressOf(count), place)) {
+            list.count = count
+        }
+    }
+    list
+}
+
+fn noHandles() **void {
+    // SAFETY: the null address is only carried, never read.
+    unsafe {
+        return null<**void>()
+    }
+}
+
+fn handleAt(list handleList, at usize) *void {
+    if at >= list.count return noHandle()
+    var handle = noHandle()
+    // SAFETY: the index is inside the list of the firmware.
+    unsafe {
+        handle = *(list.first + at)
+    }
+    handle
+}
+
+fn pause(m machine, microseconds usize) void {
+    // SAFETY: the call takes a number and returns.
+    unsafe {
+        const wait = (*m.boot).stall
+        discard wait(microseconds)
+    }
+}
+
+// Starts a timer of the firmware. Without one the caller counts by itself.
+fn startTimer(m machine, milliseconds u64) *void {
+    var event = noHandle()
+    // SAFETY: a timer event calls nothing and is only checked.
+    unsafe {
+        const create = (*m.boot).createEvent
+        const none = null<*void>()
+        if !success(create(0x80000000, 0, none, none, addressOf(event))) {
+            return null<*void>()
+        }
+        const arm = (*m.boot).setTimer
+        if !success(arm(event, 1, milliseconds * 10000)) {
+            return null<*void>()
+        }
+    }
+    event
+}
+
+fn elapsed(m machine, timer *void) bool {
+    if isNull(timer) return false
+    // SAFETY: the timer came from startTimer.
+    unsafe {
+        const check = (*m.boot).checkEvent
+        return success(check(timer))
+    }
+}
+
+// Memory of the firmware that holds one file.
+struct loaded {
+    data region
+    pages usize
+}
+
+// Takes whole pages, which start at a multiple of 4,096.
+fn takePages(m machine, size usize) loaded {
+    const pages = (size + 4095) / 4096 if size > 0 else 1
+    var address u64 = 0
+    var base = noAddress()
+    // SAFETY: the firmware writes the address of pages that become ours.
+    unsafe {
+        const take = (*m.boot).allocatePages
+        if !success(take(0, 2, pages, addressOf(address))) {
+            return loaded { data = emptyRegion() pages = 0 }
+        }
+        base = pointerFromAddress<*u8>(sizeFrom(address))
+    }
+    loaded { data = region { base = base size = size } pages = pages }
+}
+
+fn release(m machine, memory loaded) void {
+    if memory.pages == 0 return
+    // SAFETY: the pages came from takePages and nothing uses them any more.
+    unsafe {
+        const free = (*m.boot).freePages
+        const address = u64.From(pointerAddress(memory.data.base))
+        discard free(address, memory.pages)
+    }
+}
+
+// Reads the clock of the firmware. A clock that does not work gives zero.
+fn unixMilliseconds(m machine) u64 {
+    var moment [16]u8 = [0; 16]
+    // SAFETY: the firmware writes the sixteen bytes of a time.
+    unsafe {
+        const services = pointerCast<*runtimeServices>((*m.system).runtime)
+        const read = (*services).getTime
+        const place = addressOf(moment[0])
+        if !success(read(place, null<*void>())) return 0
+    }
+    millisecondsOf(regionOf(&moment))
+}
+
+// Turns a time as the firmware writes it into milliseconds since 1970.
+fn millisecondsOf(moment region) u64 {
+    const year = i64.From(byteAt(moment, 0)) +
+        i64.From(byteAt(moment, 1)) * 256
+    const month = i64.From(byteAt(moment, 2))
+    if year < 1970 || month < 1 || month > 12 return 0
+    const y = year - 1 if month <= 2 else year
+    const century = y / 400
+    const inner = y - century * 400
+    const shifted i64 = month - 3 if month > 2 else month + 9
+    const day = (shifted * 153 + 2) / 5 + i64.From(byteAt(moment, 3)) - 1
+    const days = century * 146097 + inner * 365 + inner / 4 -
+        inner / 100 + day - 719468
+    var seconds = days * 86400 + i64.From(byteAt(moment, 4)) * 3600 +
+        i64.From(byteAt(moment, 5)) * 60 + i64.From(byteAt(moment, 6))
+    const raw = i64.From(byteAt(moment, 12)) +
+        i64.From(byteAt(moment, 13)) * 256
+    const zone = raw - 65536 if raw > 32767 else raw
+    if zone != 2047 {
+        seconds += zone * 60
+    }
+    const whole = u64.From(seconds) else {
+        return 0
+    }
+    whole * 1000 + little(moment, 8, 4) / 1000000
+}
+
+// Keeps a value the running system can read as an EFI variable.
+fn setVariable(m machine, name String, vendor [16]u8, value region) void {
+    var wide [64]u16 = [0; 64]
+    widen(&wide, 0, name)
+    var owner = vendor
+    // SAFETY: the firmware copies the name and the value during the call.
+    unsafe {
+        const services = pointerCast<*runtimeServices>((*m.system).runtime)
+        const store = (*services).setVariable
+        discard store(
+            addressOf(wide[0]),
+            addressOf(owner[0]),
+            6,
+            value.size,
+            value.base
+        )
+    }
+}
+
+// Writes a text as UTF-16 with a zero after it and returns where it ends.
+fn widen(&out [u16], at usize, value String) usize {
+    const size = lengthOf(value)
+    var index usize = 0
+    while index < size && at + index + 1 < len(out) {
+        out[at + index] = u16.From(letterAt(value, index))
+        index += 1
+    }
+    out[at + index] = 0
+    at + index
+}

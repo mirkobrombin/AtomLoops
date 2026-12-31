@@ -1,0 +1,108 @@
+package atomcore
+
+import gofiles
+import gojson
+import linux
+import std.bytes
+import std.text
+import texts
+
+// One recorded change of state.
+struct Event {
+    // Tells when it happened, in RFC 3339.
+    Time String
+    // Names what happened.
+    Action String
+    // Says more about it.
+    Detail String
+}
+
+// Adds one event to a log of JSON lines, making the file and its directory
+// when they are missing. The moment is in seconds since 1970. History is
+// best effort: a caller goes on when this fails.
+fn AppendEvent(
+    path String,
+    name String,
+    detail String,
+    now i64
+) Result<void, String> {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    WriteWord(&writer, "time", Timestamp(now))
+    WriteWord(&writer, "action", name)
+    WriteWord(&writer, "detail", detail)
+    writer.Close()
+    const line = writer.Compact() else reason {
+        return .Err(reason)
+    }
+    gofiles.MakeAll(ParentOf(path), 493) else reason {
+        return .Err(reason)
+    }
+    const flags = linux.CreateFlag() | linux.AppendFlag() |
+        linux.WriteOnlyFlag()
+    const descriptor = linux.OpenFile(path, flags, 420) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const content = bytes.FromText(line + "\n")
+    const written = gofiles.WriteAll(descriptor, path, content)
+    linux.CloseDescriptor(descriptor)
+    written
+}
+
+fn eventFrom(line String) Option<Event> {
+    const opened = gojson.NewTextDecoder(line) else {
+        return .None
+    }
+    var decoder = opened
+    var event = Event { Time = "" Action = "" Detail = "" }
+    const fields = FieldsOf("Event", "")
+    match decoder.Object(decoder.Root(), gojson.Top("audit.Event")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                fields.Word(&decoder, member, "time", &event.Time)
+                fields.Word(&decoder, member, "action", &event.Action)
+                fields.Word(&decoder, member, "detail", &event.Detail)
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else {
+        return .None
+    }
+    .Some(event)
+}
+
+// Walks the events of a log in the order they were written. A line cut
+// short by a crash is skipped.
+struct Events {
+    lines texts.List
+    at i32
+
+    // Returns the next event, or nothing after the last one.
+    fn Next(&self) Option<Event> {
+        while self.at < self.lines.Len() {
+            const line = self.lines.At(self.at)
+            self.at += 1
+            if line == "" continue
+            const event = eventFrom(line)
+            match event {
+                Some(found): {
+                    return .Some(found)
+                }
+                None: {}
+            }
+        }
+        .None
+    }
+}
+
+// Reads the events of a log. A log that does not exist holds none.
+fn ReadEvents(path String) Result<Events, String> {
+    if Missing(path) return .Ok(Events { lines = texts.NewList() at = 0 })
+    const content = ReadText(path) else reason {
+        return .Err(reason)
+    }
+    const lines = texts.Split(texts.TrimSpace(content), 10)
+    .Ok(Events { lines = lines at = 0 })
+}

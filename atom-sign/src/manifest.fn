@@ -1,0 +1,257 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+fn urlFlag(&command atomcore.CommandLine, name String, what String) void {
+    command.Text(name, "", "URL the device will fetch the " + what + " from")
+}
+
+fn manifestCommand() atomcore.CommandLine {
+    var command = atomcore.NewCommandLine("manifest", 2)
+    command.Text("out", "manifest.json", "output manifest path")
+    command.Text("version", "", "new version (e.g. v2)")
+    command.Text("min-version", "", "anti-rollback floor version")
+    command.Text("product-name", "", "optional public product name")
+    command.Text("product-version", "", "optional public product version")
+    command.Text("product-build", "", "optional public product build")
+    command.Text(
+        "arch",
+        "",
+        "architecture the release runs on (x86_64, aarch64); empty for any"
+    )
+    systemFlags(&command)
+    firmwareFlags(&command)
+    loaderFlags(&command)
+    command.Text(
+        "apply-class",
+        "",
+        "how the OS applies this release (opaque to AtomLoops, e.g. a class " +
+        "name the OS defines)"
+    )
+    command.Text(
+        "live-from",
+        "",
+        "the one earlier release this one can be applied to without a reboot"
+    )
+    command.Text(
+        "kernel-release",
+        "",
+        "kernel version (uname -r) the kernelcache runs"
+    )
+    command.List(
+        "kernel-family",
+        "repeatable board kernel spec " +
+        "(name=..,kc=..,url=..,sig=..,sig-url=..[,release=..])"
+    )
+    command.List(
+        "bundle",
+        "repeatable multi-bundle spec (name=..,img=..,url=..,verity=..," +
+        "hashtree=..,hashtree-url=..,version=..[,opt-in=true]); " +
+        "supersedes --firmware"
+    )
+    command
+}
+
+fn systemFlags(&command atomcore.CommandLine) void {
+    command.Text("rootfs", "", "rootfs artifact file")
+    urlFlag(&command, "rootfs-url", "rootfs")
+    command.Text("kernelcache", "", "kernelcache artifact file")
+    urlFlag(&command, "kc-url", "kernelcache")
+    command.Text(
+        "rootfs-verity-hash",
+        "",
+        "dm-verity root hash of the rootfs image (as baked in its UKI cmdline)"
+    )
+    command.Text("rootfs-hashtree", "", "rootfs dm-verity hash tree file")
+    urlFlag(&command, "rootfs-hashtree-url", "rootfs hash tree")
+    command.Text(
+        "kc-sig",
+        "",
+        "loader signature file for the kernelcache"
+    )
+    urlFlag(&command, "kc-sig-url", "kernelcache signature")
+}
+
+fn firmwareFlags(&command atomcore.CommandLine) void {
+    command.Text(
+        "firmware",
+        "",
+        "optional firmware add-on image file (erofs)"
+    )
+    urlFlag(&command, "firmware-url", "firmware image")
+    command.Text(
+        "firmware-verity-hash",
+        "",
+        "dm-verity root hash of the firmware image"
+    )
+    command.Text(
+        "firmware-hashtree",
+        "",
+        "firmware dm-verity hash tree file"
+    )
+    urlFlag(&command, "firmware-hashtree-url", "firmware hash tree")
+    command.Flags.Int("firmware-version", 0, "firmware track version")
+    command.Flags.Int(
+        "firmware-min-version",
+        0,
+        "firmware anti-rollback floor"
+    )
+}
+
+fn loaderFlags(&command atomcore.CommandLine) void {
+    command.Text("loader", "", "optional signed boot loader image")
+    urlFlag(&command, "loader-url", "boot loader")
+    command.Text("loader-sig", "", "boot loader signature file")
+    urlFlag(&command, "loader-sig-url", "boot loader signature")
+    command.Text("recovery", "", "optional signed recovery image")
+    urlFlag(&command, "recovery-url", "recovery image")
+    command.Text("recovery-sig", "", "recovery image signature file")
+    urlFlag(&command, "recovery-sig-url", "recovery signature")
+    command.Flags.Int("recovery-version", 0, "recovery image version")
+}
+
+fn allGiven(command atomcore.CommandLine, names String) bool {
+    const list = texts.Fields(names)
+    for index in 0..list.Len() {
+        if command.Flags.Text(list.At(index)) == "" return false
+    }
+    true
+}
+
+fn missingFlags(command atomcore.CommandLine) String {
+    if !allGiven(command, "version rootfs rootfs-url kernelcache kc-url") {
+        return "--version, --rootfs, --rootfs-url, --kernelcache, --kc-url " +
+            "required"
+    }
+    // An image without its hash tree, or a kernel image without its
+    // signature, is an update that installs fine and then does not start.
+    const proofs = "rootfs-hashtree rootfs-hashtree-url kc-sig kc-sig-url " +
+        "rootfs-verity-hash"
+    if !allGiven(command, proofs) {
+        return "--rootfs-verity-hash, --rootfs-hashtree, " +
+            "--rootfs-hashtree-url, --kc-sig, --kc-sig-url required"
+    }
+    if command.Flags.Text("firmware") == "" return ""
+    if command.Listed("bundle").Len() > 0 {
+        return "use --bundle OR the single --firmware flags, not both"
+    }
+    const rest = "firmware-url firmware-verity-hash firmware-hashtree " +
+        "firmware-hashtree-url"
+    const version = command.Flags.Number("firmware-version")
+    if allGiven(command, rest) && version != 0 return ""
+    "--firmware needs --firmware-url, --firmware-verity-hash, " +
+        "--firmware-hashtree, --firmware-hashtree-url, --firmware-version"
+}
+
+fn singleFirmware(command atomcore.CommandLine) atomcore.FirmwareSource {
+    var bundle = emptyBundle()
+    bundle.Spec.Version = command.Flags.Number("firmware-version")
+    bundle.Spec.MinVersion = command.Flags.Number("firmware-min-version")
+    bundle.ImageFile = command.Flags.Text("firmware")
+    bundle.Spec.URL = command.Flags.Text("firmware-url")
+    bundle.Spec.VerityHash = command.Flags.Text("firmware-verity-hash")
+    bundle.HashTreeFile = command.Flags.Text("firmware-hashtree")
+    bundle.Spec.HashTreeURL = command.Flags.Text("firmware-hashtree-url")
+    bundle
+}
+
+fn fillSystem(
+    &source atomcore.ReleaseSource,
+    command atomcore.CommandLine
+) void {
+    source.Manifest.Version = command.Flags.Text("version")
+    source.Manifest.MinVersion = command.Flags.Text("min-version")
+    source.Manifest.Arch = command.Flags.Text("arch")
+    source.Manifest.ProductName = command.Flags.Text("product-name")
+    source.Manifest.ProductVersion = command.Flags.Text("product-version")
+    source.Manifest.ProductBuild = command.Flags.Text("product-build")
+    source.RootFSFile = command.Flags.Text("rootfs")
+    source.Manifest.RootFSURL = command.Flags.Text("rootfs-url")
+    source.Manifest.RootFSVerityHash = command.Flags.Text("rootfs-verity-hash")
+    source.RootFSHashTreeFile = command.Flags.Text("rootfs-hashtree")
+    source.Manifest.RootFSHashTreeURL = command.Flags.Text(
+        "rootfs-hashtree-url"
+    )
+    source.KernelcacheFile = command.Flags.Text("kernelcache")
+    source.Manifest.KernelcacheURL = command.Flags.Text("kc-url")
+    source.KernelcacheSigFile = command.Flags.Text("kc-sig")
+    source.Manifest.KernelcacheSigURL = command.Flags.Text("kc-sig-url")
+    source.Manifest.KernelRelease = command.Flags.Text("kernel-release")
+}
+
+fn fillImages(
+    &source atomcore.ReleaseSource,
+    command atomcore.CommandLine
+) void {
+    source.LoaderFile = command.Flags.Text("loader")
+    source.Manifest.LoaderURL = command.Flags.Text("loader-url")
+    source.LoaderSigFile = command.Flags.Text("loader-sig")
+    source.Manifest.LoaderSigURL = command.Flags.Text("loader-sig-url")
+    source.RecoveryFile = command.Flags.Text("recovery")
+    source.Manifest.RecoveryURL = command.Flags.Text("recovery-url")
+    source.RecoverySigFile = command.Flags.Text("recovery-sig")
+    source.Manifest.RecoverySigURL = command.Flags.Text("recovery-sig-url")
+    source.Manifest.RecoveryVersion = command.Flags.Number("recovery-version")
+    const class = command.Flags.Text("apply-class")
+    const from = command.Flags.Text("live-from")
+    source.Manifest.Apply = atomcore.ApplySpec {
+        Present = class != "" || from != ""
+        Class = class
+        LiveFrom = from
+    }
+}
+
+fn fillLists(
+    &source atomcore.ReleaseSource,
+    command atomcore.CommandLine
+) Result<void, String> {
+    const families = command.Listed("kernel-family")
+    for index in 0..families.Len() {
+        const family = parseFamily(families.At(index)) else reason {
+            return .Err(wrongValue(
+                    families.At(index),
+                    "kernel-family",
+                    reason
+                ))
+        }
+        source.Families.Push($family)
+    }
+    const bundles = command.Listed("bundle")
+    for index in 0..bundles.Len() {
+        const bundle = parseBundle(bundles.At(index)) else reason {
+            return .Err(wrongValue(bundles.At(index), "bundle", reason))
+        }
+        source.Firmware.Push($bundle)
+    }
+    if command.Flags.Text("firmware") != "" {
+        source.Firmware.Push(singleFirmware(command))
+    }
+    .Ok
+}
+
+fn wrongValue(value String, name String, reason String) String {
+    f"invalid value ${texts.Quoted(value)} for flag -${name}: ${reason}"
+}
+
+// Writes the description of a release from its files.
+fn makeManifest(arguments texts.List) i32 {
+    var command = manifestCommand()
+    if const status = command.Read(arguments) return status
+    var source = atomcore.NewReleaseSource()
+    fillLists(&source, command) else reason {
+        atomcore.Note(reason)
+        return 2
+    }
+    const missing = missingFlags(command)
+    if missing != "" {
+        atomcore.Note("atom-sign manifest: " + missing)
+        return 2
+    }
+    fillSystem(&source, command)
+    fillImages(&source, command)
+    const out = command.Flags.Text("out")
+    const made = atomcore.BuildManifest(out, &source, atomcore.UnixNow())
+    ended(made, f"wrote ${out} (sign it next)")
+}

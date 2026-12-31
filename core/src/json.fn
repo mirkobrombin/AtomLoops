@@ -1,0 +1,202 @@
+package atomcore
+
+import gojson
+import std.text
+import texts
+
+// Reads the members of one JSON object into Go struct fields, naming the
+// struct and the path as encoding/json does in its errors.
+struct FieldReader {
+    owner String
+    prefix String
+
+    fn target(self, name String, kind String) gojson.Target {
+        gojson.Field(self.owner, self.prefix + name, kind)
+    }
+
+    // Reads a text into its place when the member has this name.
+    fn Word(
+        self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        name String,
+        &into String
+    ) void {
+        if !gojson.Named(member.Key, name) return
+        match decoder.Text(member.Value, self.target(name, "string")) {
+            Some(read): {
+                into = read
+            }
+            None: {}
+        }
+    }
+
+    // Reads a number into its place when the member has this name.
+    fn Number(
+        self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        name String,
+        &into i64
+    ) void {
+        if !gojson.Named(member.Key, name) return
+        match decoder.Int(member.Value, self.target(name, "int"), 64) {
+            Some(read): {
+                into = read
+            }
+            None: {}
+        }
+    }
+
+    // Reads a truth value into its place when the member has this name.
+    fn Flag(
+        self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        name String,
+        &into bool
+    ) void {
+        if !gojson.Named(member.Key, name) return
+        match decoder.Bool(member.Value, self.target(name, "bool")) {
+            Some(read): {
+                into = read
+            }
+            None: {}
+        }
+    }
+
+    fn words(
+        self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        name String,
+        &into wordList
+    ) void {
+        if !gojson.Named(member.Key, name) return
+        if decoder.IsNull(member.Value) {
+            into = noWords()
+            return
+        }
+        match decoder.List(member.Value, self.target(name, "[]string")) {
+            Some(found): {
+                var items = found
+                var fresh = wordList { Present = true Items = texts.NewList() }
+                const element = self.target(name, "string")
+                while items.Next(decoder) {
+                    var read = ""
+                    match decoder.Text(items.Value, element) {
+                        Some(value): {
+                            read = value
+                        }
+                        None: {}
+                    }
+                    fresh.Items.Append($read)
+                }
+                into = fresh
+            }
+            None: {}
+        }
+    }
+
+    // Reads a list whose absence means the same as an empty one.
+    fn list(
+        self,
+        &decoder gojson.Decoder,
+        member gojson.Members,
+        name String,
+        &into texts.List
+    ) void {
+        if !gojson.Named(member.Key, name) return
+        var read = noWords()
+        self.words(&decoder, member, name, &read)
+        into = read.Items.Copy()
+    }
+}
+
+// A Go []string: a nil slice is told apart from an empty one.
+struct wordList {
+    Present bool
+    Items texts.List
+
+    fn Copy(self) wordList {
+        wordList { Present = self.Present Items = self.Items.Copy() }
+    }
+}
+
+fn noWords() wordList {
+    wordList { Present = false Items = texts.NewList() }
+}
+
+// Reads the members of an object that stands for a struct; the prefix is
+// the path to it, with a dot at the end.
+fn FieldsOf(owner String, prefix String) FieldReader {
+    FieldReader { owner = text.Copy(owner) prefix = text.Copy(prefix) }
+}
+
+// Writes a string field.
+fn WriteWord(&writer gojson.Writer, name String, value String) void {
+    writer.Key(name)
+    writer.Text(value)
+}
+
+// Writes a string field that Go marks omitempty.
+fn WriteSomeWord(&writer gojson.Writer, name String, value String) void {
+    if value != "" {
+        WriteWord(&writer, name, value)
+    }
+}
+
+// Writes an integer field.
+fn WriteNumber(&writer gojson.Writer, name String, value i64) void {
+    writer.Key(name)
+    writer.Int(value)
+}
+
+// Writes an integer field that Go marks omitempty.
+fn WriteSomeNumber(&writer gojson.Writer, name String, value i64) void {
+    if value != 0 {
+        WriteNumber(&writer, name, value)
+    }
+}
+
+// Writes a field that is true or false.
+fn WriteFlag(&writer gojson.Writer, name String, value bool) void {
+    writer.Key(name)
+    writer.Bool(value)
+}
+
+fn writeWords(&writer gojson.Writer, name String, value wordList) void {
+    writer.Key(name)
+    if !value.Present {
+        writer.Null()
+        return
+    }
+    writer.OpenList()
+    var index = 0
+    while index < value.Items.Len() {
+        writer.Text(value.Items.At(index))
+        index += 1
+    }
+    writer.CloseList()
+}
+
+// Writes a []string field that Go marks omitempty.
+fn writeSomeWords(&writer gojson.Writer, name String, value wordList) void {
+    if value.Items.Len() > 0 {
+        writeWords(&writer, name, value)
+    }
+}
+
+// Writes a list that is left out when it is empty.
+fn writeSomeList(&writer gojson.Writer, name String, value texts.List) void {
+    if value.Len() > 0 {
+        writer.Key(name)
+        writer.OpenList()
+        var index = 0
+        while index < value.Len() {
+            writer.Text(value.At(index))
+            index += 1
+        }
+        writer.CloseList()
+    }
+}

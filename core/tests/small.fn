@@ -1,0 +1,283 @@
+package atomcore
+
+import flate
+import linux
+import std.bytes
+import std.text
+import texts
+
+fn eventsIn(path String) texts.List {
+    var out = texts.NewList()
+    const opened = ReadEvents(path) else reason {
+        panic(reason)
+    }
+    var events = opened
+    var running = true
+    while running {
+        match events.Next() {
+            Some(event): {
+                out.Append(event.Time + " " + event.Action + " " + event.Detail)
+            }
+            None: {
+                running = false
+            }
+        }
+    }
+    out
+}
+
+fn record(path String, name String, detail String, now i64) void {
+    AppendEvent(path, name, detail, now) else reason {
+        panic(reason)
+    }
+}
+
+test "events come back in order and a torn line is skipped" {
+    const path = scratchDirectory() + "/log/atom/history.jsonl"
+    expect(eventsIn(path).Len() == 0)
+    record(path, "stage", "staged <v2>", 100)
+    const written = "{\"time\":\"1970-01-01T00:01:40Z\"," +
+        "\"action\":\"stage\",\"detail\":\"staged \\u003cv2\\u003e\"}\n"
+    expect(TextOrNothing(path) == written)
+    put(path, TextOrNothing(path) + "{not json\n", 420)
+    record(path, "rollback", "back to v1", 300)
+    const events = eventsIn(path)
+    expect(events.Len() == 2)
+    expect(events.At(0) == "1970-01-01T00:01:40Z stage staged <v2>")
+    expect(events.At(1) == "1970-01-01T00:05:00Z rollback back to v1")
+}
+
+fn placesIn(root String) DefaultPlaces {
+    var directories = texts.NewList()
+    directories.Append(root + "/vendor")
+    directories.Append(root + "/local")
+    DefaultPlaces {
+        Directories = directories
+        CommandLine = root + "/cmdline"
+    }
+}
+
+fn argumentsFor(
+    places DefaultPlaces,
+    program String,
+    command String,
+    arch String
+) String {
+    const found = places.For(program, command, arch) else reason {
+        panic(reason)
+    }
+    texts.Join(found.Arguments, "|")
+}
+
+test "default arguments follow the command, the architecture and the order" {
+    const root = scratchDirectory()
+    put(root + "/cmdline", "quiet\n", 420)
+    put(
+        root + "/vendor/updated.args",
+        "# feeds\ncheck,poll,serve@x86_64 --channels stable=https://x\n" +
+        "check,poll,serve@aarch64 --channels stable=https://a\n" +
+        "serve,apply-live --live-pcr 15\n",
+        420
+    )
+    put(root + "/local/updated.args", "* --verbose\n", 420)
+    const places = placesIn(root)
+    expect(
+        argumentsFor(places, "updated", "serve", "aarch64") ==
+        "--channels|stable=https://a|--live-pcr|15|--verbose"
+    )
+    const version = argumentsFor(places, "updated", "version", "x86_64")
+    expect(version == "--verbose")
+}
+
+test "an argument can come from the first line of a file" {
+    const root = scratchDirectory()
+    put(root + "/manifest.url", "https://six/manifest\nignored\n", 420)
+    put(
+        root + "/vendor/updated.args",
+        "stage-six --manifest @" + root + "/manifest.url --revocation @" +
+        root + "/missing\n",
+        420
+    )
+    expect(
+        argumentsFor(placesIn(root), "updated", "stage-six", "x86_64") ==
+        "--manifest|https://six/manifest|--revocation|"
+    )
+}
+
+fn skipped(root String, command String) bool {
+    const found = placesIn(root).For("atomd", command, "x86_64") else {
+        panic("refused")
+    }
+    found.Skip
+}
+
+test "a kernel command line token skips every command but the spared" {
+    const root = scratchDirectory()
+    put(root + "/cmdline", "root=x sing.portable=1 quiet", 420)
+    put(
+        root + "/vendor/atomd.args",
+        "skip-on-cmdline sing.portable=1 except status,version,-v\n",
+        420
+    )
+    expect(skipped(root, "run"))
+    expect(!skipped(root, "status"))
+    put(root + "/cmdline", "root=x sing.portable=10", 420)
+    expect(!skipped(root, "run"))
+}
+
+fn hooked(directory String, limit u64) String {
+    failureOf(RunHooks(
+            "kernel",
+            directory,
+            "staged",
+            texts.Split("ATOM_TEST=yes", 10),
+            limit
+        ))
+}
+
+test "hooks run in order from the root, linked ones too" {
+    const root = scratchDirectory()
+    const directory = root + "/kernel.d"
+    makeAll(directory)
+    const script = "#!/bin/sh\necho \"$1 $ATOM_TEST $(pwd)\" >> " + root +
+        "/ran\n"
+    put(root + "/libexec/hook", script, 493)
+    linux.SymbolicLink("../libexec/hook", directory + "/50-linked") else {
+        panic("no link")
+    }
+    put(directory + "/plain", "#!/bin/sh\nexit 1\n", 420)
+    makeAll(directory + "/sub")
+    linux.SymbolicLink("missing", directory + "/dangling") else {
+        panic("no link")
+    }
+    expect(hooked(directory, HookTimeout()) == "")
+    expect(TextOrNothing(root + "/ran") == "staged yes /\n")
+    expect(hooked(root + "/absent", HookTimeout()) == "")
+}
+
+test "a failing or stuck hook stops the rest and says why" {
+    const directory = scratchDirectory()
+    put(directory + "/10-bad", "#!/bin/sh\necho no space\nexit 3\n", 493)
+    put(directory + "/20-next", "#!/bin/sh\ntouch " + directory + "/x\n", 493)
+    expect(
+        hooked(directory, HookTimeout()) ==
+        "kernel hook 10-bad staged: exit status 3: no space\n"
+    )
+    expect(Missing(directory + "/x"))
+    put(directory + "/10-bad", "#!/bin/sh\nexec sleep 5\n", 493)
+    expect(
+        hooked(directory, 100) ==
+        "kernel hook 10-bad staged: signal: killed: "
+    )
+}
+
+fn sourceAt(label String, path String) Source {
+    Source {
+        Label = text.Copy(label)
+        Path = text.Copy(path)
+        Argv = texts.NewList()
+        Max = 0
+    }
+}
+
+fn sourceRun(label String, argv String) Source {
+    Source { Label = label + "" Path = "" Argv = wordsOf(argv) Max = 0 }
+}
+
+test "a bundle is whole on disk and short in a QR code" {
+    const root = scratchDirectory()
+    put(root + "/cmdline", "root=/dev/mapper/vroot roothash=abc quiet\n", 420)
+    var sources = NoSources()
+    sources.Append(sourceAt("cmdline", root + "/cmdline"))
+    sources.Append(sourceRun("dmesg", "printf|a\\nb\\nc\\nd\\ne\\n"))
+    sources.Append(sourceRun("failed-units", "printf|logs.service\\n"))
+    sources.Append(sourceRun("raw", "printf|%s|a;b,c $HOME"))
+    sources.Append(sourceAt("missing", root + "/nope"))
+    const bundle = Collect("boot", "verity: corrupted", sources, 1751414400)
+    const full = bundle.Full()
+    expect(text.StartsWith(
+            full,
+            "ATOM-DIAG stage=boot when=2025-07-02T00:00:00Z\n" +
+            "error: verity: corrupted\n\n===== cmdline =====\nroot=/dev"
+        ))
+    expect(text.Contains(full, "===== raw =====\na;b,c $HOME\n"))
+    expect(text.EndsWith(full, "===== missing =====\n"))
+    expect(text.ByteLen(bundle.ID()) == 8)
+    const compact = bundle.Compact(3)
+    expect(
+        compact == "stage: boot\nerror: verity: corrupted\nid: " +
+        bundle.ID() + "\nwhen: 2025-07-02T00:00:00Z\n" +
+        "cmdline: root=/dev/mapper/vroot roothash=abc quiet\n" +
+        "failed: logs.service\ndmesg-tail:\nc\nd\ne\n"
+    )
+    expect(unwrapped(EncodeQRPayload(compact)) == compact)
+}
+
+fn unwrapped(payload String) String {
+    const halves = texts.Cut(payload, "\n")
+    expect(halves.Before == "ATOM-FAIL v1")
+    const packed = bytes.DecodeBase64URL(halves.After) else {
+        panic("not base64")
+    }
+    const plain = flate.Decompress(.Gzip, packed, 1048576) else {
+        panic("not gzip")
+    }
+    texts.Lossy(plain)
+}
+
+test "the kernel log shrinks until the QR code holds the report" {
+    var log = ""
+    var line u64 = 0
+    while line < 2000 {
+        log = log + "kernel: noisy line " +
+            texts.FormatUnsigned(line * 7919 % 104729, 16) + "\n"
+        line += 1
+    }
+    const bundle = Bundle {
+        Stage = "boot"
+        Error = "verity corrupted"
+        When = "2026-07-03T00:00:00Z"
+        Labels = wordsOf("cmdline|dmesg")
+        Contents = texts.Split("roothash=deadbeef|" + log, 124)
+    }
+    fits(bundle, 300)
+    fits(bundle, 450)
+    fits(bundle, 1800)
+    expect(bundle.CompactWithin(1).Lines == 0)
+    expect(bundle.CompactWithin(1800).Lines == 40)
+}
+
+fn fits(bundle Bundle, budget u64) void {
+    const fitted = bundle.CompactWithin(budget)
+    expect(text.ByteLen(fitted.Encoded) <= budget)
+    expect(text.Contains(fitted.Compact, "cmdline: roothash=deadbeef"))
+}
+
+fn loadedSources(content String) Result<Sources, String> {
+    const path = scratchDirectory() + "/sources.json"
+    put(path, content, 420)
+    LoadSources(path)
+}
+
+test "a list of logs is read and checked" {
+    const good = loadedSources(
+        "[{\"label\":\"failed\",\"argv\":[\"atomctl\",\"list-failed\"]}," +
+        "{\"label\":\"session\",\"path\":\"/run/boot.log\",\"max\":9}]"
+    ) else {
+        panic("refused")
+    }
+    expect(good.Len() == 2 && good.At(0).Argv.At(1) == "list-failed")
+    expect(good.At(1).Max == 9 && good.At(1).Path == "/run/boot.log")
+    const wrong = wordsOf(
+        "[{\"label\":\"x\"}]|[{\"path\":\"/a\"}]|{|" +
+        "[{\"label\":\"x\",\"path\":\"/a\",\"argv\":[\"b\"]}]"
+    )
+    var index = 0
+    while index < wrong.Len() {
+        match loadedSources(wrong.At(index)) {
+            Ok(_): panic("accepted " + wrong.At(index))
+            Err(_): {}
+        }
+        index += 1
+    }
+}

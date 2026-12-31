@@ -1,0 +1,1 @@
+{"rootfs":{"current":"v400","pending":"v401","boot_attempts":0,"max_attempts":3,"last_known_good":"","rollback":"v399"},"kernelcache":{"current_version":400,"pending_version":401,"state":"updating"}}

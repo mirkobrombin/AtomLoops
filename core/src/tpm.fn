@@ -1,0 +1,565 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// Names the secret an authorized start of SIX gets back from the TPM.
+const LaunchSecret = "SIX-MEASURED-BOOT-v1"
+
+// The error of a handle that holds what somebody else put there.
+const ForeignObject =
+    "the SIX launch handle holds an object this system did not create"
+
+// The error of a handle that is already in use.
+const OccupiedHandle =
+    "the SIX launch handle already holds an authorization"
+
+const handleError u64 = 139
+
+// The values the platform registers have to hold for the TPM to give the
+// secret back: SHA-256 digests in hexadecimal.
+struct LaunchPolicy {
+    // Holds the state of Secure Boot.
+    PCR7 String
+    // Holds the kernel image.
+    PCR8 String
+    // Holds the first measurement of the kernel.
+    PCR9 String
+    // Holds the second one.
+    PCR10 String
+    // Holds the third one.
+    PCR11 String
+
+    // Returns the policy digest the TPM computes for these registers.
+    fn Digest(self) own bytes.Bytes {
+        var values = newWords()
+        values.hex(self.PCR7)
+        values.hex(self.PCR8)
+        values.hex(self.PCR9)
+        values.hex(self.PCR10)
+        values.hex(self.PCR11)
+        var policy = newWords()
+        for index in 0..8 {
+            policy.u32(0)
+        }
+        policy.u32(383)
+        policy.put(registerSelection())
+        policy.put(Sum(values.done()))
+        Sum(policy.done())
+    }
+}
+
+// Selects registers 7 to 11 of the SHA-256 bank.
+fn registerSelection() own bytes.Bytes {
+    var out = newWords()
+    out.u32(1)
+    out.u16(11)
+    out.u8(3)
+    out.u8(128)
+    out.u8(15)
+    out.u8(0)
+    out.done()
+}
+
+// Extends a register, both given and returned in hexadecimal.
+fn ExtendRegister(register String, digest String) String {
+    var words = newWords()
+    words.hex(register)
+    words.hex(digest)
+    HexSum(words.done())
+}
+
+// Returns a register nothing was measured into.
+fn ZeroRegister() String {
+    text.Repeat("0", 64)
+}
+
+// Reads a platform register from sysfs.
+fn ReadRegister(directory String, index i32) Result<String, String> {
+    const value = texts.TrimSpace(ReadText(f"${directory}/${index}")?)
+    if text.ByteLen(value) != 64 || !hexDigest(texts.Lower(value)) {
+        return .Err(f"PCR ${index} is not a SHA-256 value")
+    }
+    .Ok(texts.Lower(value))
+}
+
+// Builds the big-endian words of a TPM command.
+struct tpmWords {
+    builder own bytes.Builder
+
+    fn u8(&self, value u64) void {
+        self.builder.WriteByte(value) else {
+            panic("TPM command too long")
+        }
+    }
+
+    fn u16(&self, value u64) void {
+        self.u8(value / 256 % 256)
+        self.u8(value % 256)
+    }
+
+    fn u32(&self, value u64) void {
+        self.u16(value / 65536 % 65536)
+        self.u16(value % 65536)
+    }
+
+    fn put(&self, data bytes.Bytes) void {
+        self.builder.Write(data) else {
+            panic("TPM command too long")
+        }
+    }
+
+    // Adds data after its length.
+    fn sized(&self, data bytes.Bytes) void {
+        self.u16(LengthOf(data))
+        self.put(data)
+    }
+
+    fn hex(&self, value String) void {
+        const data = texts.FromHex(value) else {
+            panic("a digest is not hexadecimal")
+        }
+        self.put(data)
+    }
+
+    fn done(&self) own bytes.Bytes {
+        const data = self.builder.Finish() else {
+            panic("TPM command too long")
+        }
+        data
+    }
+}
+
+fn newWords() tpmWords {
+    wordsUpTo(8192)
+}
+
+// Makes room for words of a known size.
+fn wordsUpTo(size u64) tpmWords {
+    const builder = bytes.NewBuilder(size) else {
+        panic("out of memory")
+    }
+    tpmWords { builder }
+}
+
+// Reads the words of an answer.
+struct tpmAnswer {
+    data own bytes.Bytes
+    at u64
+
+    fn number(&self, size u64) Result<u64, String> {
+        var value u64 = 0
+        for index in 0..size {
+            const byte = self.data.At(self.at + index) else {
+                return .Err("truncated TPM structure")
+            }
+            value = value * 256 + byte
+        }
+        self.at += size
+        .Ok(value)
+    }
+
+    fn sized(&self) Result<own bytes.Bytes, String> {
+        const size = self.number(2)?
+        const part = self.data.Slice(self.at, self.at + size) else {
+            return .Err("truncated TPM structure")
+        }
+        self.at += size
+        .Ok(part)
+    }
+}
+
+// Why the TPM refused a command: its code, or 0 when the command did not
+// get that far.
+struct tpmFailure {
+    text String
+    code u64
+}
+
+fn tpmBroken(words String) tpmFailure {
+    tpmFailure { text = text.Copy(words) code = 0 }
+}
+
+// Tells whether something is at a handle, and its name in hexadecimal.
+struct HeldObject {
+    // Tells that the handle is in use.
+    Present bool
+    // Identifies the object.
+    Name String
+}
+
+// Keeps the authorization to start SIX: a real TPM, or a stand-in.
+contract LaunchDevice {
+    // Opens the device.
+    fn Open(&self) Result<void, String>
+
+    // Closes it, and forgets what was prepared but not kept.
+    fn Close(&self) void
+
+    // Looks at a persistent handle.
+    fn Name(&self, handle u64) Result<HeldObject, String>
+
+    // Seals the secret to a policy and returns the name of the object.
+    fn Prepare(&self, policy LaunchPolicy) Result<String, String>
+
+    // Keeps the prepared object at a handle that is free.
+    fn Persist(&self, handle u64) Result<void, String>
+
+    // Removes the object from a handle, only when it has that name.
+    fn Remove(&self, handle u64, name String) Result<void, String>
+}
+
+// Keeps the authorization in the TPM of the computer.
+struct TPMDevice implements LaunchDevice {
+    // Names the device, or the socket of a simulator.
+    Path String
+    descriptor i32
+    parent u64
+    object u64
+
+    // Opens the TPM.
+    fn Open(&self) Result<void, String> {
+        const status = linux.Status(self.Path) else error {
+            return .Err(statFailure(self.Path, error))
+        }
+        const kind = status.Mode / 4096
+        if kind == 12 {
+            const link = linux.ConnectLocal(self.Path, 0) else error {
+                return .Err(openFailure(self.Path, error))
+            }
+            self.descriptor = link
+            return .Ok
+        }
+        const opened = linux.OpenToUpdate(self.Path) else error {
+            return .Err(openFailure(self.Path, error))
+        }
+        self.descriptor = opened
+        .Ok
+    }
+
+    // Closes the TPM.
+    fn Close(&self) void {
+        if self.descriptor < 0 return
+        self.release()
+        linux.CloseDescriptor(self.descriptor)
+        self.descriptor = -1
+    }
+
+    // Looks at a persistent handle.
+    fn Name(&self, handle u64) Result<HeldObject, String> {
+        const empty = bytes.FromText("")
+        const sent = self.command(371, handle, 0, false, empty)
+        match sent {
+            Ok(found): {
+                var answer = found
+                discard answer.sized()?
+                const name = answer.sized()?
+                .Ok(HeldObject { Present = true Name = hexOf(name) })
+            }
+            Err(why): {
+                if why.code % 256 == handleError && why.code != 0 {
+                    return .Ok(HeldObject { Present = false Name = "" })
+                }
+                .Err(text.Copy(why.text))
+            }
+        }
+    }
+
+    // Seals the secret to a policy.
+    fn Prepare(&self, policy LaunchPolicy) Result<String, String> {
+        const parent = self.createPrimary() else reason {
+            return .Err("create the sealing parent: " + reason)
+        }
+        self.parent = parent
+        const sealed = self.create(parent, policy.Digest()) else reason {
+            self.release()
+            return .Err("seal the launch secret: " + reason)
+        }
+        match self.load(parent, sealed) {
+            Ok(name): .Ok(name)
+            Err(reason): {
+                self.release()
+                .Err("load the sealed object: " + reason)
+            }
+        }
+    }
+
+    // Keeps the prepared object.
+    fn Persist(&self, handle u64) Result<void, String> {
+        const held = self.Name(handle)?
+        if held.Present return .Err(OccupiedHandle)
+        self.evict(self.object, handle)
+    }
+
+    // Removes the object with a name.
+    fn Remove(&self, handle u64, name String) Result<void, String> {
+        const held = self.Name(handle)?
+        if !held.Present return .Ok
+        if name == "" || held.Name != name return .Err(ForeignObject)
+        self.evict(handle, handle)
+    }
+
+    fn release(&self) void {
+        if self.object != 0 {
+            self.flush(self.object)
+        }
+        if self.parent != 0 {
+            self.flush(self.parent)
+        }
+        self.object = 0
+        self.parent = 0
+    }
+
+    fn createPrimary(&self) Result<u64, String> {
+        var shape = newWords()
+        shape.u16(35)
+        shape.u16(11)
+        shape.u32(197746)
+        shape.u16(0)
+        shape.u16(6)
+        shape.u16(128)
+        shape.u16(67)
+        shape.u16(16)
+        shape.u16(3)
+        shape.u16(16)
+        shape.u16(0)
+        shape.u16(0)
+        var secret = newWords()
+        secret.u32(0)
+        var body = newWords()
+        body.sized(secret.done())
+        body.sized(shape.done())
+        body.u16(0)
+        body.u32(0)
+        const sent = self.asked(305, 1073741825, 0, body.done())?
+        var answer = sent
+        const handle = answer.number(4) else {
+            return .Err("short CreatePrimary response")
+        }
+        .Ok(handle)
+    }
+
+    // Returns the private part and the public part, as Load takes them.
+    fn create(
+        &self,
+        parent u64,
+        policy bytes.Bytes
+    ) Result<own bytes.Bytes, String> {
+        var secret = newWords()
+        secret.u16(0)
+        secret.sized(bytes.FromText(LaunchSecret))
+        var shape = newWords()
+        shape.u16(8)
+        shape.u16(11)
+        shape.u32(1042)
+        shape.sized(policy)
+        shape.u16(16)
+        shape.u16(0)
+        var body = newWords()
+        body.sized(secret.done())
+        body.sized(shape.done())
+        body.u16(0)
+        body.u32(0)
+        const sent = self.asked(339, parent, 0, body.done())?
+        var answer = sent
+        const size = answer.number(4) else {
+            return .Err("short Create response")
+        }
+        discard size
+        var out = newWords()
+        out.sized(answer.sized()?)
+        out.sized(answer.sized()?)
+        .Ok(out.done())
+    }
+
+    // Loads the sealed object and returns its name.
+    fn load(
+        &self,
+        parent u64,
+        sealed bytes.Bytes
+    ) Result<String, String> {
+        const sent = self.asked(343, parent, 0, sealed)?
+        var answer = sent
+        const handle = answer.number(4) else {
+            return .Err("short Load response")
+        }
+        self.object = handle
+        const size = answer.number(4) else {
+            return .Err("short Load response")
+        }
+        discard size
+        .Ok(hexOf(answer.sized()?))
+    }
+
+    fn flush(&self, handle u64) void {
+        var body = newWords()
+        body.u32(handle)
+        match self.command(357, 0, 0, false, body.done()) {
+            Ok(_): {}
+            // The TPM drops it anyway when the device closes.
+            Err(_): {}
+        }
+    }
+
+    fn evict(&self, object u64, handle u64) Result<void, String> {
+        var body = newWords()
+        body.u32(handle)
+        discard self.asked(288, 1073741825, object, body.done())?
+        .Ok
+    }
+
+    // Sends a command authorized by the empty password.
+    fn asked(
+        &self,
+        code u64,
+        first u64,
+        second u64,
+        body bytes.Bytes
+    ) Result<tpmAnswer, String> {
+        match self.command(code, first, second, true, body) {
+            Ok(answer): .Ok(answer)
+            Err(why): .Err(text.Copy(why.text))
+        }
+    }
+
+    fn command(
+        &self,
+        code u64,
+        first u64,
+        second u64,
+        authorized bool,
+        body bytes.Bytes
+    ) Result<tpmAnswer, tpmFailure> {
+        var rest = newWords()
+        if first != 0 {
+            rest.u32(first)
+        }
+        if second != 0 {
+            rest.u32(second)
+        }
+        if authorized {
+            rest.u32(9)
+            rest.u32(1073741833)
+            rest.u16(0)
+            rest.u8(0)
+            rest.u16(0)
+        }
+        rest.put(body)
+        const data = rest.done()
+        var whole = newWords()
+        whole.u16(32770 if authorized else 32769)
+        whole.u32(LengthOf(data) + 10)
+        whole.u32(code)
+        whole.put(data)
+        self.transmit(whole.done())
+    }
+
+    fn transmit(
+        &self,
+        command bytes.Bytes
+    ) Result<tpmAnswer, tpmFailure> {
+        linux.WriteAll(self.descriptor, command) else error {
+            const number = linux.ErrorNumber(error)
+            return .Err(tpmBroken("write: " + linux.ErrorText(number)))
+        }
+        const builder = bytes.NewBuilder(8192) else {
+            return .Err(tpmBroken("out of memory"))
+        }
+        var all = builder
+        self.receive(&all, 10, "short TPM response") else why {
+            return .Err(why)
+        }
+        const data = all.Finish() else {
+            return .Err(tpmBroken("out of memory"))
+        }
+        wholeAnswer(self.descriptor, data)
+    }
+
+    fn receive(
+        &self,
+        &all bytes.Builder,
+        wanted u64,
+        short String
+    ) Result<void, tpmFailure> {
+        while true {
+            const have = all.Len() else 0
+            if have >= wanted return .Ok
+            const part = readTPM(self.descriptor, short)?
+            all.Write(part) else {
+                return .Err(tpmBroken("TPM response too long"))
+            }
+        }
+        .Ok
+    }
+}
+
+fn readTPM(
+    descriptor i32,
+    short String
+) Result<own bytes.Bytes, tpmFailure> {
+    const part = linux.ReadSome(descriptor, 4096) else error {
+        const number = linux.ErrorNumber(error)
+        return .Err(tpmBroken("read: " + linux.ErrorText(number)))
+    }
+    if LengthOf(part) == 0 return .Err(tpmBroken(short))
+    .Ok(part)
+}
+
+// Reads what is left of an answer, whose header says its length.
+fn wholeAnswer(
+    descriptor i32,
+    begun bytes.Bytes
+) Result<tpmAnswer, tpmFailure> {
+    const copy = begun.Copy() else {
+        return .Err(tpmBroken("out of memory"))
+    }
+    var head = tpmAnswer { data = copy at = 2 }
+    const size = head.number(4) else 0
+    const code = head.number(4) else 0
+    if size < 10 || size > 4096 {
+        return .Err(tpmBroken(f"TPM response of ${size} bytes"))
+    }
+    var out = newWords()
+    out.put(begun)
+    var have = LengthOf(begun)
+    while have < size {
+        const part = readTPM(descriptor, "truncated TPM response")?
+        have += LengthOf(part)
+        out.put(part)
+    }
+    if code != 0 {
+        const words = "TPM returned 0x" + hexNumber(code)
+        return .Err(tpmFailure { text = words code })
+    }
+    .Ok(tpmAnswer { data = out.done() at = 10 })
+}
+
+fn hexNumber(value u64) String {
+    format.U64Base(value, 16)
+}
+
+fn hexOf(data bytes.Bytes) String {
+    texts.Hex(data)
+}
+
+fn statFailure(path String, error linux.Error) String {
+    gofiles.PathFailure("stat", path, error)
+}
+
+fn openFailure(path String, error linux.Error) String {
+    gofiles.PathFailure("open", path, error)
+}
+
+// Makes the launch device of a computer, not opened yet.
+fn NewTPMDevice(machine Machine) TPMDevice {
+    TPMDevice {
+        Path = text.Copy(machine.TPM)
+        descriptor = -1
+        parent = 0
+        object = 0
+    }
+}

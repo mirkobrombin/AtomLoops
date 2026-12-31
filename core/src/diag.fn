@@ -1,0 +1,377 @@
+package atomcore
+
+import flate
+import gojson
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// One log to collect: a file, or a program run directly whose standard
+// output is kept.
+struct Source {
+    // Names the section it fills.
+    Label String
+    // Names the file to read; empty means `Argv` is run instead.
+    Path String
+    // Holds the program and its arguments.
+    Argv texts.List
+    // Keeps only this many bytes from the end; 0 keeps everything.
+    Max i64
+}
+
+fn copySource(source Source) Source {
+    Source {
+        Label = text.Copy(source.Label)
+        Path = text.Copy(source.Path)
+        Argv = source.Argv.Copy()
+        Max = source.Max
+    }
+}
+
+struct sourceNode {
+    value Source
+    next Option<own sourceNode>
+}
+
+fn sourceAfter(
+    $node Option<own sourceNode>,
+    $value Source
+) Option<own sourceNode> {
+    match node {
+        None: .Some(own sourceNode { value = value next = .None })
+        Some(found): {
+            const sourceNode { value as kept next } = found
+            const rest = sourceAfter($next, $value)
+            .Some(own sourceNode { value = kept next = rest })
+        }
+    }
+}
+
+fn sourceFrom(node Option<own sourceNode>, index i32) Source {
+    match node {
+        None: {
+            Source { Label = "" Path = "" Argv = texts.NewList() Max = 0 }
+        }
+        Some(found): {
+            if index == 0 return copySource(found.value)
+            sourceFrom(found.next, index - 1)
+        }
+    }
+}
+
+// The logs to collect, in order.
+struct Sources {
+    head Option<own sourceNode>
+    count i32
+
+    // Counts the logs.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the log at an index.
+    fn At(self, index i32) Source {
+        sourceFrom(self.head, index)
+    }
+
+    // Adds a log at the end.
+    fn Append(&self, $value Source) void {
+        const previous = replace self.head with .None
+        self.head = sourceAfter($previous, $value)
+        self.count += 1
+    }
+}
+
+// An empty list of logs.
+fn NoSources() Sources {
+    Sources { head = .None count = 0 }
+}
+
+// What every Linux system offers: the kernel command line and the kernel
+// log. A distribution adds its own with LoadSources.
+fn DefaultSources() Sources {
+    var out = NoSources()
+    out.Append(Source {
+        Label = "cmdline"
+        Path = "/proc/cmdline"
+        Argv = texts.NewList()
+        Max = 0
+    })
+    var command = texts.NewList()
+    command.Append("dmesg")
+    out.Append(Source {
+        Label = "dmesg"
+        Path = ""
+        Argv = command
+        Max = 65536
+    })
+    out
+}
+
+fn sourceOf(
+    &decoder gojson.Decoder,
+    value gojson.Value
+) Source {
+    const fields = FieldsOf("Source", "")
+    var argv = noWords()
+    var out = Source { Label = "" Path = "" Argv = texts.NewList() Max = 0 }
+    match decoder.Object(value, gojson.Top("diag.Source")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                fields.Word(&decoder, member, "label", &out.Label)
+                fields.Word(&decoder, member, "path", &out.Path)
+                fields.words(&decoder, member, "argv", &argv)
+                fields.Number(&decoder, member, "max", &out.Max)
+            }
+        }
+        None: {}
+    }
+    out.Argv = argv.Items.Copy()
+    out
+}
+
+fn parseSources(content String) Result<Sources, String> {
+    const opened = gojson.NewTextDecoder(content) else reason {
+        return .Err(reason)
+    }
+    var decoder = opened
+    var out = NoSources()
+    match decoder.List(decoder.Root(), gojson.Top("[]diag.Source")) {
+        Some(found): {
+            var items = found
+            while items.Next(decoder) {
+                out.Append(sourceOf(&decoder, items.Value))
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason)
+    }
+    .Ok(out)
+}
+
+// Reads a JSON array of logs to collect. Each has a label and either a
+// path or an argument list.
+fn LoadSources(path String) Result<Sources, String> {
+    const content = ReadText(path) else reason {
+        return .Err(reason)
+    }
+    const sources = parseSources(content) else reason {
+        return .Err(path + ": " + reason)
+    }
+    var index = 0
+    while index < sources.Len() {
+        const source = sources.At(index)
+        if source.Label == "" {
+            return .Err(
+                path + ": source " + format.I32(index) + " has no label"
+            )
+        }
+        if (source.Path == "") == (source.Argv.Len() == 0) {
+            return .Err(
+                path + ": source " + source.Label +
+                " needs exactly one of path and argv"
+            )
+        }
+        index += 1
+    }
+    .Ok(sources)
+}
+
+// Everything collected for one failure.
+struct Bundle {
+    // Names the stage that failed, such as `boot` or `install`.
+    Stage String
+    // Holds the one-line error already known; it may be empty.
+    Error String
+    // Tells when it was collected, in RFC 3339.
+    When String
+    // Holds the labels of the sections, in order.
+    Labels texts.List
+    // Holds what each section collected, in the same order.
+    Contents texts.List
+}
+
+fn toolOutput(argv texts.List) String {
+    var arguments = ""
+    var index = 0
+    while index < argv.Len() {
+        arguments = arguments + argv.At(index) + "\0"
+        index += 1
+    }
+    var tool = linux.NewTool(argv.At(0), arguments)
+    tool.Limit = 16777216
+    tool.Split = true
+    const end = linux.RunTool(tool) else {
+        return ""
+    }
+    text.Copy(end.Output)
+}
+
+fn lastBytes(value String, limit i64) String {
+    const most = u64.From(limit) else {
+        return text.Copy(value)
+    }
+    const size = text.ByteLen(value)
+    if most == 0 || size <= most return text.Copy(value)
+    texts.Slice(value, size - most, size)
+}
+
+// Reads every log as far as it goes. The moment is in seconds since 1970.
+fn Collect(
+    stage String,
+    reason String,
+    sources Sources,
+    now i64
+) Bundle {
+    var out = Bundle {
+        Stage = text.Copy(stage)
+        Error = text.Copy(reason)
+        When = Timestamp(now)
+        Labels = texts.NewList()
+        Contents = texts.NewList()
+    }
+    var index = 0
+    while index < sources.Len() {
+        const source = sources.At(index)
+        index += 1
+        var content = ""
+        if source.Path != "" {
+            content = TextOrNothing(source.Path)
+        }
+        if source.Path == "" && source.Argv.Len() > 0 {
+            content = toolOutput(source.Argv)
+        }
+        out.Labels.Append(text.Copy(source.Label))
+        out.Contents.Append(lastBytes(content, source.Max))
+    }
+    out
+}
+
+fn trimmedEnd(value String) String {
+    var size = text.ByteLen(value)
+    while size > 0 && texts.ByteAt(value, size - 1) == 10 {
+        size -= 1
+    }
+    texts.Slice(value, 0, size)
+}
+
+fn lastLines(value String, count i32) String {
+    const lines = texts.Split(trimmedEnd(value), 10)
+    if lines.Len() <= count return texts.Join(lines, "\n")
+    var kept = texts.NewList()
+    var index = lines.Len() - count
+    while index < lines.Len() {
+        kept.Append(text.Copy(lines.At(index)))
+        index += 1
+    }
+    texts.Join(kept, "\n")
+}
+
+// A compact report and its form for a QR code.
+struct Fitted {
+    // Holds the report as text.
+    Compact String
+    // Holds the report as the QR code carries it.
+    Encoded String
+    // Counts the kernel log lines that were kept.
+    Lines i32
+}
+
+methods Bundle {
+    // Returns the first eight hex digits of the SHA-256 of the whole
+    // bundle, which tie a scanned report to the bundle on disk.
+    fn ID(self) String {
+        texts.Slice(HexSum(bytes.FromText(self.Full())), 0, 8)
+    }
+
+    // Renders the whole bundle as text.
+    fn Full(self) String {
+        var out = "ATOM-DIAG stage=" + self.Stage + " when=" + self.When +
+            "\n"
+        if self.Error != "" {
+            out = out + "error: " + self.Error + "\n"
+        }
+        var index = 0
+        while index < self.Labels.Len() {
+            const content = self.Contents.At(index)
+            out = out + "\n===== " + self.Labels.At(index) + " =====\n" +
+                content
+            if content != "" && !text.EndsWith(content, "\n") {
+                out += "\n"
+            }
+            index += 1
+        }
+        out
+    }
+
+    fn section(self, label String) String {
+        const index = self.Labels.Find(label)
+        if index < 0 return ""
+        self.Contents.At(index)
+    }
+
+    // Returns the essential report: the stage, the error, the kernel
+    // command line, the failed units, the last lines of the kernel log
+    // and the id of the bundle.
+    fn Compact(self, lines i32) String {
+        var out = "stage: " + self.Stage + "\n"
+        if self.Error != "" {
+            out = out + "error: " + self.Error + "\n"
+        }
+        out = out + "id: " + self.ID() + "\nwhen: " + self.When + "\n"
+        const cmdline = texts.TrimSpace(self.section("cmdline"))
+        if cmdline != "" {
+            out = out + "cmdline: " + cmdline + "\n"
+        }
+        const failed = texts.Fields(self.section("failed-units"))
+        if failed.Len() > 0 {
+            out = out + "failed: " + texts.Join(failed, " ") + "\n"
+        }
+        const log = self.section("dmesg")
+        if log != "" && lines > 0 {
+            out = out + "dmesg-tail:\n" + lastLines(log, lines) + "\n"
+        }
+        out
+    }
+
+    // Returns the compact report with as many kernel log lines, at most
+    // forty, as leave the encoded form within a number of bytes, so that
+    // one QR code holds it.
+    fn CompactWithin(self, budget u64) Fitted {
+        var lines = 40
+        while true {
+            const compact = self.Compact(lines)
+            const encoded = EncodeQRPayload(compact)
+            if text.ByteLen(encoded) <= budget || lines == 0 {
+                return Fitted {
+                    Compact = compact
+                    Encoded = encoded
+                    Lines = lines
+                }
+            }
+            lines = if lines < 4 { 0 } else { lines - 4 }
+        }
+        Fitted { Compact = "" Encoded = "" Lines = 0 }
+    }
+}
+
+// Wraps a report for a QR code: a line that says what follows, then the
+// gzip of the report as base64url without padding.
+fn EncodeQRPayload(payload String) String {
+    const packed = flate.Compress(
+        .Gzip,
+        flate.DefaultCompression(),
+        bytes.FromText(payload)
+    ) else {
+        return ""
+    }
+    const encoded = bytes.EncodeBase64URL(packed) else {
+        return ""
+    }
+    "ATOM-FAIL v1\n" + encoded
+}

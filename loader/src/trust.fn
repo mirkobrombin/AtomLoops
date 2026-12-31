@@ -1,0 +1,97 @@
+package loader
+
+// Reads the key that signs images: the one the root key vouches for, or the
+// root key itself when there is no valid certificate.
+fn signingKey(m machine, root *file) [32]u8 {
+    const certificate = readFile(m, root, "signing-cert.json", "")
+    const signature = readFile(m, root, "signing-cert.json", ".sig")
+    const key = vouchedKey(certificate.data, signature.data, rootKey())
+    release(m, certificate)
+    release(m, signature)
+    const found = key else rootKey()
+    found
+}
+
+fn vouchedKey(
+    certificate region,
+    signature region,
+    root [32]u8
+) Option< [32]u8> {
+    var trusted = root
+    if !verified(certificate, signature, regionOf(&trusted)) return .None
+    decodeKey(stringValue(certificate, "\"signing_pubkey\""))
+}
+
+const versionCounter u64 = 0x0150A701
+const logCounter u64 = 0x0150A702
+
+fn trustedModuleOf(m machine) *void {
+    located(m, trustedModuleKind())
+}
+
+// Writes the command that reads eight bytes of a counter which authorizes its
+// own read, and returns its length.
+fn formatCounterRead(command region, index u64) usize {
+    putBig(command, 0, 2, 0x8002)
+    putBig(command, 2, 4, 35)
+    putBig(command, 6, 4, 0x14E)
+    putBig(command, 10, 4, index)
+    putBig(command, 14, 4, index)
+    putBig(command, 18, 4, 9)
+    putBig(command, 22, 4, 0x40000009)
+    putBig(command, 26, 5, 0)
+    putBig(command, 31, 2, 8)
+    putBig(command, 33, 2, 0)
+    35
+}
+
+fn counterFrom(answer region) Option<u64> {
+    if big(answer, 6, 4) != 0 return .None
+    const size = sizeFrom(big(answer, 14, 2))
+    if size == 0 || size + 16 > answer.size return .None
+    .Some(big(answer, 16, size if size < 8 else 8))
+}
+
+// Reads a counter of the TPM. There is none without a TPM, and then nothing
+// can be enforced.
+fn counterOf(m machine, index u64) Option<u64> {
+    const found = trustedModuleOf(m)
+    if isNull(found) return .None
+    var command [64]u8 = [0; 64]
+    var answer [256]u8 = [0; 256]
+    const size = formatCounterRead(regionOf(&command), index)
+    const count = u32.From(u64.From(size)) else 0
+    // SAFETY: both stretches live through the call with these lengths.
+    unsafe {
+        const tpm = pointerCast<*trustedModule>(found)
+        const submit = (*tpm).submit
+        const request = addressOf(command[0])
+        const reply = addressOf(answer[0])
+        if !success(submit(tpm, count, request, 256, reply)) return .None
+    }
+    counterFrom(regionOf(&answer))
+}
+
+// Adds the image to register 8 of the TPM. A machine without a TPM starts all
+// the same.
+fn measure(m machine, image region) bool {
+    const found = trustedModuleOf(m)
+    if isNull(found) return false
+    var event [64]u8 = [0; 64]
+    const record = regionOf(&event)
+    putLittle(record, 0, 4, 41)
+    putLittle(record, 4, 4, 14)
+    putLittle(record, 8, 2, 1)
+    putLittle(record, 10, 4, 8)
+    putLittle(record, 14, 4, 0x80000003)
+    discard putText(record, 18, "atom-loader:kernelcache")
+    // SAFETY: the firmware reads the image and the event during the call.
+    unsafe {
+        const tpm = pointerCast<*trustedModule>(found)
+        const extend = (*tpm).extend
+        const address = u64.From(pointerAddress(image.base))
+        return success(
+            extend(tpm, 0, address, u64.From(image.size), record.base)
+        )
+    }
+}

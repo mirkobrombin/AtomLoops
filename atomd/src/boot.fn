@@ -1,0 +1,98 @@
+package main
+
+import atomcore
+import linux
+import std.text
+import texts
+
+// Writes an event of the boot. The collector of the log may still be
+// starting, so this waits for it a little.
+fn recordBoot(code u64) void {
+    for _ in 0..50 {
+        const record = atomcore.NewLogRecord(atomcore.LogAtomd, code)
+        match atomcore.EmitLog(atomcore.LogSocket, record) {
+            Ok: {
+                return
+            }
+            Err(_): linux.Pause(100)
+        }
+    }
+}
+
+// Tells a boot loader that keeps the state of its slots on the disk that
+// the slot it started works.
+fn markSlot(machine atomcore.Machine) void {
+    match atomcore.MarkBootedSlot(machine, "/sys/block", "/dev") {
+        Ok(line): {
+            if line != "" {
+                atomcore.Say("atomd: " + line)
+            }
+        }
+        Err(reason): atomcore.Note("atomd: boot slot: " + reason)
+    }
+}
+
+fn restartWith(command String) i32 {
+    const words = texts.Fields(command)
+    if words.Len() == 0 return 1
+    recordBoot(atomcore.LogUpdateReboot)
+    const failed = atomcore.RunShown(words)
+    if failed != "" {
+        atomcore.Note(
+            "atomd: reboot after abandoning the candidate: " + failed
+        )
+    }
+    1
+}
+
+fn bootSuccess(arguments texts.List) i32 {
+    var command = commandNamed("boot-success")
+    addHealth(&command)
+    addCounter(&command)
+    addMarker(&command, "boot-success is a no-op")
+    addSlots(
+        &command,
+        "rootfs slot dir (for promote rename + boot-state)",
+        "ESP slot dir (for promote rename + boot-state)"
+    )
+    command.Text(
+        "reboot-command",
+        "",
+        "command run when the booted candidate fails its health gate and is " +
+        "abandoned (empty: stay up)"
+    )
+    if const status = command.Read(arguments) return status
+    const marker = command.Flags.Text("installed-marker")
+    if !isInstalled(marker) {
+        liveSystem(marker, "boot-success is a no-op")
+        return 0
+    }
+    const machine = machineFor(command)
+    const store = counterOf(command)
+    const said = atomcore.BootSuccess(
+        machine,
+        command.Flags.Text("wal"),
+        command.Flags.Text("health-dir"),
+        store,
+        slotsOf(command),
+        atomcore.UnixNow()
+    )
+    match said {
+        Ok(line): {
+            markSlot(machine)
+            recordBoot(atomcore.LogUpdateHealthy)
+            atomcore.Say(line)
+            0
+        }
+        Err(reason): {
+            if text.StartsWith(reason, atomcore.CandidateAbandoned) {
+                recordBoot(atomcore.LogUpdateRollback)
+                atomcore.Note("atomd: " + reason)
+                return restartWith(command.Flags.Text("reboot-command"))
+            }
+            recordBoot(atomcore.LogFail)
+            atomcore.Note("atomd: " + reason)
+            1
+        }
+    }
+}

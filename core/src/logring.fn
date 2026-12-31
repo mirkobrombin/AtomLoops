@@ -1,0 +1,364 @@
+package atomcore
+
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// One block found in the log.
+struct LogEntry {
+    // Holds the header.
+    Header LogHeader
+    // Holds the hash the next block must carry.
+    Hash String
+    // Holds the whole block.
+    Raw own bytes.Bytes
+
+    // Returns a copy.
+    fn Clone(self) LogEntry {
+        LogEntry {
+            Header = self.Header.Clone()
+            Hash = text.Copy(self.Hash)
+            Raw = CopyOf(self.Raw)
+        }
+    }
+}
+
+// The blocks of a log, in the order of their sequence.
+struct LogEntries {
+    // Holds the blocks.
+    All array.Array<LogEntry>
+
+    // Returns the number a new boot should use.
+    fn NextBoot(self) u64 {
+        var most u64 = 0
+        for entry in self.All {
+            if entry.Header.Boot > most {
+                most = entry.Header.Boot
+            }
+        }
+        most + 1
+    }
+
+    // Returns the numbers of the boots, the oldest first.
+    fn Boots(self) array.Array<u64> {
+        var out = array.New<u64>()
+        for entry in self.All {
+            const boot = entry.Header.Boot
+            var known = false
+            for other in out {
+                if other == boot {
+                    known = true
+                }
+            }
+            if !known {
+                out.Push(boot)
+            }
+        }
+        array.Sort(&out, orderOf)
+        out
+    }
+
+    // Checks the chain of hashes over blocks that follow each other, and
+    // looks for a sequence used twice. A gap is not a break: older blocks
+    // may have left the ring.
+    fn Verify(self) array.Array<LogBreak> {
+        var out = array.New<LogBreak>()
+        const count = self.All.Len()
+        for index in 1..count {
+            const before = self.All[index - 1].Header.Clone()
+            const hash = text.Copy(self.All[index - 1].Hash)
+            const header = self.All[index].Header.Clone()
+            if const reason = breakBetween(before, hash, header) {
+                out.Push(LogBreak {
+                    Sequence = header.Sequence
+                    Reason = reason
+                })
+            }
+        }
+        out
+    }
+
+    // Tells whether the newest block is older than the counter of the TPM
+    // allows: somebody put an earlier copy of the ring back.
+    fn RolledBack(self, counter u64) bool {
+        var most u64 = 0
+        for entry in self.All {
+            if entry.Header.Counter > most {
+                most = entry.Header.Counter
+            }
+        }
+        most != 0 && most < counter
+    }
+
+    // Tells whether a block with a sequence is there.
+    fn Has(self, sequence u64) bool {
+        for entry in self.All {
+            if entry.Header.Sequence == sequence return true
+        }
+        false
+    }
+
+    // Puts the blocks in the order of their sequence.
+    fn Sort(&self) void {
+        array.Sort(&self.All, entryOrder)
+    }
+}
+
+// Returns a log without blocks.
+fn NoLogEntries() LogEntries {
+    LogEntries { All = array.New<LogEntry>() }
+}
+
+fn orderOf(left u64, right u64) i32 {
+    if left == right return 0
+    - 1 if left < right else 1
+}
+
+fn entryOrder(left LogEntry, right LogEntry) i32 {
+    orderOf(left.Header.Sequence, right.Header.Sequence)
+}
+
+// A place where the chain of blocks does not hold.
+struct LogBreak {
+    // Holds the sequence of the block.
+    Sequence u64
+    // Says what is wrong with it.
+    Reason String
+}
+
+fn breakBetween(
+    before LogHeader,
+    hash String,
+    header LogHeader
+) Option<String> {
+    if header.Sequence == before.Sequence {
+        return .Some("sequence repeated")
+    }
+    const next = header.Sequence == before.Sequence + 1
+    if next && header.Previous != hash {
+        return .Some("previous hash mismatch")
+    }
+    if header.Boot < before.Boot return .Some("boot number went back")
+    if header.Counter == 0 || before.Counter == 0 return .None
+    if header.Counter < before.Counter {
+        return .Some("TPM counter went back")
+    }
+    if header.Counter > before.Counter + 1 {
+        return .Some("boots erased: TPM counter jumped")
+    }
+    .None
+}
+
+// A fixed number of blocks used in turn: only the newest ones survive.
+struct LogRing {
+    // Names the file.
+    Path String
+    // Identifies the ring.
+    ID String
+    // Counts its blocks.
+    Blocks u64
+    // Keeps the blocks that are about to be overwritten, when it has a
+    // directory.
+    Archive LogArchive
+    file own openFile
+
+    // Reads the valid blocks, in the order of their sequence.
+    fn Scan(self) Result<LogEntries, String> {
+        var out = NoLogEntries()
+        const image = self.image()?
+        for index in 0..self.Blocks {
+            if const header = self.headerAt(image, index) {
+                const raw = blockOf(image, index)
+                out.All.Push(LogEntry {
+                    Header = header
+                    Hash = LogBlockHash(raw)
+                    Raw = raw
+                })
+            }
+        }
+        out.Sort()
+        .Ok(out)
+    }
+
+    fn image(self) Result<own linux.FileImage, String> {
+        const image = linux.MapFile(
+            self.Path,
+            self.Blocks * LogBlockSize
+        ) else error {
+            return .Err(gofiles.PathFailure("read", self.Path, error))
+        }
+        .Ok(image)
+    }
+
+    // Reads the header of the block at a place, when it is of this ring
+    // and in its own place.
+    fn headerAt(self, image linux.FileImage, index u64) Option<LogHeader> {
+        const start = index * LogBlockSize
+        if word32(image, start) != writtenMagic return .None
+        const data = image.Read(start, logHeaderSize) else {
+            return .None
+        }
+        const header = headerFrom(data)?
+        if header.Ring != self.ID || header.Sequence == 0 return .None
+        if (header.Sequence - 1) % self.Blocks != index return .None
+        .Some(header)
+    }
+
+    // Seals a payload into the next block of a boot.
+    fn Append(
+        self,
+        reader bytes.Bytes,
+        boot u64,
+        counter u64,
+        payload bytes.Bytes
+    ) Result<LogHeader, String> {
+        const image = self.image()?
+        var header = LogHeader {
+            Ring = text.Copy(self.ID)
+            Sequence = 1
+            Boot = boot
+            Counter = counter
+            Previous = ""
+        }
+        for index in 0..self.Blocks {
+            if const found = self.headerAt(image, index) {
+                if found.Sequence < header.Sequence continue
+                header.Sequence = found.Sequence + 1
+                header.Previous = LogBlockHash(blockOf(image, index))
+            }
+        }
+        const block = SealLogBlock(reader, header, payload)?
+        const place = (header.Sequence - 1) % self.Blocks
+        if self.Archive.Directory != "" {
+            if const leaving = self.headerAt(image, place) {
+                self.Archive.Put(leaving, blockOf(image, place))?
+            }
+        }
+        writeAt(self.file.descriptor, place * LogBlockSize, block) else error {
+            return .Err(gofiles.PathFailure("write", self.Path, error))
+        }
+        self.file.sync(self.Path)?
+        .Ok(header)
+    }
+
+    // Looks for what `Verify` finds, and for blocks a ring cannot have
+    // lost: until it comes around, every sequence must still be there.
+    fn Check(self, entries LogEntries) array.Array<LogBreak> {
+        var out = entries.Verify()
+        const count = entries.All.Len()
+        if count == 0 return out
+        const newest = entries.All[count - 1].Header.Sequence
+        if newest > self.Blocks return out
+        for sequence in 1..newest {
+            if entries.Has(sequence) continue
+            out.Push(LogBreak {
+                Sequence = sequence
+                Reason = "block missing from the ring"
+            })
+        }
+        out
+    }
+}
+
+fn blockOf(image linux.FileImage, index u64) own bytes.Bytes {
+    const data = image.Read(index * LogBlockSize, LogBlockSize) else {
+        return bytes.FromText("")
+    }
+    data
+}
+
+// Writes at a place of a file, without moving where it stands.
+fn writeAt(
+    descriptor i32,
+    offset u64,
+    data bytes.Bytes
+) Result<void, linux.Error> {
+    const size = LengthOf(data)
+    const count = usize.From(size)
+    const memory = memoryOf(count)
+    data.CopyToRaw(memory.address, size) else {
+        return .Err(.Invalid)
+    }
+    var written isize = 0
+    // SAFETY: the memory holds `size` bytes until this function returns.
+    unsafe {
+        written = syscall(
+            "pwrite64",
+            descriptor,
+            memory.address,
+            size,
+            offset
+        )
+    }
+    if written < 0 return .Err(.Other(kernelError(written)))
+    const whole = isize.From(count) else 0
+    if written != whole return .Err(.Other(5))
+    .Ok
+}
+
+// Opens a ring to add to it.
+fn OpenLogRing(path String) Result<LogRing, String> {
+    logRing(path, linux.ReadWriteFlag())
+}
+
+// Opens a ring only to read it, as a reader that is not the collector
+// does.
+fn ReadLogRing(path String) Result<LogRing, String> {
+    logRing(path, linux.ReadOnlyFlag())
+}
+
+fn logRing(path String, flags i32) Result<LogRing, String> {
+    const file = openWith(path, flags)?
+    const size = linux.DescriptorSize(file.descriptor) else error {
+        return .Err(gofiles.PathFailure("stat", path, error))
+    }
+    const blocks = size / LogBlockSize
+    if blocks < 2 {
+        return .Err(
+            f"sealedlog: ${path} holds ${blocks} blocks, need at least 2"
+        )
+    }
+    const first = linux.ReadAt(file.descriptor, 0, LogBlockSize) else error {
+        return .Err(gofiles.PathFailure("read", path, error))
+    }
+    const id = RingOfLogBlock(first) else {
+        return .Err(f"sealedlog: ${path} is not a ring")
+    }
+    .Ok(LogRing {
+        Path = text.Copy(path)
+        ID = id
+        Blocks = blocks
+        Archive = LogArchive { Directory = "" Limit = 0 }
+        file
+    })
+}
+
+// Makes the file of a ring. Every block is written, so that each has its
+// place on the disk before the boot loader learns where they are.
+fn CreateLogRing(path String, blocks u64) Result<void, String> {
+    MakeDirectories(ParentOf(path))?
+    const flags = linux.CreateFlag() | linux.ExclusiveFlag() |
+        linux.WriteOnlyFlag()
+    const file = openWith(path, flags)?
+    match pinAndAllocate(path, file.descriptor, blocks * LogBlockSize) {
+        Ok: {}
+        Err(reason): {
+            forget(path)
+            return .Err(reason)
+        }
+    }
+    const made = linux.RandomBytes(16) else error {
+        return .Err("sealedlog: " + linux.Describe(error))
+    }
+    const id = texts.Hex(made)
+    for index in 0..blocks {
+        const block = EmptyLogBlock(id, index)
+        linux.WriteAll(file.descriptor, block) else error {
+            return .Err(gofiles.PathFailure("write", path, error))
+        }
+    }
+    file.sync(path)
+}

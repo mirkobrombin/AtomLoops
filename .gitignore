@@ -9,5 +9,6 @@ out/
 # private signing keys must never be committed
 *.key
 root.key
-/fw-verify
-/scripts/boot/boot
+made/
+# the samples the tests read
+!boot/tests/testdata/**

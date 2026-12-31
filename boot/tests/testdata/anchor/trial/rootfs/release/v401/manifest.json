@@ -1,0 +1,1 @@
+{"version":"v401","rootfs_verity_hash":"2222222222222222222222222222222222222222222222222222222222222222","rootfs_url":"https://x/rootfs.erofs","rootfs_hash":"16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6f5","kernelcache_url":"https://x/kc.efi","kernelcache_hash":"16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6f5"}

@@ -1,0 +1,235 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.text
+import texts
+
+// The dm-verity root hash of a firmware bundle cannot be in the signed
+// command line, which no update of the bundle could change. The signed
+// manifest itself is kept beside the image instead: the early boot checks
+// the whole chain again without the network, from the root key it carries,
+// and takes the hash from there.
+//
+// The files follow the slots of the image: `next` is staged, `active` is
+// mounted, and `active` with `.bak` goes back in place after a failure.
+
+fn anchorNames() texts.List {
+    var out = texts.NewList()
+    out.Append("fw-manifest|.json")
+    out.Append("fw-manifest|.json.sig")
+    out.Append("fw-signing-cert|.json")
+    out.Append("fw-signing-cert|.json.sig")
+    out
+}
+
+// The image and its hash tree. Only the image is always there.
+fn imageNames() texts.List {
+    var out = texts.NewList()
+    out.Append("firmware|.img")
+    out.Append("firmware|.hash")
+    out
+}
+
+fn slotPath(directory String, name String, slot String) String {
+    const halves = texts.Cut(name, "|")
+    JoinPath(directory, halves.Before + "-" + slot + halves.After)
+}
+
+// The four files that prove a release: the manifest, the certificate of
+// the key that signed it, and the signature of each.
+struct Proof {
+    // Holds the manifest as it was signed.
+    Manifest own bytes.Bytes
+    // Holds its signature.
+    Signature own bytes.Bytes
+    // Holds the certificate as it was signed.
+    Cert own bytes.Bytes
+    // Holds the signature of the root key on the certificate.
+    CertSignature own bytes.Bytes
+
+    fn write(
+        self,
+        directory String,
+        names texts.List
+    ) Result<void, String> {
+        writePlain(JoinPath(directory, names.At(0)), self.Manifest)?
+        writePlain(JoinPath(directory, names.At(1)), self.Signature)?
+        writePlain(JoinPath(directory, names.At(2)), self.Cert)?
+        writePlain(JoinPath(directory, names.At(3)), self.CertSignature)
+    }
+
+    // Returns the key the certificate vouches for.
+    fn key(
+        self,
+        root bytes.Bytes,
+        now i64
+    ) Result<own SigningKey, String> {
+        VerifyCert(self.Cert, self.CertSignature, root, now)
+    }
+}
+
+fn writePlain(path String, content bytes.Bytes) Result<void, String> {
+    gofiles.WriteFileMode(path, content, 420)
+}
+
+fn slotNames(slot String) texts.List {
+    var out = texts.NewList()
+    const names = anchorNames()
+    for index in 0..names.Len() {
+        out.Append(slotPath("", names.At(index), slot))
+    }
+    out
+}
+
+// Keeps a proof that was already checked beside a firmware image.
+fn WriteFirmwareAnchor(
+    directory String,
+    slot String,
+    proof Proof
+) Result<void, String> {
+    MakeDirectories(directory)?
+    proof.write(directory, slotNames(slot))
+}
+
+fn anchorPart(path String, what String) Result<own bytes.Bytes, String> {
+    match ReadFile(path) {
+        Ok(data): .Ok(data)
+        Err(reason): .Err(f"firmware anchor: no ${what}: ${reason}")
+    }
+}
+
+// Checks the proof kept beside a firmware bundle and returns what the
+// release says of the bundle. Without a good proof the caller keeps the
+// firmware of the base system.
+fn VerifiedFirmwareBundle(
+    directory String,
+    slot String,
+    root bytes.Bytes,
+    now i64,
+    bundle String,
+    arch String
+) Result<FirmwareBundleSpec, String> {
+    const names = anchorNames()
+    const cert = anchorPart(
+        slotPath(directory, names.At(2), slot),
+        "signing cert"
+    )?
+    const certSignature = anchorPart(
+        slotPath(directory, names.At(3), slot),
+        "cert signature"
+    )?
+    const key = VerifyCert(cert, certSignature, root, now) else reason {
+        return .Err("firmware anchor: " + reason)
+    }
+    const data = anchorPart(
+        slotPath(directory, names.At(0), slot),
+        "manifest"
+    )?
+    const signature = anchorPart(
+        slotPath(directory, names.At(1), slot),
+        "manifest signature"
+    )?
+    if !Verify(data, signature, key.Public) {
+        return .Err("firmware anchor: manifest signature invalid")
+    }
+    vouched(ParseManifest(data, arch)?, bundle)
+}
+
+fn vouched(
+    manifest Manifest,
+    name String
+) Result<FirmwareBundleSpec, String> {
+    const quoted = texts.Quoted(name)
+    for bundle in manifest.Bundles() {
+        if bundle.Name != name continue
+        if bundle.VerityHash != "" return .Ok(bundle.Clone())
+        return .Err(
+            "firmware anchor: bundle " + quoted + " carries no verity hash"
+        )
+    }
+    .Err("firmware anchor: manifest does not vouch for bundle " + quoted)
+}
+
+fn missingSlot(what String, path String) Result<void, String> {
+    match linux.Status(path) {
+        Ok(_): .Ok
+        Err(error): .Err(
+            f"activate firmware ${what}: missing ${path}: " +
+            gofiles.PathFailure("stat", path, error)
+        )
+    }
+}
+
+fn activate(next String, active String) Result<void, String> {
+    if Present(active) {
+        match linux.Rename(active, active + ".bak") {
+            Ok: {}
+            // The next rename says what is wrong with the place.
+            Err(_): {}
+        }
+    }
+    renamePath(next, active)
+}
+
+// Puts the staged proof of a firmware bundle in use, keeping the old one.
+fn ActivateFirmwareAnchor(directory String) Result<void, String> {
+    const names = anchorNames()
+    for index in 0..names.Len() {
+        const next = slotPath(directory, names.At(index), "next")
+        missingSlot("anchor", next)?
+        activate(next, slotPath(directory, names.At(index), "active"))?
+    }
+    .Ok
+}
+
+fn restore(directory String, names texts.List) Result<void, String> {
+    for index in 0..names.Len() {
+        const active = slotPath(directory, names.At(index), "active")
+        const kept = active + ".bak"
+        if !Present(kept) continue
+        renamePath(kept, active)?
+    }
+    .Ok
+}
+
+// Puts the old proof of a firmware bundle back in use.
+fn RollbackFirmwareAnchor(directory String) Result<void, String> {
+    restore(directory, anchorNames())
+}
+
+// Puts the staged image of a firmware bundle in use, with its hash tree
+// and its proof, keeping the old ones. The proof comes last: a power cut
+// before it leaves an image that no proof matches, and the early boot then
+// uses the firmware of the base system.
+fn ActivateFirmwareSlot(directory String) Result<void, String> {
+    const names = imageNames()
+    for index in 0..names.Len() {
+        const next = slotPath(directory, names.At(index), "next")
+        if index == 0 {
+            missingSlot("slot", next)?
+        }
+        if !Present(next) continue
+        activate(next, slotPath(directory, names.At(index), "active"))?
+    }
+    ActivateFirmwareAnchor(directory)
+}
+
+// Puts the old image of a firmware bundle back in use, with its proof.
+fn RollbackFirmwareSlot(directory String) Result<void, String> {
+    RollbackFirmwareAnchor(directory)?
+    restore(directory, imageNames())
+}
+
+// Drops the old image and proof of a bundle that proved itself.
+fn FinalizeFirmwareSlot(directory String) void {
+    const images = imageNames()
+    for index in 0..images.Len() {
+        forget(slotPath(directory, images.At(index), "active") + ".bak")
+    }
+    const anchors = anchorNames()
+    for index in 0..anchors.Len() {
+        forget(slotPath(directory, anchors.At(index), "active") + ".bak")
+    }
+}

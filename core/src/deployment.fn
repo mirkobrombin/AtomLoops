@@ -1,0 +1,742 @@
+package atomcore
+
+import gojson
+import std.bytes
+import std.text
+import texts
+
+// What the deployment record says about the root file system slots.
+struct RootSlots {
+    // Names the release that runs.
+    Current String
+    // Names a staged release that waits for its first boots; empty means none.
+    Pending String
+    // Holds the dm-verity root hash of the staged image.
+    PendingHash String
+    // Names the release that ran before.
+    Rollback String
+    // Counts the boots the staged release may still try.
+    BootAttempts i64
+    // Gives the boots a staged release may try.
+    MaxAttempts i64
+    // Names the last release that proved itself.
+    LastKnownGood String
+    // Tells when it proved itself, in RFC 3339.
+    LastKnownGoodAt String
+}
+
+// What the deployment record says about the kernel image.
+struct KernelSlots {
+    // Holds the version in use.
+    CurrentVersion i64
+    // Holds the staged version, or 0.
+    PendingVersion i64
+    // Reads `stable` or `updating`.
+    State String
+    // Counts the good boots of the staged release.
+    StableBoots i64
+    // Gives how many confirmations promote it.
+    StableThreshold i64
+    // Names the format of the image.
+    Format String
+}
+
+// The state of one firmware bundle.
+struct BundleState {
+    // Names the bundle.
+    Name String
+    // Holds the version in use.
+    CurrentVersion i64
+    // Holds the staged version, or 0.
+    PendingVersion i64
+    // Holds the dm-verity root hash of the staged image.
+    PendingHash String
+    // Reads `stable` or `updating`.
+    State String
+    // Counts the times the hardware came up with the staged version.
+    ProbeConfirms i64
+    // Gives how many confirmations promote it.
+    StableThreshold i64
+    // Holds the last version that proved itself, or 0.
+    LastKnownGood i64
+    // Refuses this version and every one below it.
+    MinVersion i64
+    // Tells when it last changed, in RFC 3339.
+    LastUpdated String
+
+    // Returns a copy.
+    fn Clone(self) BundleState {
+        BundleState {
+            Name = text.Copy(self.Name)
+            CurrentVersion = self.CurrentVersion
+            PendingVersion = self.PendingVersion
+            PendingHash = text.Copy(self.PendingHash)
+            State = text.Copy(self.State)
+            ProbeConfirms = self.ProbeConfirms
+            StableThreshold = self.StableThreshold
+            LastKnownGood = self.LastKnownGood
+            MinVersion = self.MinVersion
+            LastUpdated = text.Copy(self.LastUpdated)
+        }
+    }
+}
+
+struct stateNode {
+    value BundleState
+    next Option<own stateNode>
+}
+
+fn stateInserted(
+    $node Option<own stateNode>,
+    $value BundleState
+) Option<own stateNode> {
+    match node {
+        None: .Some(own stateNode { value next = .None })
+        Some(found): {
+            if text.Compare(value.Name, found.value.Name) < 0 {
+                return .Some(own stateNode { value next = .Some(found) })
+            }
+            const stateNode { value as kept next } = found
+            .Some(own stateNode {
+                value = kept
+                next = stateInserted($next, $value)
+            })
+        }
+    }
+}
+
+fn stateAt(node Option<own stateNode>, index i32) BundleState {
+    match node {
+        None: noBundle("")
+        Some(found): {
+            if index == 0 return found.value.Clone()
+            stateAt(found.next, index - 1)
+        }
+    }
+}
+
+fn noBundle(name String) BundleState {
+    BundleState {
+        Name = text.Copy(name)
+        CurrentVersion = 0
+        PendingVersion = 0
+        PendingHash = ""
+        State = ""
+        ProbeConfirms = 0
+        StableThreshold = 0
+        LastKnownGood = 0
+        MinVersion = 0
+        LastUpdated = ""
+    }
+}
+
+// The firmware bundles of a deployment, in name order.
+struct Bundles {
+    head Option<own stateNode>
+    count i32
+    // Tells that the record carried no bundle table at all.
+    Absent bool
+
+    // Counts the bundles.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the bundle at index.
+    fn At(self, index i32) BundleState {
+        stateAt(self.head, index)
+    }
+
+    // Reports whether the record knows a bundle of that name.
+    fn Has(self, name String) bool {
+        var index = 0
+        while index < self.count {
+            if self.At(index).Name == name return true
+            index += 1
+        }
+        false
+    }
+
+    // Returns the bundle of that name, or a new stable one that waits for
+    // three confirmations.
+    fn Named(self, name String) BundleState {
+        var index = 0
+        while index < self.count {
+            const candidate = self.At(index)
+            if candidate.Name == name return candidate
+            index += 1
+        }
+        var fresh = noBundle(name)
+        fresh.State = "stable"
+        fresh.StableThreshold = 3
+        fresh
+    }
+
+    // Stores a bundle in place of the one of the same name.
+    fn Put(&self, $value BundleState) void {
+        var kept = Bundles { head = .None count = 0 Absent = false }
+        var index = 0
+        while index < self.count {
+            const candidate = self.At(index)
+            if candidate.Name != value.Name {
+                kept.Insert($candidate)
+            }
+            index += 1
+        }
+        kept.Insert($value)
+        const Bundles { head count Absent } = kept
+        discard Absent
+        self.head = head
+        self.count = count
+        self.Absent = false
+    }
+
+    // Removes the bundle of a name.
+    fn Remove(&self, name String) void {
+        var kept = Bundles { head = .None count = 0 Absent = false }
+        for index in 0..self.count {
+            const candidate = self.At(index)
+            if candidate.Name != name {
+                kept.Insert($candidate)
+            }
+        }
+        const Bundles { head count Absent } = kept
+        discard Absent
+        self.head = head
+        self.count = count
+    }
+
+    // Adds a bundle at its place in name order.
+    fn Insert(&self, $value BundleState) void {
+        const previous = replace self.head with .None
+        self.head = stateInserted($previous, $value)
+        self.count += 1
+        self.Absent = false
+    }
+}
+
+// What the deployment record says about the recovery system.
+struct RecoverySlot {
+    // Names the version.
+    Version String
+    // Names the file.
+    Path String
+    // Tells when it last changed, in RFC 3339.
+    LastUpdated String
+}
+
+// The security posture a deployment records.
+struct SecurityState {
+    // Holds the security level, from 1 to 5.
+    Level i64
+    // Tells that the system image is verified as it is read.
+    DMVerity bool
+    // Tells that Secure Boot is on.
+    SecureBoot bool
+    // Tells that integrity measurement is on.
+    IMA bool
+    // Names the signing certificate in use.
+    SigningCert String
+    // Tells that remote attestation is on.
+    RemoteAttestation bool
+}
+
+// The anti-rollback counter a deployment records.
+struct RollbackCounter {
+    // Names the hardware counter, or `none`.
+    Hardware String
+    // Holds the version the counter stands at.
+    CounterValue i64
+    // Tells when it last changed, in RFC 3339.
+    LastUpdated String
+}
+
+// Facts about the record itself.
+struct RecordMeta {
+    // Holds the version of this format.
+    SchemaVersion i64
+    // Identifies the device.
+    DeviceID String
+    // Names the update channel.
+    Channel String
+    // Tells when updates were last looked for, in RFC 3339.
+    LastUpdateCheck String
+}
+
+// The deployment record: which releases the slots hold and what happens at
+// the next boot.
+struct Deployment {
+    // Holds the state of the system image.
+    RootFS RootSlots
+    // Holds the state of the kernel image.
+    Kernelcache KernelSlots
+    // Holds the state of each firmware bundle.
+    Firmware Bundles
+    // Describes the recovery image.
+    Recovery RecoverySlot
+    // Holds the security posture.
+    Security SecurityState
+    // Holds the anti-rollback counter.
+    AntiRollback RollbackCounter
+    // Lists homes without an account.
+    OrphanHomes texts.List
+    // Tells that the record carried no list of orphan homes.
+    NoOrphanHomes bool
+    // Names the boot entry of the recovery system.
+    RecoveryEntry String
+    // Holds facts about the record.
+    Meta RecordMeta
+
+    // Reports whether an update waits for its first boot.
+    fn HasPending(self) bool {
+        self.RootFS.Pending != ""
+    }
+}
+
+fn rootField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into RootSlots
+) void {
+    const of = FieldsOf("RootFS", "rootfs.")
+    of.Word(&decoder, member, "current", &into.Current)
+    of.Word(&decoder, member, "pending", &into.Pending)
+    of.Word(&decoder, member, "pending_hash", &into.PendingHash)
+    of.Word(&decoder, member, "rollback", &into.Rollback)
+    of.Number(&decoder, member, "boot_attempts", &into.BootAttempts)
+    of.Number(&decoder, member, "max_attempts", &into.MaxAttempts)
+    of.Word(&decoder, member, "last_known_good", &into.LastKnownGood)
+    of.Word(&decoder, member, "last_known_good_at", &into.LastKnownGoodAt)
+}
+
+fn kernelField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into KernelSlots
+) void {
+    const of = FieldsOf("Kernelcache", "kernelcache.")
+    of.Number(&decoder, member, "current_version", &into.CurrentVersion)
+    of.Number(&decoder, member, "pending_version", &into.PendingVersion)
+    of.Word(&decoder, member, "state", &into.State)
+    of.Number(&decoder, member, "stable_boots", &into.StableBoots)
+    of.Number(&decoder, member, "stable_threshold", &into.StableThreshold)
+    of.Word(&decoder, member, "format", &into.Format)
+}
+
+fn bundleField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into BundleState
+) void {
+    const of = FieldsOf("FirmwareBundle", "bundles.")
+    of.Number(&decoder, member, "current_version", &into.CurrentVersion)
+    of.Number(&decoder, member, "pending_version", &into.PendingVersion)
+    of.Word(&decoder, member, "pending_hash", &into.PendingHash)
+    of.Word(&decoder, member, "state", &into.State)
+    of.Number(&decoder, member, "probe_confirms", &into.ProbeConfirms)
+    of.Number(&decoder, member, "stable_threshold", &into.StableThreshold)
+    of.Number(&decoder, member, "last_known_good", &into.LastKnownGood)
+    of.Number(&decoder, member, "min_version", &into.MinVersion)
+    of.Word(&decoder, member, "last_updated", &into.LastUpdated)
+}
+
+fn takeBundles(
+    &decoder gojson.Decoder,
+    value gojson.Value,
+    &into Bundles
+) void {
+    const target = gojson.Field(
+        "",
+        "bundles",
+        "map[string]*deployment.FirmwareBundle"
+    )
+    match decoder.Object(value, target) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                var state = noBundle(member.Key)
+                match decoder.Object(member.Value, target) {
+                    Some(inner): {
+                        var field = inner
+                        while field.Next(decoder) {
+                            bundleField(&decoder, field, &state)
+                        }
+                    }
+                    None: {}
+                }
+                into.Put($state)
+            }
+        }
+        None: {}
+    }
+}
+
+// Reads the bundle table, or the single unnamed bundle older records carry.
+fn firmwareFrom(&decoder gojson.Decoder, value gojson.Value) Bundles {
+    var out = Bundles { head = .None count = 0 Absent = false }
+    var legacy = noBundle("default")
+    const target = gojson.Top("deployment.FirmwareBundle")
+    match decoder.Object(value, target) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                if gojson.Named(member.Key, "bundles") {
+                    takeBundles(&decoder, member.Value, &out)
+                }
+                bundleField(&decoder, member, &legacy)
+            }
+        }
+        None: {}
+    }
+    const used = legacy.State != "" || legacy.CurrentVersion != 0 ||
+        legacy.PendingVersion != 0
+    if out.Len() == 0 && used {
+        out.Insert($legacy)
+    }
+    out
+}
+
+fn recoveryField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into RecoverySlot
+) void {
+    const of = FieldsOf("Recovery", "recovery.")
+    of.Word(&decoder, member, "version", &into.Version)
+    of.Word(&decoder, member, "path", &into.Path)
+    of.Word(&decoder, member, "last_updated", &into.LastUpdated)
+}
+
+fn securityField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into SecurityState
+) void {
+    const of = FieldsOf("Security", "security.")
+    of.Number(&decoder, member, "level", &into.Level)
+    of.Flag(&decoder, member, "dm_verity", &into.DMVerity)
+    of.Flag(&decoder, member, "secure_boot", &into.SecureBoot)
+    of.Flag(&decoder, member, "ima", &into.IMA)
+    of.Word(&decoder, member, "signing_cert", &into.SigningCert)
+    of.Flag(
+        &decoder,
+        member,
+        "remote_attestation",
+        &into.RemoteAttestation
+    )
+}
+
+fn counterField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into RollbackCounter
+) void {
+    const of = FieldsOf("AntiRollback", "anti_rollback.")
+    of.Word(&decoder, member, "hardware", &into.Hardware)
+    of.Number(&decoder, member, "counter_value", &into.CounterValue)
+    of.Word(&decoder, member, "last_updated", &into.LastUpdated)
+}
+
+fn metaField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into RecordMeta
+) void {
+    const of = FieldsOf("Meta", "meta.")
+    of.Number(&decoder, member, "schema_version", &into.SchemaVersion)
+    of.Word(&decoder, member, "device_id", &into.DeviceID)
+    of.Word(&decoder, member, "channel", &into.Channel)
+    of.Word(&decoder, member, "last_update_check", &into.LastUpdateCheck)
+}
+
+// Names the parts of a record that are objects of their own.
+enum recordPart {
+    Root
+    Kernel
+    Recovery
+    Security
+    Counter
+    Meta
+}
+
+fn takePart(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    part recordPart,
+    &into Deployment
+) void {
+    const target = FieldsOf("Deployment", "").target(
+        member.Key,
+        "deployment.Object"
+    )
+    match decoder.Object(member.Value, target) {
+        Some(found): {
+            var field = found
+            while field.Next(decoder) {
+                match part {
+                    Root: rootField(&decoder, field, &into.RootFS)
+                    Kernel: kernelField(&decoder, field, &into.Kernelcache)
+                    Recovery: recoveryField(&decoder, field, &into.Recovery)
+                    Security: securityField(&decoder, field, &into.Security)
+                    Counter: counterField(&decoder, field, &into.AntiRollback)
+                    Meta: metaField(&decoder, field, &into.Meta)
+                }
+            }
+        }
+        None: {}
+    }
+}
+
+fn partNamed(key String) Option<recordPart> {
+    if gojson.Named(key, "rootfs") return .Some(.Root)
+    if gojson.Named(key, "kernelcache") return .Some(.Kernel)
+    if gojson.Named(key, "recovery") return .Some(.Recovery)
+    if gojson.Named(key, "security") return .Some(.Security)
+    if gojson.Named(key, "anti_rollback") return .Some(.Counter)
+    if gojson.Named(key, "meta") return .Some(.Meta)
+    .None
+}
+
+fn recordField(
+    &decoder gojson.Decoder,
+    member gojson.Members,
+    &into Deployment
+) void {
+    match partNamed(member.Key) {
+        Some(part): takePart(&decoder, member, part, &into)
+        None: {}
+    }
+    const of = FieldsOf("Deployment", "")
+    if gojson.Named(member.Key, "firmware") {
+        into.Firmware = firmwareFrom(&decoder, member.Value)
+    }
+    if gojson.Named(member.Key, "orphan_homes") {
+        var homes = noWords()
+        of.words(&decoder, member, "orphan_homes", &homes)
+        into.OrphanHomes = homes.Items.Copy()
+        into.NoOrphanHomes = !homes.Present
+    }
+    of.Word(&decoder, member, "recovery_entry", &into.RecoveryEntry)
+}
+
+fn emptyDeployment() Deployment {
+    Deployment {
+        RootFS = RootSlots {
+            Current = ""
+            Pending = ""
+            PendingHash = ""
+            Rollback = ""
+            BootAttempts = 0
+            MaxAttempts = 0
+            LastKnownGood = ""
+            LastKnownGoodAt = ""
+        }
+        Kernelcache = KernelSlots {
+            CurrentVersion = 0
+            PendingVersion = 0
+            State = ""
+            StableBoots = 0
+            StableThreshold = 0
+            Format = ""
+        }
+        Firmware = Bundles { head = .None count = 0 Absent = true }
+        Recovery = RecoverySlot { Version = "" Path = "" LastUpdated = "" }
+        Security = SecurityState {
+            Level = 0
+            DMVerity = false
+            SecureBoot = false
+            IMA = false
+            SigningCert = ""
+            RemoteAttestation = false
+        }
+        AntiRollback = RollbackCounter {
+            Hardware = ""
+            CounterValue = 0
+            LastUpdated = ""
+        }
+        OrphanHomes = texts.NewList()
+        NoOrphanHomes = true
+        RecoveryEntry = ""
+        Meta = RecordMeta {
+            SchemaVersion = 0
+            DeviceID = ""
+            Channel = ""
+            LastUpdateCheck = ""
+        }
+    }
+}
+
+// Reads a deployment record from its text, as strictly as Go does.
+fn ParseDeployment(content bytes.Bytes) Result<Deployment, String> {
+    const opened = gojson.NewDecoder(content) else reason {
+        return .Err(reason)
+    }
+    var decoder = opened
+    var out = emptyDeployment()
+    match decoder.Object(
+        decoder.Root(),
+        gojson.Top("deployment.Deployment")
+    ) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                recordField(&decoder, member, &out)
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason)
+    }
+    if out.RootFS.Pending == "" {
+        out.RootFS.PendingHash = ""
+    }
+    .Ok(out)
+}
+
+fn readDeployment(path String) Result<Deployment, String> {
+    const content = ReadFile(path) else reason {
+        return .Err(reason)
+    }
+    ParseDeployment(content)
+}
+
+// Loads the deployment record, healing itself from the backup copy when
+// the record is missing or damaged.
+fn LoadDeployment(path String) Result<Deployment, String> {
+    const primary = readDeployment(path)
+    match primary {
+        Ok(found): .Ok(found)
+        Err(first): match readDeployment(path + ".bak") {
+            Ok(found): .Ok(found)
+            Err(second): .Err(
+                "deployment: no valid WAL: primary: " + first +
+                "; backup: " + second
+            )
+        }
+    }
+}
+
+fn writeBundle(&writer gojson.Writer, bundle BundleState) void {
+    writer.Key(bundle.Name)
+    writer.Open()
+    WriteNumber(&writer, "current_version", bundle.CurrentVersion)
+    WriteNumber(&writer, "pending_version", bundle.PendingVersion)
+    WriteSomeWord(&writer, "pending_hash", bundle.PendingHash)
+    WriteWord(&writer, "state", bundle.State)
+    WriteNumber(&writer, "probe_confirms", bundle.ProbeConfirms)
+    WriteNumber(&writer, "stable_threshold", bundle.StableThreshold)
+    WriteNumber(&writer, "last_known_good", bundle.LastKnownGood)
+    WriteNumber(&writer, "min_version", bundle.MinVersion)
+    WriteWord(&writer, "last_updated", bundle.LastUpdated)
+    writer.Close()
+}
+
+fn writeFirmware(&writer gojson.Writer, bundles Bundles) void {
+    writer.Key("firmware")
+    writer.Open()
+    writer.Key("bundles")
+    if bundles.Absent {
+        writer.Null()
+        writer.Close()
+        return
+    }
+    writer.Open()
+    var index = 0
+    while index < bundles.Len() {
+        writeBundle(&writer, bundles.At(index))
+        index += 1
+    }
+    writer.Close()
+    writer.Close()
+}
+
+fn writeSlots(&writer gojson.Writer, record Deployment) void {
+    writer.Key("rootfs")
+    writer.Open()
+    WriteWord(&writer, "current", record.RootFS.Current)
+    WriteWord(&writer, "pending", record.RootFS.Pending)
+    WriteSomeWord(&writer, "pending_hash", record.RootFS.PendingHash)
+    WriteWord(&writer, "rollback", record.RootFS.Rollback)
+    WriteNumber(&writer, "boot_attempts", record.RootFS.BootAttempts)
+    WriteNumber(&writer, "max_attempts", record.RootFS.MaxAttempts)
+    WriteWord(&writer, "last_known_good", record.RootFS.LastKnownGood)
+    WriteWord(&writer, "last_known_good_at", record.RootFS.LastKnownGoodAt)
+    writer.Close()
+    writer.Key("kernelcache")
+    writer.Open()
+    WriteNumber(&writer, "current_version", record.Kernelcache.CurrentVersion)
+    WriteNumber(&writer, "pending_version", record.Kernelcache.PendingVersion)
+    WriteWord(&writer, "state", record.Kernelcache.State)
+    WriteNumber(&writer, "stable_boots", record.Kernelcache.StableBoots)
+    WriteNumber(&writer, "stable_threshold", record.Kernelcache.StableThreshold)
+    WriteWord(&writer, "format", record.Kernelcache.Format)
+    writer.Close()
+}
+
+fn writePosture(&writer gojson.Writer, record Deployment) void {
+    writer.Key("recovery")
+    writer.Open()
+    WriteWord(&writer, "version", record.Recovery.Version)
+    WriteWord(&writer, "path", record.Recovery.Path)
+    WriteWord(&writer, "last_updated", record.Recovery.LastUpdated)
+    writer.Close()
+    writer.Key("security")
+    writer.Open()
+    WriteNumber(&writer, "level", record.Security.Level)
+    WriteFlag(&writer, "dm_verity", record.Security.DMVerity)
+    WriteFlag(&writer, "secure_boot", record.Security.SecureBoot)
+    WriteFlag(&writer, "ima", record.Security.IMA)
+    WriteWord(&writer, "signing_cert", record.Security.SigningCert)
+    WriteFlag(&writer, "remote_attestation", record.Security.RemoteAttestation)
+    writer.Close()
+    writer.Key("anti_rollback")
+    writer.Open()
+    WriteWord(&writer, "hardware", record.AntiRollback.Hardware)
+    WriteNumber(&writer, "counter_value", record.AntiRollback.CounterValue)
+    WriteWord(&writer, "last_updated", record.AntiRollback.LastUpdated)
+    writer.Close()
+}
+
+// Renders a deployment record as the text kept on disk.
+fn RenderDeployment(record Deployment) Result<String, String> {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writeSlots(&writer, record)
+    writeFirmware(&writer, record.Firmware)
+    writePosture(&writer, record)
+    writeWords(&writer, "orphan_homes", wordList {
+        Present = !record.NoOrphanHomes
+        Items = record.OrphanHomes.Copy()
+    })
+    WriteWord(&writer, "recovery_entry", record.RecoveryEntry)
+    writer.Key("meta")
+    writer.Open()
+    WriteNumber(&writer, "schema_version", record.Meta.SchemaVersion)
+    WriteWord(&writer, "device_id", record.Meta.DeviceID)
+    WriteWord(&writer, "channel", record.Meta.Channel)
+    WriteWord(&writer, "last_update_check", record.Meta.LastUpdateCheck)
+    writer.Close()
+    writer.Close()
+    const out = writer.Indented("", "  ") else reason {
+        return .Err(reason)
+    }
+    .Ok(out + "\n")
+}
+
+// Saves a deployment record: the backup copy first, then the record, each
+// written aside, synced and renamed into place, so that a crash always
+// leaves one of the two whole.
+fn SaveDeployment(record Deployment, path String) Result<void, String> {
+    const content = RenderDeployment(record) else reason {
+        return .Err(reason)
+    }
+    const data = bytes.FromText(content)
+    ReplaceDurably(path + ".bak", data) else reason {
+        return .Err("deployment: write backup: " + reason)
+    }
+    ReplaceDurably(path, data) else reason {
+        return .Err("deployment: write primary: " + reason)
+    }
+    .Ok
+}

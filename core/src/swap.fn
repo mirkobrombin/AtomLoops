@@ -1,0 +1,594 @@
+package atomcore
+
+import bootkit
+import gofiles
+import linux
+import std.array
+import std.text
+import sysfiles
+import texts
+
+// An empty directory every image that can be swapped live ships. The new
+// root is prepared under it, and the old one is parked on it afterwards.
+const LiveAnchor = "/usr/lib/atomloops/live"
+
+// Describes the root to switch to.
+struct SwapPlan {
+    // Names the system image.
+    Image String
+    // Names its hash tree.
+    HashTree String
+    // Holds its root hash.
+    RootHash String
+    // Names the verified device; nothing takes a name from the root hash.
+    Name String
+    // Names the empty directory the swap happens in.
+    Anchor String
+    // Names the changed files of /etc.
+    EtcUpper String
+    // Names the directory the overlay of /etc works in.
+    EtcWork String
+    // Names the file that lists the mounts.
+    Mounts String
+}
+
+// Plans a swap in the usual places of a system.
+fn NewSwapPlan(
+    image String,
+    hashTree String,
+    rootHash String
+) SwapPlan {
+    const size = lesser(text.ByteLen(rootHash), 12)
+    SwapPlan {
+        Image = text.Copy(image)
+        HashTree = text.Copy(hashTree)
+        RootHash = text.Copy(rootHash)
+        Name = "vroot-" + texts.Slice(rootHash, 0, size)
+        Anchor = LiveAnchor
+        EtcUpper = "/var/etc-upper"
+        EtcWork = "/var/etc-work"
+        Mounts = "/proc/self/mountinfo"
+    }
+}
+
+struct mountEntry {
+    id i64
+    parent i64
+    device String
+    point String
+    kind String
+    source String
+    options String
+    shared bool
+
+    fn Clone(self) mountEntry {
+        mountEntry {
+            id = self.id
+            parent = self.parent
+            device = text.Copy(self.device)
+            point = text.Copy(self.point)
+            kind = text.Copy(self.kind)
+            source = text.Copy(self.source)
+            options = text.Copy(self.options)
+            shared = self.shared
+        }
+    }
+
+    // Returns the value of an option of the file system.
+    fn option(self, key String) String {
+        const options = texts.Split(self.options, 44)
+        for index in 0..options.Len() {
+            const halves = texts.Cut(options.At(index), "=")
+            if halves.Found && halves.Before == key {
+                return text.Copy(halves.After)
+            }
+        }
+        ""
+    }
+}
+
+// Turns the `\040` the kernel writes for a blank back into it.
+fn unescaped(value String) String {
+    if !text.Contains(value, "\\") return text.Copy(value)
+    const size = text.ByteLen(value)
+    var out = ""
+    var from u64 = 0
+    var index u64 = 0
+    while index < size {
+        if texts.ByteAt(value, index) != 92 || index + 3 >= size {
+            index += 1
+            continue
+        }
+        const digits = texts.Slice(value, index + 1, index + 4)
+        const code = texts.ParseUnsigned(digits, 8, 8) else {
+            index += 1
+            continue
+        }
+        var one = newLogWords()
+        one.byte(code)
+        out += texts.Slice(value, from, index) + texts.Lossy(one.done())
+        index += 4
+        from = index
+    }
+    out + texts.Slice(value, from, size)
+}
+
+fn mountFrom(line String) Option<mountEntry> {
+    const halves = texts.Cut(line, " - ")
+    if !halves.Found return .None
+    const left = texts.Fields(halves.Before)
+    const right = texts.Fields(halves.After)
+    if left.Len() < 6 || right.Len() < 2 return .None
+    var shared = false
+    for index in 6..left.Len() {
+        if text.StartsWith(left.At(index), "shared:") {
+            shared = true
+        }
+    }
+    const options = if right.Len() > 2 { text.Copy(right.At(2)) } else { "" }
+    .Some(mountEntry {
+        id = numberOrZero(left.At(0))
+        parent = numberOrZero(left.At(1))
+        device = text.Copy(left.At(2))
+        point = unescaped(left.At(4))
+        kind = text.Copy(right.At(0))
+        source = unescaped(right.At(1))
+        options
+        shared
+    })
+}
+
+struct mountTable {
+    entries array.Array<mountEntry>
+
+    // Returns the topmost mount at a point, under a parent or anywhere.
+    fn top(self, point String, parent i64) Option<mountEntry> {
+        var found Option<mountEntry> = .None
+        for entry in self.entries {
+            if entry.point != point continue
+            if parent >= 0 && entry.parent != parent continue
+            found = .Some(entry.Clone())
+        }
+        found
+    }
+
+    // Returns the mounts right under another, in the order of the kernel.
+    fn children(self, parent i64) array.Array<mountEntry> {
+        var out = array.New<mountEntry>()
+        for entry in self.entries {
+            if entry.parent == parent && entry.id != parent {
+                out.Push(entry.Clone())
+            }
+        }
+        out
+    }
+}
+
+fn readMounts(path String) Result<mountTable, String> {
+    var out = mountTable { entries = array.New<mountEntry>() }
+    const lines = texts.Lines(ReadText(path)?)
+    for index in 0..lines.Len() {
+        if const entry = mountFrom(lines.At(index)) {
+            out.entries.Push(entry.Clone())
+        }
+    }
+    .Ok(out)
+}
+
+fn mountOrder(left mountEntry, right mountEntry) i32 {
+    if left.id == right.id return 0
+    - 1 if left.id < right.id else 1
+}
+
+fn swapFailure(what String, error linux.Error) String {
+    f"live: ${what}: " + linux.ErrorText(linux.ErrorNumber(error))
+}
+
+fn spread(target String, flags u64) Result<void, String> {
+    linux.Mount("", target, "", flags, "") else error {
+        return .Err(swapFailure("propagation of " + target, error))
+    }
+    .Ok
+}
+
+fn moveMount(from String, to String) Result<void, String> {
+    linux.Mount(from, to, "", linux.MoveMount(), "") else error {
+        return .Err(swapFailure(f"move ${from} to ${to}", error))
+    }
+    .Ok
+}
+
+fn lies(path String) bool {
+    match linux.LinkStatus(path) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+fn hasModules(root String, release String) bool {
+    lies(f"${root}/usr/lib/modules/${release}") ||
+        lies(f"${root}/lib/modules/${release}")
+}
+
+const sharedMount u64 = 1_048_576
+
+const detachMount i32 = 2
+
+// A root that took over and is still on trial: `Rollback` goes back to the
+// one before, and `Commit` lets that one go.
+struct Swap {
+    plan SwapPlan
+    // Names where the new root is prepared.
+    fresh String
+    oldShared bool
+    oldDevice String
+    loops texts.List
+    mapped bool
+    mounted bool
+    moved texts.List
+    etcMoved texts.List
+    pivoted bool
+
+    // Tells where the root before is while the swap is on trial.
+    fn OldRoot(self) String {
+        text.Copy(self.plan.Anchor)
+    }
+
+    // Brings every process back to the root before.
+    fn Rollback(&self) Result<void, String> {
+        self.undo()
+    }
+
+    // Mounts the image of the new root, verified against its root hash.
+    fn mountImage(&self) Result<void, String> {
+        const anchor = text.Copy(self.plan.Anchor)
+        const quiet = linux.NoSetUser() | linux.NoDevices()
+        linux.Mount("tmpfs", anchor, "tmpfs", quiet, "mode=0700") else error {
+            return .Err(swapFailure("staging mount", error))
+        }
+        self.mounted = true
+        spread(anchor, linux.Private())?
+        linux.MakeDirectory(self.fresh, 448) else error {
+            return .Err(gofiles.PathFailure("mkdir", self.fresh, error))
+        }
+        const data = bootkit.AttachLoop(self.plan.Image)?
+        self.loops.Append(text.Copy(data))
+        const hashes = bootkit.AttachLoop(self.plan.HashTree)?
+        self.loops.Append(text.Copy(hashes))
+        const node = bootkit.OpenVerity(
+            self.plan.Name,
+            data,
+            hashes,
+            self.plan.RootHash
+        )?
+        self.mapped = true
+        if !bootkit.HasEROFS(node) {
+            return .Err(
+                "live: the new root does not verify against its signed " +
+                "root hash"
+            )
+        }
+        const sealed = linux.ReadOnly()
+        linux.Mount(node, self.fresh, "erofs", sealed, "") else error {
+            return .Err(swapFailure("mount the new root", error))
+        }
+        spread(self.fresh, linux.Private())
+    }
+
+    // Checks that the new root can take the place of the old one.
+    fn fits(
+        self,
+        release String,
+        carried array.Array<mountEntry>
+    ) Result<void, String> {
+        const anchor = text.Copy(self.plan.Anchor)
+        if !lies(self.fresh + anchor) {
+            return .Err("live: the new root has no " + anchor)
+        }
+        const modules = release != "" && hasModules("", release)
+        if modules && !hasModules(self.fresh, release) {
+            return .Err(
+                "live: the new root has no modules for the running kernel " +
+                release
+            )
+        }
+        for entry in carried {
+            if !lies(self.fresh + entry.point) {
+                return .Err(
+                    f"live: the new root has no ${entry.point} to carry " +
+                    "the mount over"
+                )
+            }
+        }
+        .Ok
+    }
+
+    // Mounts /etc of the new root with the changes of this computer.
+    fn mountEtc(
+        &self,
+        etc mountEntry,
+        carried array.Array<mountEntry>
+    ) Result<void, String> {
+        // The old overlay still holds its working directory, so two of
+        // them take turns.
+        const usual = text.Copy(self.plan.EtcWork)
+        const inUse = text.EndsWith(etc.option("workdir"), "-live")
+        const work = usual if inUse else usual + "-live"
+        MakeDirectories(work)?
+        const upper = text.Copy(self.plan.EtcUpper)
+        const options = f"lowerdir=${self.fresh}/etc,upperdir=${upper}," +
+            f"workdir=${work}"
+        const target = self.fresh + "/etc"
+        linux.Mount("overlay", target, "overlay", 0, options) else error {
+            return .Err(swapFailure("mount the new /etc", error))
+        }
+        for entry in carried {
+            if !lies(self.fresh + entry.point) {
+                return .Err(
+                    f"live: the new /etc has no ${entry.point} to carry " +
+                    "the mount over"
+                )
+            }
+        }
+        .Ok
+    }
+
+    fn carry(
+        &self,
+        top array.Array<mountEntry>,
+        etc array.Array<mountEntry>
+    ) Result<void, String> {
+        for entry in top {
+            moveMount(entry.point, self.fresh + entry.point)?
+            self.moved.Append(text.Copy(entry.point))
+        }
+        for entry in etc {
+            moveMount(entry.point, self.fresh + entry.point)?
+            self.etcMoved.Append(text.Copy(entry.point))
+        }
+        .Ok
+    }
+
+    fn pivot(&self) Result<void, String> {
+        const parked = self.fresh + self.plan.Anchor
+        linux.PivotRoot(self.fresh, parked) else error {
+            return .Err(swapFailure("pivot_root", error))
+        }
+        self.pivoted = true
+        linux.ChangeDirectory("/") else error {
+            return .Err(gofiles.PathFailure("chdir", "/", error))
+        }
+        if self.oldShared return spread("/", sharedMount)
+        .Ok
+    }
+
+    fn change(&self, mounts mountTable, root i64) Result<void, String> {
+        spread("/", linux.Private())?
+        self.mountImage()?
+        const etc = mounts.top("/etc", root)
+        var top = array.New<mountEntry>()
+        for entry in mounts.children(root) {
+            if entry.point == self.plan.Anchor || isEntry(etc, entry.id) {
+                continue
+            }
+            top.Push(entry.Clone())
+        }
+        array.Sort(&top, mountOrder)
+        if const found = etc {
+            if found.kind != "overlay" {
+                return .Err(
+                    f"live: /etc is ${found.kind}, expected an overlay"
+                )
+            }
+            const inner = mounts.children(found.id)
+            self.fits(runningRelease(), top)?
+            self.mountEtc(found, inner)?
+            self.carry(top, inner)?
+            return self.pivot()
+        }
+        self.fits(runningRelease(), top)?
+        self.carry(top, array.New<mountEntry>())?
+        self.pivot()
+    }
+
+    // Moves the mounts back, the last one first.
+    fn carryBack(
+        &self,
+        from String,
+        to String
+    ) Result<void, String> {
+        while self.etcMoved.Len() > 0 {
+            const last = self.etcMoved.Len() - 1
+            const point = text.Copy(self.etcMoved.At(last))
+            moveMount(from + point, to + point)?
+            self.etcMoved = self.etcMoved.WithoutAt(last)
+        }
+        while self.moved.Len() > 0 {
+            const last = self.moved.Len() - 1
+            const point = text.Copy(self.moved.At(last))
+            moveMount(from + point, to + point)?
+            self.moved = self.moved.WithoutAt(last)
+        }
+        .Ok
+    }
+
+    fn pivotBack(&self) Result<void, String> {
+        const old = text.Copy(self.plan.Anchor)
+        spread("/", linux.Private())?
+        self.carryBack("", old)?
+        linux.PivotRoot(old, f"${old}${old}/new") else error {
+            return .Err(swapFailure("pivot back", error))
+        }
+        self.pivoted = false
+        match linux.ChangeDirectory("/") {
+            Ok: {}
+            // The old root is back in any case.
+            Err(_): {}
+        }
+        .Ok
+    }
+
+    fn unmountStaging(&self) Result<void, String> {
+        if !self.mounted return .Ok
+        self.mounted = false
+        linux.Unmount(self.plan.Anchor, detachMount) else error {
+            return .Err(swapFailure("release the staging mount", error))
+        }
+        .Ok
+    }
+
+    fn closeMapping(&self) Result<void, String> {
+        if !self.mapped return .Ok
+        self.mapped = false
+        bootkit.CloseMappingDeferred(self.plan.Name) else error {
+            return .Err(swapFailure("close " + self.plan.Name, error))
+        }
+        .Ok
+    }
+
+    fn undo(&self) Result<void, String> {
+        if self.pivoted {
+            self.pivotBack()?
+        }
+        const fresh = text.Copy(self.fresh)
+        self.carryBack(fresh, "")?
+        var problems = texts.NewList()
+        collect(&problems, self.unmountStaging())
+        collect(&problems, self.closeMapping())
+        self.releaseLoops()
+        if self.oldShared {
+            collect(&problems, spread("/", sharedMount))
+        }
+        if problems.Len() == 0 return .Ok
+        .Err(texts.Join(problems, "\n"))
+    }
+
+    fn releaseLoops(&self) void {
+        for index in 0..self.loops.Len() {
+            releaseLoop(self.loops.At(index))
+        }
+        self.loops = texts.NewList()
+    }
+
+    // Lets the root before go. Programs that still run from it keep it
+    // alive; its devices go with the last of them.
+    fn Commit(&self) Result<void, String> {
+        if !self.pivoted return .Err("live: nothing to commit")
+        linux.Unmount(self.plan.Anchor, detachMount) else error {
+            return .Err(swapFailure("release the previous root", error))
+        }
+        self.pivoted = false
+        releaseDevice(self.oldDevice)
+        for index in 0..self.loops.Len() {
+            autoclear(self.loops.At(index))
+        }
+        .Ok
+    }
+}
+
+fn isEntry(entry Option<mountEntry>, id i64) bool {
+    match entry {
+        Some(found): found.id == id
+        None: false
+    }
+}
+
+fn runningRelease() String {
+    text.Copy(linux.KernelRelease())
+}
+
+fn releaseLoop(device String) void {
+    bootkit.AutoclearLoop(device) else {
+        match bootkit.DetachLoop(device) {
+            Ok: {}
+            // The device stays until the next start.
+            Err(_): {}
+        }
+        return
+    }
+}
+
+fn collect(&problems texts.List, result Result<void, String>) void {
+    match result {
+        Ok: {}
+        Err(reason): {
+            problems.Append(text.Copy(reason))
+        }
+    }
+}
+
+fn autoclear(device String) void {
+    match bootkit.AutoclearLoop(device) {
+        Ok: {}
+        // The device stays until the next start.
+        Err(_): {}
+    }
+}
+
+// Releases the verified device behind a mount and the loop devices under
+// it, or the loop device itself.
+fn releaseDevice(numbers String) void {
+    const place = JoinPath("/sys/dev/block", numbers)
+    const name = texts.TrimSpace(TextOrNothing(place + "/dm/name"))
+    if name != "" {
+        const under = sysfiles.Children(place + "/slaves")
+        match bootkit.CloseMappingDeferred(name) {
+            Ok: {}
+            // The device stays until the next start.
+            Err(_): {}
+        }
+        for index in 0..under.Len() {
+            if text.StartsWith(under.At(index), "loop") {
+                autoclear("/dev/" + under.At(index))
+            }
+        }
+        return
+    }
+    const target = linux.ReadLink(place) else {
+        return
+    }
+    const device = sysfiles.Base(target)
+    if text.StartsWith(device, "loop") {
+        autoclear("/dev/" + device)
+    }
+}
+
+// Mounts the new root and makes it the root of every process of the first
+// mount namespace. It only moves mounts: /var, /run, /dev, /proc, /sys,
+// /home, /boot and all the others stay as they are. After an error
+// nothing has changed.
+fn SwitchRoot($plan SwapPlan) Result<Swap, String> {
+    if !bootkit.ValidRootHash(plan.RootHash) {
+        return .Err("live: invalid root hash")
+    }
+    if !lies(plan.Anchor) {
+        return .Err("live: the running root has no " + plan.Anchor)
+    }
+    const mounts = readMounts(plan.Mounts)?
+    const root = mounts.top("/", -1) else {
+        return .Err("live: no root mount")
+    }
+    if root.kind != "erofs" {
+        return .Err(f"live: the root is ${root.kind}, not a verified image")
+    }
+    const fresh = plan.Anchor + "/new"
+    var out = Swap {
+        plan
+        fresh
+        oldShared = root.shared
+        oldDevice = text.Copy(root.device)
+        loops = texts.NewList()
+        mapped = false
+        mounted = false
+        moved = texts.NewList()
+        etcMoved = texts.NewList()
+        pivoted = false
+    }
+    out.change(mounts, root.id) else reason {
+        out.undo() else more {
+            return .Err(f"${reason} (and undoing it: ${more})")
+        }
+        return .Err(reason)
+    }
+    .Ok(out)
+}

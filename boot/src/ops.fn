@@ -1,0 +1,280 @@
+package bootkit
+
+import linux
+import std.fs
+import std.text
+import texts
+
+fn mounts(
+    source String,
+    target String,
+    kind String,
+    flags u64,
+    data String
+) bool {
+    const mounted = linux.Mount(source, target, kind, flags, data)
+    match mounted {
+        Ok: true
+        Err(error): false
+    }
+}
+
+// Mounts a data partition: ext4 read-only for a recovery layout, otherwise
+// F2FS, writable first and with the tuned options first.
+fn mountData(device String, directory String) bool {
+    createQuietly(directory)
+    if mounts(device, directory, "ext4", linux.ReadOnly(), "") return true
+    const tuned = F2FSOptions(DevBytes(device))
+    if mounts(device, directory, "f2fs", 0, tuned) return true
+    if mounts(device, directory, "f2fs", 0, "") return true
+    if mounts(device, directory, "f2fs", linux.ReadOnly(), tuned) return true
+    mounts(device, directory, "f2fs", linux.ReadOnly(), "")
+}
+
+// Names the directory of the firmware variables.
+fn EFIVariables() String {
+    "/sys/firmware/efi/efivars"
+}
+
+// Mounts the EFI variable file system when the firmware offers one and it
+// is not mounted yet.
+fn MountEFIVariables() void {
+    if !PathExists(EFIVariables()) return
+    const magic = linux.FilesystemMagic(EFIVariables()) else {
+        return
+    }
+    if magic == 3730735588 return
+    const flags = linux.NoSetUser() | linux.NoDevices() | linux.NoExecute()
+    // What needs this mount fails later with its own words.
+    discard linux.Mount("efivarfs", EFIVariables(), "efivarfs", flags, "")
+}
+
+fn loaderVariable() String {
+    EFIVariables() +
+        "/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+}
+
+// Returns the partition identifier the boot loader started from, lowercase,
+// or nothing when the firmware did not record one.
+//
+// The variable holds four attribute bytes and then UTF-16 text.
+fn LoaderPartUUID() String {
+    MountEFIVariables()
+    const value = linux.ReadRange(loaderVariable(), 0, 1024) else {
+        return ""
+    }
+    const size = value.Len() else {
+        return ""
+    }
+    if size < 6 return ""
+    var out = ""
+    var index u64 = 4
+    while index + 1 < size {
+        const unit = little(value, index, 2)
+        if unit == 0 || unit > 127 return lowerASCII(out)
+        out += Slice(asciiTable(), unit - 32, unit - 31)
+        index += 2
+    }
+    lowerASCII(out)
+}
+
+fn asciiTable() String {
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`" +
+        "abcdefghijklmnopqrstuvwxyz{|}~"
+}
+
+fn findModule(directory String, name String) String {
+    const children = ChildNames(directory)
+    var index = 0
+    while index < children.Len() {
+        const child = children.At(index)
+        const path = directory + "/" + child
+        index += 1
+        if child == name + ".ko" return path
+        const status = linux.LinkStatus(path) else {
+            continue
+        }
+        if status.IsDirectory() {
+            const found = findModule(path, name)
+            if found != "" return found
+        }
+    }
+    ""
+}
+
+// Loads the named kernel modules, in order, from /lib/modules. Modules that
+// are missing or already loaded are skipped; the kernel may have them built
+// in.
+fn LoadModules(names [String]) void {
+    const releases = ChildNames("/lib/modules").Sorted()
+    var index = 0
+    while index < releases.Len() {
+        const directory = "/lib/modules/" + releases.At(index)
+        for name in names {
+            const path = findModule(directory, name)
+            if path == "" continue
+            const loaded = linux.LoadModule(path, "")
+            match loaded {
+                Ok: {}
+                Err(error): match error {
+                    Exists: {}
+                    _: Logf("module " + name + ": " + linux.Describe(error))
+                }
+            }
+        }
+        index += 1
+    }
+}
+
+// The operations of the root selection, carried out on the real machine.
+struct SystemOps implements Ops {
+    guards bool
+
+    // Lists the partitions of the machine.
+    fn Partitions(&self) Partitions {
+        ListPartitions()
+    }
+
+    // Mounts a data partition and reports whether that worked.
+    fn MountData(&self, device String, directory String) bool {
+        mountData(device, directory)
+    }
+
+    // Releases a mount and reports whether that worked.
+    fn Unmount(&self, directory String) bool {
+        const unmounted = linux.Unmount(directory, 0)
+        match unmounted {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    // Lists the files of a directory with this prefix and suffix.
+    fn Files(&self, directory String, prefix String, suffix String) texts.List {
+        const children = ChildNames(directory).Sorted()
+        var out = texts.NewList()
+        var index = 0
+        while index < children.Len() {
+            const name = children.At(index)
+            if text.StartsWith(name, prefix) && text.EndsWith(name, suffix) {
+                out.Append(directory + "/" + name)
+            }
+            index += 1
+        }
+        out
+    }
+
+    // Reports whether a path is there.
+    fn Exists(&self, path String) bool {
+        PathExists(path)
+    }
+
+    // Makes a block device of a file and returns its name.
+    fn AttachLoop(&self, file String) Result<String, String> {
+        AttachLoop(file)
+    }
+
+    // Releases such a device and reports whether that worked.
+    fn DetachLoop(&self, device String) bool {
+        const detached = DetachLoop(device)
+        match detached {
+            Ok: true
+            Err(reason): false
+        }
+    }
+
+    // Opens an image that is checked while it is read.
+    fn OpenVerity(
+        &self,
+        name String,
+        data String,
+        hash String,
+        rootHash String
+    ) Result<String, String> {
+        OpenVerity(name, data, hash, rootHash)
+    }
+
+    // Closes an image that was opened that way.
+    fn CloseVerity(&self, name String) void {
+        // What stays open does no harm; the kernel drops it at the end.
+        discard CloseMapping(name)
+    }
+
+    // Reports whether a device holds an EROFS image.
+    fn HasEROFS(&self, device String) bool {
+        HasEROFS(device)
+    }
+
+    // Reports whether a device holds a hash tree.
+    fn IsVerityHash(&self, device String) bool {
+        IsVerityHash(device)
+    }
+
+    // Returns what the hash tree on a device says about itself.
+    fn HashRoot(&self, device String) HashInfo {
+        const found = VerityRootHash(device) else {
+            return HashInfo { Root = "" Bytes = 0 }
+        }
+        const blockSize = u64.From(found.Superblock.DataBlockSize)
+        HashInfo {
+            Root = text.Copy(found.Hash)
+            Bytes = found.Superblock.DataBlocks * blockSize
+        }
+    }
+
+    // Returns the size of a device in bytes.
+    fn DevBytes(&self, device String) u64 {
+        DevBytes(device)
+    }
+
+    // Mounts an optical disc and reports whether that worked.
+    fn MountISO(&self, device String, directory String) bool {
+        createQuietly(directory)
+        mounts(device, directory, "iso9660", linux.ReadOnly(), "")
+    }
+
+    // Names the file system on a device.
+    fn FSType(&self, device String) String {
+        FSType(device)
+    }
+
+    // Names the disk a partition is on.
+    fn DiskOf(&self, device String) String {
+        DiskOf(device)
+    }
+
+    // Names the partition the boot loader started from.
+    fn BootPartUUID(&self) String {
+        LoaderPartUUID()
+    }
+
+    // Reports whether disks have to be write-protected.
+    fn Guards(&self) bool {
+        self.guards
+    }
+
+    // Protects every disk but one and returns how many there are.
+    fn Guard(&self, keep String) Result<i32, String> {
+        GuardDisks(keep)
+    }
+
+    // Reports whether the data partition may have to grow.
+    fn Grows(&self) bool {
+        true
+    }
+
+    // Grows the data partition to the end of its disk.
+    fn GrowData(&self, device String) Result<void, String> {
+        GrowData(device)
+    }
+
+    // Waits for some milliseconds.
+    fn Sleep(&self, milliseconds u64) void {
+        linux.Pause(milliseconds)
+    }
+}
+
+// Creates the real operations.
+fn NewSystemOps() SystemOps {
+    SystemOps { guards = true }
+}

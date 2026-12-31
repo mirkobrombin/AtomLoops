@@ -1,0 +1,136 @@
+package atomcore
+
+import linux
+import std.text
+
+fn wrapped(what String, reason String) String {
+    what + ": " + reason
+}
+
+methods Machine {
+    // Reports whether the candidate is the system that runs. The loader may
+    // have gone back to the installed release, so the root hash and the
+    // version of the signed command line have to match the record.
+    fn runsCandidate(self, record Deployment) bool {
+        const running = self.Booted()
+        if running.VerityHash == "" || running.Version == "" return false
+        if running.VerityHash != record.RootFS.PendingHash return false
+        sameRelease(running.Version, record.RootFS.Pending)
+    }
+
+    // Says why another change has to wait for the update in flight.
+    fn pendingUpdate(self, record Deployment, what String) String {
+        const running = self.Booted()
+        const confirming = running.VerityHash != "" &&
+            running.VerityHash == record.RootFS.PendingHash
+        if !confirming {
+            return what + ": a system update is waiting for a reboot, " +
+                "finish it first"
+        }
+        var wanted = record.Kernelcache.StableThreshold
+        if wanted <= 0 {
+            wanted = 3
+        }
+        f"${what}: the system update is being confirmed " +
+            f"(${record.Kernelcache.StableBoots} of ${wanted} good starts), " +
+            "restart to finish it first"
+    }
+}
+
+// Commits a promoted record. The slots come first, then the boot state,
+// then the record, each on the disk before the next: a power cut between
+// two of them starts the candidate again, and the next start goes on. FAT
+// may refuse to sync a directory while the rename is still in memory, so
+// everything is synced.
+fn commitPromotion(
+    record Deployment,
+    wal String,
+    dirs StageDirs,
+    name String
+) Result<void, String> {
+    PromoteSlots(dirs) else reason {
+        return .Err(wrapped(name + " slot promotion failed", reason))
+    }
+    linux.Sync()
+    if dirs.ESP != "" {
+        const state = steadyState("active")
+        WriteBootState(bootStatePath(dirs), state) else reason {
+            return .Err(wrapped(name + " boot-state commit failed", reason))
+        }
+    }
+    linux.Sync()
+    SaveDeployment(record, wal)?
+    CleanupNextSlots(dirs)
+    linux.Sync()
+    .Ok
+}
+
+fn armCounter(
+    store CounterStore,
+    record Deployment,
+    candidate String
+) Result<void, String> {
+    const floor = u64.From(record.AntiRollback.CounterValue) else 0
+    match store.Advance(floor) {
+        Ok: .Ok
+        Err(reason): .Err(
+            f"promoted ${candidate} but arming anti-rollback counter " +
+            "failed: " + reason
+        )
+    }
+}
+
+// Makes the candidate that runs the installed release, when it started
+// well at least once, so that a new update can be staged over it.
+fn promoteRunningCandidate(
+    machine Machine,
+    wal String,
+    dirs StageDirs,
+    now i64
+) Result<bool, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    const proven = record.HasPending() && record.Kernelcache.StableBoots >= 1
+    if !proven || !machine.runsCandidate(record) return .Ok(false)
+    record.PromoteRunning(now)
+    PromoteSlots(dirs)?
+    linux.Sync()
+    if dirs.ESP != "" {
+        WriteBootState(bootStatePath(dirs), steadyState("active"))?
+    }
+    linux.Sync()
+    SaveDeployment(record, wal)?
+    CleanupNextSlots(dirs)
+    linux.Sync()
+    .Ok(true)
+}
+
+// Begins the error that says the running candidate failed its checks and
+// the next start goes back to the last good release. Whoever asked decides
+// whether to restart now.
+const CandidateAbandoned =
+    "candidate failed its health gate and was abandoned"
+
+fn abandonCandidate(
+    &record Deployment,
+    wal String,
+    dirs StageDirs,
+    cause String
+) Result<void, String> {
+    const candidate = text.Copy(record.RootFS.Pending)
+    const failed = f"candidate ${candidate} failed its health gate (${cause})"
+    record.Rollback()
+    writeBootStateOf(record, dirs) else reason {
+        return .Err(wrapped(failed + ", boot-state commit failed", reason))
+    }
+    linux.Sync()
+    SaveDeployment(record, wal) else reason {
+        return .Err(wrapped(failed + ", WAL commit failed", reason))
+    }
+    CleanupNextSlots(dirs)
+    linux.Sync()
+    .Err(
+        CandidateAbandoned +
+        f": ${candidate}, back to ${record.RootFS.Current}: ${cause}"
+    )
+}

@@ -1,0 +1,440 @@
+package atomcore
+
+import crypto
+import gofiles
+import gojson
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// How long neighbours may offer a release after it was made, in seconds:
+// 45 days.
+const ManifestLifetime i64 = 3_888_000
+
+// One firmware bundle to put in a manifest. The files are hashed where the
+// release is made.
+struct FirmwareSource {
+    // Holds what the manifest says of the bundle; its hashes are filled in.
+    Spec FirmwareBundleSpec
+    // Names the image file.
+    ImageFile String
+    // Names the file of its hash tree.
+    HashTreeFile String
+}
+
+// The kernel image for one family of boards to put in a manifest.
+struct FamilySource {
+    // Holds what the manifest says of it; its hashes are filled in.
+    Spec KernelFamily
+    // Names the image file.
+    File String
+    // Names the file of its signature.
+    SigFile String
+}
+
+// Everything a release publishes. The hash tree and the signature are no
+// extras: a system image can only be mounted with the tree it was measured
+// into, and a kernel image only starts with the signature the loader
+// checks, so `BuildManifest` refuses to describe one without the other.
+struct ReleaseSource {
+    // Holds what the manifest says; its hashes are filled in.
+    Manifest Manifest
+    // Names the system image.
+    RootFSFile String
+    // Names its hash tree.
+    RootFSHashTreeFile String
+    // Names the kernel image.
+    KernelcacheFile String
+    // Names its signature.
+    KernelcacheSigFile String
+    // Names the boot loader; empty for none.
+    LoaderFile String
+    // Names its signature.
+    LoaderSigFile String
+    // Names the recovery image; empty for none.
+    RecoveryFile String
+    // Names its signature.
+    RecoverySigFile String
+    // Lists the kernel images for families of boards.
+    Families array.Array<FamilySource>
+    // Lists the firmware bundles.
+    Firmware array.Array<FirmwareSource>
+}
+
+// Makes the description of a release without anything in it.
+fn NewReleaseSource() ReleaseSource {
+    ReleaseSource {
+        Manifest = NewManifest()
+        RootFSFile = ""
+        RootFSHashTreeFile = ""
+        KernelcacheFile = ""
+        KernelcacheSigFile = ""
+        LoaderFile = ""
+        LoaderSigFile = ""
+        RecoveryFile = ""
+        RecoverySigFile = ""
+        Families = array.New<FamilySource>()
+        Firmware = array.New<FirmwareSource>()
+    }
+}
+
+fn hashOf(path String, what String) Result<String, String> {
+    match HashFile(path) {
+        Ok(hash): .Ok(hash)
+        Err(reason): .Err(f"hash ${what}: ${reason}")
+    }
+}
+
+fn validFamilyName(name String) bool {
+    if name == "" return false
+    for index in 0..text.ByteLen(name) {
+        const byte = texts.ByteAt(name, index)
+        const letter = byte >= 97 && byte <= 122
+        const digit = byte >= 48 && byte <= 57
+        if !letter && !digit return false
+    }
+    true
+}
+
+fn checkWhole(source ReleaseSource) Result<void, String> {
+    const tree = source.RootFSHashTreeFile != "" &&
+        source.Manifest.RootFSHashTreeURL != ""
+    if !tree {
+        return .Err(
+            "manifest: rootfs hash tree missing -- the update could not be " +
+            "verity-mounted after promotion"
+        )
+    }
+    const signature = source.KernelcacheSigFile != "" &&
+        source.Manifest.KernelcacheSigURL != ""
+    if !signature {
+        return .Err(
+            "manifest: kernelcache signature missing -- the loader could " +
+            "not chain the update"
+        )
+    }
+    if source.Manifest.RootFSVerityHash != "" return .Ok
+    .Err(
+        "manifest: rootfs verity root hash missing -- the update would " +
+        "never be confirmed and never promote"
+    )
+}
+
+methods ReleaseSource {
+    fn hashSystem(&self) Result<void, String> {
+        self.Manifest.RootFSHash = hashOf(self.RootFSFile, "rootfs")?
+        const size = u64.From(BlockSize()) else 0
+        const blocks = HashBlocks(self.RootFSFile, size) else reason {
+            return .Err("hash rootfs blocks: " + reason)
+        }
+        self.Manifest.RootFSBlockSize = BlockSize()
+        self.Manifest.RootFSBlocks = blocks
+        self.Manifest.RootFSHashTreeHash = hashOf(
+            self.RootFSHashTreeFile,
+            "rootfs hash tree"
+        )?
+        self.Manifest.KernelcacheHash = hashOf(
+            self.KernelcacheFile,
+            "kernelcache"
+        )?
+        self.Manifest.KernelcacheSigHash = hashOf(
+            self.KernelcacheSigFile,
+            "kernelcache signature"
+        )?
+        .Ok
+    }
+
+    fn checkApply(&self) Result<void, String> {
+        const class = text.Copy(self.Manifest.Apply.Class)
+        const from = text.Copy(self.Manifest.Apply.LiveFrom)
+        if class == "" && from == "" return .Ok
+        self.Manifest.Apply.Present = true
+        if !ValidApplyClass(class) {
+            const quoted = texts.Quoted(class)
+            return .Err(
+                f"manifest: apply class ${quoted} must be lowercase " +
+                "letters, digits and dashes"
+            )
+        }
+        const version = text.Copy(self.Manifest.Version)
+        if from == "" || OlderRelease(from, version) return .Ok
+        const quoted = texts.Quoted(from)
+        const release = texts.Quoted(version)
+        .Err(
+            f"manifest: live-from ${quoted} must be an earlier release " +
+            f"than ${release}"
+        )
+    }
+
+    fn addFamilies(&self) Result<void, String> {
+        var families = array.New<KernelFamily>()
+        var seen = texts.NewList()
+        for source in self.Families {
+            const family = source.hashed()?
+            if seen.Contains(family.Name) {
+                const name = texts.Quoted(family.Name)
+                return .Err(f"manifest: kernel family ${name} listed twice")
+            }
+            seen.Append(text.Copy(family.Name))
+            families.Push($family)
+        }
+        self.Manifest.KernelFamilies = families
+        .Ok
+    }
+
+    fn addLoader(&self) Result<void, String> {
+        if self.LoaderFile == "" return .Ok
+        const whole = self.Manifest.LoaderURL != "" &&
+            self.LoaderSigFile != "" && self.Manifest.LoaderSigURL != ""
+        if !whole {
+            return .Err(
+                "manifest: boot loader needs its URL, signature and " +
+                "signature URL"
+            )
+        }
+        const image = ReadFile(self.LoaderFile) else reason {
+            return .Err("read boot loader: " + reason)
+        }
+        discard image
+        const version = LoaderVersionOf(self.LoaderFile)
+        if version < 2 {
+            return .Err("manifest: boot loader carries no version marker")
+        }
+        const got = LoaderArchOf(self.LoaderFile)
+        const want = ManifestArch(self.Manifest.Arch)
+        if got != want {
+            const quoted = texts.Quoted(got)
+            return .Err(
+                f"manifest: boot loader is built for ${quoted}, the release " +
+                "for " + want
+            )
+        }
+        self.Manifest.LoaderVersion = version
+        self.Manifest.LoaderHash = hashOf(self.LoaderFile, "boot loader")?
+        self.Manifest.LoaderSigHash = hashOf(
+            self.LoaderSigFile,
+            "boot loader signature"
+        )?
+        .Ok
+    }
+
+    fn addRecovery(&self) Result<void, String> {
+        if self.RecoveryFile == "" return .Ok
+        const whole = self.Manifest.RecoveryURL != "" &&
+            self.RecoverySigFile != "" &&
+            self.Manifest.RecoverySigURL != "" &&
+            self.Manifest.RecoveryVersion >= 1
+        if !whole {
+            return .Err(
+                "manifest: recovery image needs its version, URL, " +
+                "signature and signature URL"
+            )
+        }
+        self.Manifest.RecoveryHash = hashOf(
+            self.RecoveryFile,
+            "recovery image"
+        )?
+        self.Manifest.RecoverySigHash = hashOf(
+            self.RecoverySigFile,
+            "recovery signature"
+        )?
+        .Ok
+    }
+
+    // One bundle without a name goes where older manifests carry it.
+    fn addFirmware(&self) Result<void, String> {
+        const alone = self.Firmware.Len() == 1 &&
+            self.Firmware[0].Spec.Name == ""
+        if alone {
+            var bundle = self.Firmware[0].hashed(
+                "firmware image",
+                "firmware hash tree"
+            )?
+            bundle.Name = "default"
+            self.Manifest.Firmware = bundle
+            return .Ok
+        }
+        var bundles = array.New<FirmwareBundleSpec>()
+        for source in self.Firmware {
+            const name = "firmware bundle " + texts.Quoted(source.Spec.Name)
+            const bundle = source.hashed(name + " image", name + " hash tree")?
+            bundles.Push($bundle)
+        }
+        self.Manifest.FirmwareBundles = bundles
+        .Ok
+    }
+}
+
+methods FamilySource {
+    fn hashed(self) Result<KernelFamily, String> {
+        const name = texts.Quoted(self.Spec.Name)
+        if !validFamilyName(self.Spec.Name) {
+            return .Err(
+                f"manifest: kernel family name ${name} must be lowercase " +
+                "letters and digits"
+            )
+        }
+        const whole = self.File != "" && self.Spec.URL != "" &&
+            self.SigFile != "" && self.Spec.SigURL != ""
+        if !whole {
+            return .Err(
+                f"manifest: kernel family ${name} needs its kernelcache, " +
+                "URL, signature and signature URL"
+            )
+        }
+        var family = self.Spec.Clone()
+        family.Hash = hashOf(self.File, "kernel family " + name)?
+        family.SigHash = hashOf(
+            self.SigFile,
+            f"kernel family ${name} signature"
+        )?
+        .Ok(family)
+    }
+}
+
+methods FirmwareSource {
+    fn hashed(
+        self,
+        image String,
+        tree String
+    ) Result<FirmwareBundleSpec, String> {
+        var bundle = self.Spec.Clone()
+        bundle.Hash = hashOf(self.ImageFile, image)?
+        bundle.HashTreeHash = hashOf(self.HashTreeFile, tree)?
+        .Ok(bundle)
+    }
+}
+
+// Hashes the files of a release and writes the manifest that describes it.
+// Sign it with `SignManifest` before publishing.
+fn BuildManifest(
+    path String,
+    &source ReleaseSource,
+    now i64
+) Result<void, String> {
+    checkWhole(source)?
+    source.hashSystem()?
+    source.Manifest.Expires = Timestamp(now + ManifestLifetime)
+    source.checkApply()?
+    source.addFamilies()?
+    source.addLoader()?
+    source.addRecovery()?
+    source.addFirmware()?
+    const content = source.Manifest.EncodeIndented()?
+    const data = bytes.FromText(content)
+    const arch = ManifestArch(source.Manifest.Arch)
+    match ParseManifest(data, arch) {
+        Ok(_): {}
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    gofiles.WriteFileMode(path, data, 420)
+}
+
+fn signingKey(path String, what String) Result<own crypto.Ed25519Key, String> {
+    const data = ReadFile(path)?
+    const size = LengthOf(data)
+    if size != 64 {
+        return .Err(f"${what} key must be 64 bytes, got ${size}")
+    }
+    const seed = data.Slice(0, 32) else {
+        return .Err(f"${what} key cannot be read")
+    }
+    const key = crypto.Ed25519KeyOf(seed) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(key)
+}
+
+fn signatureOf(
+    key crypto.Ed25519Key,
+    data bytes.Bytes
+) Result<own bytes.Bytes, String> {
+    const signature = key.Sign(data) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(signature)
+}
+
+// Writes what a key signed, and the signature next to it.
+fn writeSigned(
+    path String,
+    content String,
+    key crypto.Ed25519Key
+) Result<void, String> {
+    const data = bytes.FromText(content)
+    const signature = signatureOf(key, data)?
+    gofiles.WriteFileMode(path, data, 420)?
+    gofiles.WriteFileMode(path + ".sig", signature, 420)
+}
+
+fn newKey() Result<own crypto.Ed25519Key, String> {
+    const key = crypto.NewEd25519Key() else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(key)
+}
+
+// A private key is kept as its seed followed by the public key.
+fn writeKeyFile(path String, key crypto.Ed25519Key) Result<void, String> {
+    var words = newWords()
+    words.put(key.Seed)
+    words.put(key.Public)
+    gofiles.WriteFileMode(path, words.done(), 384)
+}
+
+// Makes a signing key, and a certificate for it signed by the root key.
+// The signature is over the bytes of the file.
+fn IssueCert(
+    rootKey String,
+    cert String,
+    signing String,
+    version i64,
+    validity i64,
+    now i64
+) Result<void, String> {
+    const root = signingKey(rootKey, "issue-cert: root")?
+    const key = newKey()?
+    const public = gojson.EncodeBase64(key.Public)?
+    const about = SigningCert {
+        Version = version
+        SigningPubkey = public
+        IssuedAt = Timestamp(now)
+        NotAfter = Timestamp(now + validity)
+    }
+    writeSigned(cert, about.Encode()?, root)?
+    writeKeyFile(signing, key)
+}
+
+// Writes a revocation list signed by the root key.
+fn Revoke(
+    rootKey String,
+    path String,
+    minimum i64,
+    revoked [i64],
+    now i64
+) Result<void, String> {
+    const root = signingKey(rootKey, "revoke: root")?
+    const content = EncodeRevocation(minimum, revoked, Timestamp(now))?
+    writeSigned(path, content, root)
+}
+
+// Makes a key pair: 64 bytes only their owner can read, and the 32 bytes
+// of the public key as the daemon and the loader read them.
+fn GenerateKeyFiles(private String, public String) Result<void, String> {
+    const key = newKey()?
+    writeKeyFile(private, key)?
+    gofiles.WriteFileMode(public, key.Public, 420)
+}
+
+// Signs a file and returns the name of the signature, next to it.
+fn SignManifest(private String, path String) Result<String, String> {
+    const key = signingKey(private, "signing: private")?
+    const data = ReadFile(path)?
+    const signature = signatureOf(key, data)?
+    const written = path + ".sig"
+    gofiles.WriteFileMode(written, signature, 420)?
+    .Ok(written)
+}

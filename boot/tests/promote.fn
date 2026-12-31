@@ -1,0 +1,87 @@
+package bootkit
+
+import std.fs
+
+fn copyDirectory(source String, target String) bool {
+    fs.CreateDirectory(target) else {
+        return false
+    }
+    const names = ChildNames(source)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        fs.CopyFile(source + "/" + name, target + "/" + name) else {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+// Describes a directory as its sorted file names with their contents.
+fn pictureOf(directory String) String {
+    const names = ChildNames(directory).Sorted()
+    var out = ""
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        const content = fs.ReadTextSync(directory + "/" + name, 65536) else {
+            return out + name + "=?\n"
+        }
+        out += name + "=" + content + "\n"
+        index += 1
+    }
+    out
+}
+
+// Promotes one arrangement of slots and tells whether the verdict and the
+// files left behind are those the reference tool left.
+fn promotedLikeReference(name String) bool {
+    const base = "tests/testdata/promote/" + name
+    const work = fs.CreateTempDirectory(slotScratch(), "promote-") else {
+        return false
+    }
+    const copied = copyDirectory(base + ".in/rootfs", work + "/rootfs") &&
+        copyDirectory(base + ".in/esp", work + "/esp")
+    if !copied return false
+    const dirs = StageDirs {
+        Rootfs = work + "/rootfs"
+        ESP = work + "/esp"
+        Firmware = ""
+    }
+    const promoted = PromoteSlots(dirs)
+    var verdict = "ok"
+    match promoted {
+        Ok: CleanupNextSlots(dirs)
+        Err(reason): {
+            verdict = reason
+        }
+    }
+    const wanted = fs.ReadTextSync(base + ".verdict", 4096) else {
+        return false
+    }
+    const same = verdict == wanted &&
+        pictureOf(work + "/rootfs") == pictureOf(base + ".out/rootfs") &&
+        pictureOf(work + "/esp") == pictureOf(base + ".out/esp")
+    fs.RemoveTree(work, 64, 8) else {
+        return false
+    }
+    same
+}
+
+test "staged slots become active as the reference promotes them" {
+    expect(promotedLikeReference("full"))
+    expect(promotedLikeReference("first"))
+    expect(promotedLikeReference("samekernel"))
+}
+
+test "kernel images for board families follow the generic one" {
+    expect(promotedLikeReference("family"))
+    expect(promotedLikeReference("familygone"))
+}
+
+test "a promotion that cannot complete is refused before anything moves" {
+    expect(promotedLikeReference("none"))
+    expect(promotedLikeReference("partial"))
+    expect(promotedLikeReference("noprev"))
+}

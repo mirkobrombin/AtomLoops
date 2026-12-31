@@ -1,0 +1,289 @@
+package bootkit
+
+import ed25519
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import std.time
+
+// Where the booted identity is left for the system to read.
+fn BootIdentityPath() String {
+    "/run/atomloops/boot-identity"
+}
+
+// The release an anchor boot starts.
+struct AnchorChoice {
+    // Names the release the state is for.
+    Version String
+    // Holds the root hash of its system image.
+    RootHash String
+    // Tells that this is a trial of a pending update.
+    Trial bool
+}
+
+// The file on the ESP that tells the loader which slot to start.
+struct BootState {
+    // Names the slot to start: active, next or recovery.
+    Target String
+    // Tells that an update is on trial.
+    Trial bool
+    // Counts the starts the trial has left.
+    Attempts u64
+}
+
+// Reads the state of an anchor boot, or nothing when there is none.
+fn ReadBootState(path String) Option<BootState> {
+    const content = readText(path, 4096)
+    match content {
+        None: .None
+        Some(data): {
+            var state = BootState { Target = "" Trial = false Attempts = 0 }
+            var position u64 = 0
+            const size = text.ByteLen(data)
+            while position < size {
+                var end = position
+                while end < size && ByteAt(data, end) != 10 {
+                    end += 1
+                }
+                const line = Trim(Slice(data, position, end))
+                position = end + 1
+                const equals = text.Find(line, "=")
+                match equals {
+                    None: {}
+                    Some(index): {
+                        const key = Slice(line, 0, index)
+                        const value = Slice(line, index + 1, text.ByteLen(line))
+                        if key == "target" {
+                            state.Target = text.Copy(value)
+                        }
+                        if key == "trial" {
+                            state.Trial = value == "1"
+                        }
+                        if key == "attempts" {
+                            state.Attempts = numberOr(
+                                digits(value, 0, text.ByteLen(value)),
+                                0
+                            )
+                        }
+                    }
+                }
+            }
+            .Some(state)
+        }
+    }
+}
+
+// Writes a state as the lines of its file.
+fn RenderBootState(state BootState) String {
+    var trial = "0"
+    if state.Trial {
+        trial = "1"
+    }
+    "target=" + state.Target + "\ntrial=" + trial + "\nattempts=" +
+        format.U64(state.Attempts) + "\n"
+}
+
+// What a kept, verified manifest says about a release.
+struct keptRelease {
+    version String
+    rootHash String
+}
+
+fn readKept(
+    directory String,
+    name String,
+    version String
+) Result<own bytes.Bytes, String> {
+    const path = directory + "/" + name
+    const data = fs.ReadBytesSync(path, 16777216) else {
+        return .Err(
+            "no signed copy of release " + version + " is kept here: open " +
+            path +
+            ": no such file or directory"
+        )
+    }
+    .Ok(data)
+}
+
+// Verifies the signed copy of a release kept beside the root slots and
+// returns what it says.
+fn keptManifest(
+    rootfs String,
+    version String,
+    rootKey bytes.Bytes,
+    now u64
+) Result<keptRelease, String> {
+    const directory = rootfs + "/release/" + version
+    const manifest = readKept(directory, "manifest.json", version) else reason {
+        return .Err(reason)
+    }
+    const signature = readKept(
+        directory,
+        "manifest.json.sig",
+        version
+    ) else reason {
+        return .Err(reason)
+    }
+    const certificate = readKept(
+        directory,
+        "signing-cert.json",
+        version
+    ) else reason {
+        return .Err(reason)
+    }
+    const certSignature = readKept(
+        directory,
+        "signing-cert.json.sig",
+        version
+    ) else reason {
+        return .Err(reason)
+    }
+    const signing = VerifyCert(
+        certificate,
+        certSignature,
+        rootKey,
+        now
+    ) else reason {
+        return .Err("release " + version + ": " + reason)
+    }
+    if !ed25519.Verify(signing.Key, manifest, signature) {
+        return .Err("release " + version + ": manifest signature invalid")
+    }
+    const parsed = objectOf(manifest)
+    match parsed {
+        None: .Err("manifest: invalid JSON")
+        Some(found): {
+            var object = found
+            const named = checkManifest(&object, true) else reason {
+                return .Err(reason)
+            }
+            if named != version {
+                return .Err(
+                    "kept manifest is " + named + ", the slots run " + version
+                )
+            }
+            .Ok(keptRelease {
+                version = named
+                rootHash = takeText(&object, "rootfs_verity_hash")
+            })
+        }
+    }
+}
+
+fn trialArmed(state Option<BootState>) bool {
+    match state {
+        None: false
+        Some(found): found.Target == "next" && found.Trial && found.Attempts > 0
+    }
+}
+
+// Chooses the release an anchor boot starts: the pending one while its
+// trial has attempts left, otherwise the installed one.
+fn ChooseAnchorRoot(
+    deploymentPath String,
+    rootfs String,
+    esp String,
+    rootKey bytes.Bytes,
+    now u64
+) Result<AnchorChoice, String> {
+    const loaded = LoadDeployment(deploymentPath)
+    match loaded {
+        None: .Err("deployment: no valid WAL")
+        Some(record): {
+            const armed = trialArmed(ReadBootState(esp + "/boot-state"))
+            if record.RootFS.Pending != "" && armed {
+                const pending = keptManifest(
+                    rootfs,
+                    record.RootFS.Pending,
+                    rootKey,
+                    now
+                )
+                match pending {
+                    Err(reason): {}
+                    Ok(release): {
+                        if release.rootHash != "" {
+                            return .Ok(AnchorChoice {
+                                Version = text.Copy(release.version)
+                                RootHash = text.Copy(release.rootHash)
+                                Trial = true
+                            })
+                        }
+                    }
+                }
+            }
+            if record.RootFS.Current == "" {
+                return .Err("anchor boot: no installed release recorded")
+            }
+            const current = keptManifest(
+                rootfs,
+                record.RootFS.Current,
+                rootKey,
+                now
+            ) else reason {
+                return .Err(reason)
+            }
+            if current.rootHash == "" {
+                return .Err(
+                    "anchor boot: release " + current.version +
+                    " carries no rootfs verity hash"
+                )
+            }
+            .Ok(AnchorChoice {
+                Version = text.Copy(current.version)
+                RootHash = text.Copy(current.rootHash)
+                Trial = false
+            })
+        }
+    }
+}
+
+// Takes one attempt off a running trial.
+fn SpendAnchorTrial(esp String) Result<void, String> {
+    const path = esp + "/boot-state"
+    const read = ReadBootState(path)
+    match read {
+        None: .Err("open " + path + ": no such file or directory")
+        Some(found): {
+            if !found.Trial || found.Attempts == 0 return .Ok
+            var state = found
+            state.Attempts -= 1
+            if !WritesText(path, RenderBootState(state)) {
+                return .Err("cannot write " + path)
+            }
+            linux.Sync()
+            .Ok
+        }
+    }
+}
+
+// Leaves the root hash and version that booted where the system reads them.
+fn WriteBootIdentity(rootHash String, version String) Result<void, String> {
+    if rootHash == "" return .Err("boot identity: no root hash")
+    const path = BootIdentityPath()
+    const end = text.ByteLen(path) - text.ByteLen(baseName(path)) - 1
+    fs.CreateDirectory(Slice(path, 0, end)) else {
+        return .Err("cannot create the boot identity directory")
+    }
+    const content = "ATOM_ROOT_HASH=" + rootHash + " ATOM_VERSION=" + version +
+        "\n"
+    if !WritesText(path, content) return .Err("cannot write " + path)
+    .Ok
+}
+
+fn anchorNow() u64 {
+    time.Now().Unix()
+}
+
+// Records an anchor boot once its root is mounted: spends one attempt of a
+// trial and leaves the identity that booted for the system.
+fn CommitAnchorBoot(media Media) Result<void, String> {
+    if media.AnchorHash == "" return .Ok
+    if media.AnchorTrial {
+        SpendAnchorTrial(NewRoot() + AnchorESP()) else reason {
+            return .Err(reason)
+        }
+    }
+    WriteBootIdentity(media.AnchorHash, media.AnchorVersion)
+}

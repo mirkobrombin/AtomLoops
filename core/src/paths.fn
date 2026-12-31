@@ -1,0 +1,135 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+fn pairFailure(
+    name String,
+    from String,
+    to String,
+    error linux.Error
+) String {
+    name + " " + from + " " + to + ": " +
+        linux.ErrorText(linux.ErrorNumber(error))
+}
+
+fn renamePath(from String, to String) Result<void, String> {
+    linux.Rename(from, to) else error {
+        return .Err(pairFailure("rename", from, to, error))
+    }
+    .Ok
+}
+
+// Writes a file in place, as os.WriteFile does, readable by everybody.
+fn writeText(path String, content String) Result<void, String> {
+    gofiles.WriteFileMode(path, bytes.FromText(content), 420)
+}
+
+// Makes a directory and the ones above it.
+fn MakeDirectories(path String) Result<void, String> {
+    gofiles.MakeAll(path, 493)
+}
+
+// Removes a file whose absence is as good.
+fn forget(path String) void {
+    match linux.RemovePath(path) {
+        Ok: {}
+        // The caller goes on in any case.
+        Err(_): {}
+    }
+}
+
+fn removeTree(path String) Result<void, String> {
+    const status = linux.LinkStatus(path)
+    match status {
+        Ok(_): {}
+        Err(error): {
+            if linux.ErrorNumber(error) == 2 return .Ok
+            return .Err(gofiles.PathFailure("unlinkat", path, error))
+        }
+    }
+    const root = linux.OpenRoot(ParentOf(path)) else error {
+        return .Err(gofiles.PathFailure("open", ParentOf(path), error))
+    }
+    const result = root.RemoveAll(sysfiles.Base(path))
+    root.Close()
+    match result {
+        Ok: .Ok
+        Err(error): .Err(gofiles.PathFailure("unlinkat", path, error))
+    }
+}
+
+// Removes a directory with everything in it; a failure leaves the rest.
+fn forgetTree(path String) void {
+    match removeTree(path) {
+        Ok: {}
+        // The caller goes on in any case.
+        Err(_): {}
+    }
+}
+
+fn fileSize(path String) Option<u64> {
+    const status = linux.Status(path) else {
+        return .None
+    }
+    .Some(status.Size)
+}
+
+// Tells whether a file is there and can be looked at.
+fn Present(path String) bool {
+    match linux.Status(path) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+// Tells whether a file is there; any failure but absence is an error.
+fn exists(path String) Result<bool, String> {
+    match linux.Status(path) {
+        Ok(_): .Ok(true)
+        Err(error): {
+            const number = linux.ErrorNumber(error)
+            if number == 2 return .Ok(false)
+            .Err(gofiles.PathFailure("stat", path, error))
+        }
+    }
+}
+
+fn nonEmpty(path String) bool {
+    match fileSize(path) {
+        Some(size): size > 0
+        None: false
+    }
+}
+
+// Reads a file of `NAME=value` lines. What cannot be read counts as empty.
+fn readKeyFile(path String) sysfiles.Settings {
+    var out = sysfiles.NoSettings()
+    const lines = texts.Lines(TextOrNothing(path))
+    var index = 0
+    while index < lines.Len() {
+        const halves = texts.Cut(texts.TrimSpace(lines.At(index)), "=")
+        if halves.Found {
+            out.Set(halves.Before, halves.After)
+        }
+        index += 1
+    }
+    out
+}
+
+fn writeMarker(path String, lines texts.List) Result<void, String> {
+    writeText(path, texts.Join(lines, "\n") + "\n") else reason {
+        return .Err(reason)
+    }
+    SyncDirectory(ParentOf(path))
+}
+
+fn oneLine(value String) texts.List {
+    var out = texts.NewList()
+    out.Append(text.Copy(value))
+    out
+}

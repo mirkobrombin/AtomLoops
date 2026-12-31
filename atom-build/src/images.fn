@@ -1,0 +1,146 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+const espImage = "out/esp.img"
+const systemImage = "out/system.ext4"
+const varImage = "out/var.img"
+const rootImage = "out/rootfs-v1.erofs"
+const rootTree = "out/rootfs-v1.hash"
+const rootHashFile = "out/rootfs-v1.roothash"
+const kernelcache = "out/kernelcache-v1.efi"
+
+fn makeEsp() Result<void, String> {
+    demand(kernelcache, "run atom-build kernelcache")?
+    blankFile(espImage, 67108864)?
+    runLine(f"mformat -i ${espImage} -F -v ESP ::")?
+    runLine(f"mmd -i ${espImage} ::/EFI ::/EFI/BOOT")?
+    const place = "::/EFI/BOOT/BOOTX64.EFI"
+    runLine(f"mcopy -i ${espImage} ${kernelcache} ${place}")?
+    runLine(f"mdir -i ${espImage} ::/EFI/BOOT/")?
+    show("esp", espImage)
+}
+
+const firstDeployment = """
+{
+  "rootfs": {
+    "current": "v1",
+    "pending": "",
+    "rollback": "",
+    "boot_attempts": 0,
+    "max_attempts": 3,
+    "last_known_good": "v1"
+  },
+  "kernelcache": {
+    "state": "stable",
+    "stable_boots": 0,
+    "stable_threshold": 3,
+    "format": "uki"
+  },
+  "security": {
+    "level": 2,
+    "dm_verity": true,
+    "secure_boot": false
+  }
+}
+"""
+
+fn makeSystem() Result<void, String> {
+    demand(rootImage, "run atom-build fetch")?
+    demand(rootTree, "run atom-build verity")?
+    const stage = "out/system-staging"
+    const slots = stage + "/boot/rootfs"
+    emptyDirectory(stage)?
+    removeFile(systemImage)?
+    atomcore.MakeDirectories(slots)?
+    runLine(f"cp ${rootImage} ${slots}/rootfs-active.erofs")?
+    runLine(f"cp ${rootTree} ${slots}/rootfs-active.hash")?
+    writeText(slots + "/deployment.json", firstDeployment)?
+    writeText(slots + "/deployment.json.bak", firstDeployment)?
+    const used = sizeOfFile(rootImage)? + sizeOfFile(rootTree)?
+    const size = mebibytes(used) + 64
+    runLine(
+        "mke2fs -q -t ext4 -L atom-system -d " +
+        f"${stage} ${systemImage} ${size}M"
+    )?
+    show("system", systemImage)
+}
+
+// The directories an empty data partition starts with.
+const varDirectories =
+    "home home/user etc-upper etc-work lib cache log spool tmp run"
+
+fn fillVar(root String) Result<void, String> {
+    const names = texts.Fields(varDirectories)
+    for index in 0..names.Len() {
+        atomcore.MakeDirectories(root + "/" + names.At(index))?
+    }
+    changeMode(root + "/tmp", 1023)?
+    writeText(root + "/.atom-var", "")
+}
+
+fn makeVar(size String) Result<void, String> {
+    const stage = "out/var-staging"
+    emptyDirectory(stage)?
+    removeFile(varImage)?
+    fillVar(stage)?
+    changeMode(stage + "/home/user", 511)?
+    runLine(f"mke2fs -q -t ext4 -L atom-var -d ${stage} ${varImage} ${size}")?
+    show("var", varImage)
+}
+
+// Finds the root hash in what veritysetup prints.
+fn rootHashIn(report String) Option<String> {
+    const lines = texts.Lines(report)
+    for index in 0..lines.Len() {
+        if text.StartsWith(lines.At(index), "Root hash") {
+            const words = texts.Fields(lines.At(index))
+            if words.Len() < 3 return .None
+            return .Some(text.Copy(words.At(2)))
+        }
+    }
+    .None
+}
+
+fn saveRootHash(report String) Result<void, String> {
+    const hash = rootHashIn(report) else {
+        return .Err("no root hash was printed")
+    }
+    atomcore.Say("[verity] root hash: " + hash)
+    writeText(rootHashFile, hash + "\n")
+}
+
+fn makeVerity() Result<void, String> {
+    demand(rootImage, "run atom-build fetch")?
+    blankFile(rootTree, sizeOfFile(rootImage)?)?
+    const program = "/usr/sbin/veritysetup"
+    const report = printedBy(f"${program} format ${rootImage} ${rootTree}", "")?
+    atomcore.Say(texts.TrimSpace(report))
+    writeText(rootHashFile + ".raw", report)?
+    saveRootHash(report)
+}
+
+fn variable(name String) Result<String, String> {
+    const value = atomcore.EnvironmentWord(name)
+    if value == "" return .Err(f"set ${name}")
+    .Ok(value)
+}
+
+fn fetchRelease() Result<void, String> {
+    const release = variable("RELEASE")?
+    const repository = variable("REPO")?
+    atomcore.MakeDirectories("out")?
+    runLine(
+        f"gh release download ${release} --repo ${repository} --dir out " +
+        "--pattern kernelcache.efi --pattern rootfs.erofs " +
+        "--pattern rootfs.hash --pattern verity-output.txt --clobber"
+    )?
+    saveRootHash(atomcore.ReadText("out/verity-output.txt")?)?
+    runLine("mv out/rootfs.hash " + rootTree)?
+    runLine("mv out/rootfs.erofs " + rootImage)?
+    makeInitramfs()?
+    makeKernelcache()?
+    makeEsp()
+}

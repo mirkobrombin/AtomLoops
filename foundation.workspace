@@ -1,0 +1,13 @@
+format foundation.workspace/v1
+member core core library
+member boot boot library
+member loader loader library
+member testfeed testfeed library
+member atom-build atom-build
+member atom-diag atom-diag
+member atom-init atom-init
+member atom-sign atom-sign
+member atomd atomd
+member fw-verify fw-verify
+member sealedlogd sealedlogd
+member updated updated

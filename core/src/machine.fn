@@ -1,0 +1,163 @@
+package atomcore
+
+import linux
+import std.text
+import texts
+
+// What the update daemon reads about the computer it runs on, and where.
+struct Machine {
+    // Names the architecture, in the words manifests use.
+    Arch String
+    // Names the file that lists the boards a device tree is made for.
+    DeviceTree String
+    // Names the file that holds the kernel command line.
+    CommandLine String
+    // Names the file a live swap records its root in. It is on /run, so
+    // the next boot reads the signed command line again.
+    LiveIdentity String
+    // Names the file an anchor boot records its root in. The command line
+    // of such a device names no root hash.
+    BootIdentity String
+    // Names the file that lists the optional firmware bundles chosen.
+    OptIn String
+    // Names the directory with the kernel hooks of a device whose boot
+    // loader cannot read the kernel image from the ESP.
+    KernelHooks String
+    // Names the root of sysfs.
+    Sysfs String
+    // Names the file that holds the release of the running kernel.
+    KernelRelease String
+    // Names the TPM device or simulator socket.
+    TPM String
+    // Bounds a single health check, in milliseconds.
+    HealthTimeout u64
+    // Takes the place of the free bytes of every file system; a negative
+    // number asks the file system.
+    FreeBytes i64
+
+    // Returns a copy.
+    fn Clone(self) Machine {
+        Machine {
+            Arch = text.Copy(self.Arch)
+            DeviceTree = text.Copy(self.DeviceTree)
+            CommandLine = text.Copy(self.CommandLine)
+            LiveIdentity = text.Copy(self.LiveIdentity)
+            BootIdentity = text.Copy(self.BootIdentity)
+            OptIn = text.Copy(self.OptIn)
+            KernelHooks = text.Copy(self.KernelHooks)
+            Sysfs = text.Copy(self.Sysfs)
+            KernelRelease = text.Copy(self.KernelRelease)
+            TPM = text.Copy(self.TPM)
+            HealthTimeout = self.HealthTimeout
+            FreeBytes = self.FreeBytes
+        }
+    }
+
+    // Returns the first graphics chips and boards the machine has.
+    fn GPUChips(self) texts.List {
+        DetectGPUChips(self.Sysfs)
+    }
+
+    // Returns the release of the running kernel, or nothing when unknown.
+    fn RunningKernel(self) String {
+        texts.TrimSpace(TextOrNothing(self.KernelRelease))
+    }
+}
+
+// Describes the computer the program runs on.
+fn ThisMachine() Machine {
+    Machine {
+        Arch = Arch(linux.Machine())
+        DeviceTree = "/proc/device-tree/compatible"
+        CommandLine = "/proc/cmdline"
+        LiveIdentity = "/run/atomloops/live/identity"
+        BootIdentity = "/run/atomloops/boot-identity"
+        OptIn = "/var/lib/atom/firmware-optin"
+        KernelHooks = "/usr/lib/atomloops/kernel.d"
+        Sysfs = "/sys"
+        KernelRelease = "/proc/sys/kernel/osrelease"
+        TPM = "/dev/tpmrm0"
+        HealthTimeout = 30000
+        FreeBytes = -1
+    }
+}
+
+// Turns the name Go or the kernel gives an architecture into the one
+// manifests use.
+fn Arch(name String) String {
+    if name == "amd64" return "x86_64"
+    if name == "arm64" return "aarch64"
+    text.Copy(name)
+}
+
+// The root a computer booted: the root hash tells the system image, the
+// version tells apart releases that share an image.
+struct RunningRoot {
+    // Holds the dm-verity root hash of the system image.
+    VerityHash String
+    // Names the release.
+    Version String
+}
+
+fn anchoredRoot(fields texts.List) Option<RunningRoot> {
+    const count = fields.Len()
+    if count < 3 return .None
+    if fields.At(count - 3) != "six.root_anchor=1" return .None
+    const hash = texts.Cut(fields.At(count - 2), "=")
+    const version = texts.Cut(fields.At(count - 1), "=")
+    if hash.Before != "sing.roothash" || version.Before != "atom.version" {
+        return .None
+    }
+    if !hash.Found || !version.Found return .None
+    .Some(RunningRoot {
+        VerityHash = text.Copy(hash.After)
+        Version = text.Copy(version.After)
+    })
+}
+
+methods RunningRoot {
+    fn take(&self, field String) void {
+        const halves = texts.Cut(field, "=")
+        if !halves.Found return
+        const name = text.Copy(halves.Before)
+        if name == "ATOM_ROOT_HASH" || name == "sing.roothash" {
+            self.VerityHash = text.Copy(halves.After)
+        }
+        if name == "ATOM_VERSION" || name == "atom.version" {
+            self.Version = text.Copy(halves.After)
+        }
+    }
+}
+
+methods Machine {
+    fn identityText(self, commandLine String) String {
+        const live = ReadText(self.LiveIdentity)
+        match live {
+            Ok(content): content
+            Err(_): match ReadText(self.BootIdentity) {
+                Ok(content): content
+                Err(_): text.Copy(commandLine)
+            }
+        }
+    }
+
+    // Tells which root runs: the signed command line of SIX decides, then
+    // a live swap, an anchor boot, and the kernel command line.
+    fn Booted(self) RunningRoot {
+        const commandLine = TextOrNothing(self.CommandLine)
+        match anchoredRoot(texts.Fields(commandLine)) {
+            Some(found): {
+                return found
+            }
+            None: {}
+        }
+        var out = RunningRoot { VerityHash = "" Version = "" }
+        const fields = texts.Fields(self.identityText(commandLine))
+        var index = 0
+        while index < fields.Len() {
+            out.take(fields.At(index))
+            index += 1
+        }
+        out
+    }
+}

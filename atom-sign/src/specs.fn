@@ -1,0 +1,210 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+struct specField {
+    name String
+    value String
+}
+
+// Reads `key=value,key=value`, or tells which part is wrong.
+fn nextField(part String, kind String) Result<specField, String> {
+    const halves = texts.Cut(part, "=")
+    if !halves.Found {
+        const quoted = texts.Quoted(part)
+        return .Err(f"${kind} field ${quoted} is not key=value")
+    }
+    .Ok(specField {
+        name = texts.TrimSpace(halves.Before)
+        value = text.Copy(halves.After)
+    })
+}
+
+fn wholeNumber(name String, value String) Result<i64, String> {
+    var digits = text.Copy(value)
+    var sign i64 = 1
+    if text.StartsWith(value, "-") {
+        digits = texts.Slice(value, 1, text.ByteLen(value))
+        sign = -1
+    }
+    const quoted = texts.Quoted(value)
+    const number = texts.ParseUnsigned(digits, 10, 63) else {
+        return .Err(
+            f"${name} ${quoted}: strconv.Atoi: parsing ${quoted}: " +
+            "invalid syntax"
+        )
+    }
+    const out = i64.From(number) else 0
+    .Ok(out * sign)
+}
+
+fn truth(value String) Option<bool> {
+    const yes = texts.Fields("1 t T true TRUE True")
+    const no = texts.Fields("0 f F false FALSE False")
+    if yes.Contains(value) return .Some(true)
+    if no.Contains(value) return .Some(false)
+    .None
+}
+
+fn emptyBundle() atomcore.FirmwareSource {
+    atomcore.FirmwareSource {
+        Spec = atomcore.FirmwareBundleSpec {
+            Name = ""
+            URL = ""
+            Hash = ""
+            VerityHash = ""
+            HashTreeURL = ""
+            HashTreeHash = ""
+            Version = 0
+            MinVersion = 0
+            Chips = texts.NewList()
+            KernelMin = ""
+            KernelMax = ""
+            OptIn = false
+            CriticalDevices = texts.NewList()
+        }
+        ImageFile = ""
+        HashTreeFile = ""
+    }
+}
+
+fn setText(
+    &bundle atomcore.FirmwareSource,
+    name String,
+    value String
+) bool {
+    match name {
+        "name": {
+            bundle.Spec.Name = text.Copy(value)
+        }
+        "img" | "image": {
+            bundle.ImageFile = text.Copy(value)
+        }
+        "url": {
+            bundle.Spec.URL = text.Copy(value)
+        }
+        "verity" | "verity-hash": {
+            bundle.Spec.VerityHash = text.Copy(value)
+        }
+        "hashtree": {
+            bundle.HashTreeFile = text.Copy(value)
+        }
+        "hashtree-url": {
+            bundle.Spec.HashTreeURL = text.Copy(value)
+        }
+        "chips": {
+            bundle.Spec.Chips = texts.Split(value, 124)
+        }
+        "critical" | "critical-devices": {
+            bundle.Spec.CriticalDevices = texts.Split(value, 124)
+        }
+        "kernel-min": {
+            bundle.Spec.KernelMin = text.Copy(value)
+        }
+        "kernel-max": {
+            bundle.Spec.KernelMax = text.Copy(value)
+        }
+        _: {
+            return false
+        }
+    }
+    true
+}
+
+fn setBundle(
+    &bundle atomcore.FirmwareSource,
+    field specField
+) Result<void, String> {
+    if setText(&bundle, field.name, field.value) return .Ok
+    match field.name {
+        "version": {
+            bundle.Spec.Version = wholeNumber("bundle version", field.value)?
+        }
+        "min-version": {
+            bundle.Spec.MinVersion = wholeNumber(
+                "bundle min-version",
+                field.value
+            )?
+        }
+        "opt-in": {
+            const quoted = texts.Quoted(field.value)
+            const chosen = truth(field.value) else {
+                return .Err(
+                    f"bundle opt-in ${quoted}: strconv.ParseBool: parsing " +
+                    f"${quoted}: invalid syntax"
+                )
+            }
+            bundle.Spec.OptIn = chosen
+        }
+        _: {
+            const quoted = texts.Quoted(field.name)
+            return .Err("unknown bundle field " + quoted)
+        }
+    }
+    .Ok
+}
+
+// Reads one firmware bundle from the command line.
+fn parseBundle(value String) Result<atomcore.FirmwareSource, String> {
+    var bundle = emptyBundle()
+    const parts = texts.Split(value, 44)
+    for index in 0..parts.Len() {
+        const field = nextField(parts.At(index), "bundle")?
+        setBundle(&bundle, field)?
+    }
+    const whole = bundle.Spec.Name != "" && bundle.ImageFile != "" &&
+        bundle.Spec.URL != "" && bundle.Spec.Version != 0
+    if whole return .Ok(bundle)
+    .Err("bundle needs at least name, img, url, version")
+}
+
+// Reads one kernel family from the command line.
+fn parseFamily(value String) Result<atomcore.FamilySource, String> {
+    var family = atomcore.FamilySource {
+        Spec = atomcore.KernelFamily {
+            Name = ""
+            URL = ""
+            Hash = ""
+            SigURL = ""
+            SigHash = ""
+            KernelRelease = ""
+        }
+        File = ""
+        SigFile = ""
+    }
+    const parts = texts.Split(value, 44)
+    for index in 0..parts.Len() {
+        const field = nextField(parts.At(index), "kernel family")?
+        match field.name {
+            "name": {
+                family.Spec.Name = text.Copy(field.value)
+            }
+            "kc" | "kernelcache": {
+                family.File = text.Copy(field.value)
+            }
+            "url": {
+                family.Spec.URL = text.Copy(field.value)
+            }
+            "sig": {
+                family.SigFile = text.Copy(field.value)
+            }
+            "sig-url": {
+                family.Spec.SigURL = text.Copy(field.value)
+            }
+            "release": {
+                family.Spec.KernelRelease = text.Copy(field.value)
+            }
+            _: {
+                const quoted = texts.Quoted(field.name)
+                return .Err("unknown kernel family field " + quoted)
+            }
+        }
+    }
+    const whole = family.Spec.Name != "" && family.File != "" &&
+        family.Spec.URL != "" && family.SigFile != "" &&
+        family.Spec.SigURL != ""
+    if whole return .Ok(family)
+    .Err("kernel family needs name, kc, url, sig, sig-url")
+}

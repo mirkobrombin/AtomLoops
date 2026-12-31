@@ -1,0 +1,139 @@
+package atomcore
+
+import std.text
+import texts
+
+extern c fn localTimeNative(moment *u8, out *u8) *u8 as localtime_r
+
+extern c fn makeTimeNative(parts *u8) i64 as mktime
+
+// A moment as a clock on the wall shows it.
+struct LocalMoment {
+    // Holds the minute.
+    Minute i32
+    // Holds the hour.
+    Hour i32
+    // Holds the day of the month, from 1.
+    Day i32
+    // Holds the month, from 1.
+    Month i32
+    // Holds the year.
+    Year i32
+    // Holds the day of the week, from 0 for Sunday.
+    Weekday i32
+}
+
+// Reads a moment, in seconds since 1970, in the time zone of the computer.
+fn LocalMomentOf(seconds i64) LocalMoment {
+    const moment = memoryOf(8)
+    const parts = memoryOf(64)
+    var out = LocalMoment {
+        Minute = 0
+        Hour = 0
+        Day = 1
+        Month = 1
+        Year = 1970
+        Weekday = 4
+    }
+    // SAFETY: the memories hold a time_t and a struct tm.
+    unsafe {
+        *(pointerCast<*i64>(moment.address)) = seconds
+        const read = localTimeNative(moment.address, parts.address)
+        if read != noAddress() {
+            const words = pointerCast<*i32>(parts.address)
+            out.Minute = *(words + 1)
+            out.Hour = *(words + 2)
+            out.Day = *(words + 3)
+            out.Month = *(words + 4) + 1
+            out.Year = *(words + 5) + 1900
+            out.Weekday = *(words + 6)
+        }
+    }
+    out
+}
+
+methods LocalMoment {
+    // Returns the seconds since 1970 of a wall clock, some days later and
+    // at some minutes after midnight.
+    fn At(self, days i32, minutes i32) i64 {
+        const parts = memoryOf(64)
+        var seconds i64 = 0
+        // SAFETY: the memory holds a struct tm, set whole before the call.
+        unsafe {
+            const words = pointerCast<*i32>(parts.address)
+            const sixteen usize = 16
+            for index in 0..sixteen {
+                *(words + index) = 0
+            }
+            *(words + 1) = minutes % 60
+            *(words + 2) = minutes / 60
+            *(words + 3) = self.Day + days
+            *(words + 4) = self.Month - 1
+            *(words + 5) = self.Year - 1900
+            *(words + 8) = -1
+            seconds = makeTimeNative(parts.address)
+        }
+        seconds
+    }
+}
+
+// A plan of the kind `minute hour day month weekday`, where each is a
+// number or `*`.
+struct Schedule {
+    // Holds the five numbers, -1 for any.
+    fields [5]i32
+
+    fn matches(self, moment LocalMoment) bool {
+        allows(self.fields[0], moment.Minute) &&
+            allows(self.fields[1], moment.Hour) &&
+            allows(self.fields[2], moment.Day) &&
+            allows(self.fields[3], moment.Month) &&
+            allows(self.fields[4], moment.Weekday)
+    }
+
+    // Tells whether work that last ran at a moment is due; -1 stands for
+    // work that never ran.
+    fn Due(self, last i64, now i64) bool {
+        if last < 0 return true
+        var moment = last + 60
+        while moment <= now {
+            if self.matches(LocalMomentOf(moment)) return true
+            moment += 60
+        }
+        false
+    }
+}
+
+fn allows(want i32, value i32) bool {
+    want < 0 || want == value
+}
+
+// Reads a plan, or nothing when it does not have five fields.
+fn ParseSchedule(value String) Option<Schedule> {
+    const words = texts.Fields(value)
+    if words.Len() != 5 return .None
+    var out = Schedule { fields = [-1, -1, -1, -1, -1] }
+    const five usize = 5
+    var place = 0
+    for index in 0..five {
+        const word = words.At(place)
+        place += 1
+        if word == "*" continue
+        const number = i32.From(leadingNumber(word)) else 0
+        out.fields[index] = number
+    }
+    .Some(out)
+}
+
+// Reads the digits a text begins with.
+fn leadingNumber(value String) i64 {
+    var end u64 = 0
+    const size = text.ByteLen(value)
+    while end < size {
+        const byte = texts.ByteAt(value, end)
+        if byte < 48 || byte > 57 break
+        end += 1
+    }
+    const number = partNumber(texts.Slice(value, 0, end)) else 0
+    number
+}

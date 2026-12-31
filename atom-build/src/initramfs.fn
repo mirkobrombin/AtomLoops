@@ -1,0 +1,171 @@
+package main
+
+import atomcore
+import flate
+import linux
+import std.cpio
+import std.text
+import texts
+
+const initramfs = "out/initramfs.cpio.gz"
+const stagedInitramfs = "out/initramfs-staging"
+const distributionRoot = "out/void-rootfs"
+
+// What the first program of a boot needs before it can find its disks.
+const moduleNames = """
+drivers/virtio/virtio.ko
+drivers/virtio/virtio_ring.ko
+drivers/virtio/virtio_mmio.ko
+drivers/virtio/virtio_pci.ko
+drivers/virtio/virtio_pci_modern_dev.ko
+drivers/virtio/virtio_pci_legacy_dev.ko
+drivers/block/virtio_blk.ko
+drivers/block/loop.ko
+lib/reed_solomon/reed_solomon.ko
+lib/libcrc32c.ko
+drivers/md/dm-mod.ko
+drivers/md/dm-bufio.ko
+drivers/md/dm-verity.ko
+crypto/crc32c_generic.ko
+crypto/xxhash_generic.ko
+fs/erofs/erofs.ko
+fs/overlayfs/overlay.ko
+crc16.ko
+fs/mbcache.ko
+fs/jbd2/jbd2.ko
+fs/ext4/ext4.ko
+"""
+
+const stagedDirectories =
+    "bin sbin lib/modules proc sys dev tmp newroot root boot rootfs lib64"
+
+// Returns the libraries in what ldd prints.
+fn librariesIn(report String) texts.List {
+    var out = texts.NewList()
+    const lines = texts.Lines(report)
+    for index in 0..lines.Len() {
+        const words = texts.Fields(lines.At(index))
+        for place in 0..words.Len() {
+            if text.StartsWith(words.At(place), "/") {
+                out.Append(text.Copy(words.At(place)))
+            }
+        }
+    }
+    out
+}
+
+// Copies a program with the libraries it is linked against.
+fn stageProgram(program String, place String) Result<void, String> {
+    runLine(f"cp -L ${program} ${stagedInitramfs}${place}")?
+    changeMode(stagedInitramfs + place, 493)?
+    const report = printedBy("ldd " + program, "") else {
+        return .Ok
+    }
+    const libraries = librariesIn(report)
+    for index in 0..libraries.Len() {
+        const library = libraries.At(index)
+        const target = stagedInitramfs + library
+        atomcore.MakeDirectories(atomcore.ParentOf(target))?
+        runLine(f"cp -L ${library} ${target}")?
+    }
+    .Ok
+}
+
+fn stageShell() Result<void, String> {
+    const busybox = linux.FindProgram("busybox")
+    if busybox == "" return .Ok
+    atomcore.Say("[initramfs] copying busybox from " + busybox)
+    stageProgram(busybox, "/bin/busybox")?
+    stageProgram(busybox, "/bin/sh")
+}
+
+// Finds a module below the directory of a kernel, compressed or not.
+fn moduleNamed(paths texts.List, name String) Option<String> {
+    for index in 0..paths.Len() {
+        if text.Contains(paths.At(index), "/" + name) {
+            return .Some(text.Copy(paths.At(index)))
+        }
+    }
+    .None
+}
+
+fn unpackLine(path String) String {
+    if text.EndsWith(path, ".xz") return "xz -d -f " + path
+    if text.EndsWith(path, ".zst") return "zstd -q -d --rm -f " + path
+    if text.EndsWith(path, ".gz") return "gzip -d -f " + path
+    ""
+}
+
+fn stageModule(found String, directory String) Result<void, String> {
+    const name = text.Copy(texts.Cut(baseOf(found), ".ko").After)
+    const target = directory + "/" + baseOf(found)
+    runLine(f"cp -L ${found} ${target}")?
+    if name == "" return .Ok
+    runLine(unpackLine(target))
+}
+
+fn baseOf(path String) String {
+    const parts = texts.Split(path, 47)
+    text.Copy(parts.At(parts.Len() - 1))
+}
+
+fn stageModules() Result<void, String> {
+    var source = atomcore.EnvironmentWord("ATOM_MODS")
+    if source == "" {
+        source = distributionRoot + "/usr/lib/modules/6.12.82_1"
+    }
+    const paths = filesBelow(source + "/kernel")
+    if paths.Len() == 0 {
+        atomcore.Note("[initramfs] WARNING: no kernel modules found")
+        return .Ok
+    }
+    const directory = f"${stagedInitramfs}/lib/modules/${baseOf(source)}"
+    atomcore.MakeDirectories(directory)?
+    const names = texts.Fields(moduleNames)
+    for index in 0..names.Len() {
+        const found = moduleNamed(paths, names.At(index)) else {
+            continue
+        }
+        stageModule(found, directory)?
+        atomcore.Say("[initramfs] " + names.At(index))
+    }
+    .Ok
+}
+
+// Puts the hash tree of the root image next to where it is looked for.
+fn stageTree() Result<void, String> {
+    if atomcore.Missing(rootTree) return .Ok
+    const directory = stagedInitramfs + "/boot/rootfs"
+    atomcore.MakeDirectories(directory)?
+    runLine(f"cp ${rootTree} ${directory}/rootfs-v1.hash")?
+    if atomcore.Missing(rootHashFile) return .Ok
+    runLine(f"cp ${rootHashFile} ${directory}/rootfs-v1.roothash")
+}
+
+fn packInitramfs() Result<void, String> {
+    const archive = cpio.PackDir(stagedInitramfs) else {
+        return .Err("the archive of the initramfs cannot be made")
+    }
+    const level = flate.DefaultCompression()
+    const packed = flate.Compress(.Gzip, level, archive) else error {
+        return .Err(flate.Describe(error))
+    }
+    atomcore.ReplaceDurably(initramfs, packed)
+}
+
+fn makeInitramfs() Result<void, String> {
+    atomcore.MakeDirectories("out")?
+    runLine("foundationc build atom-init -o out/initramfs-init")?
+    emptyDirectory(stagedInitramfs)?
+    const names = texts.Fields(stagedDirectories)
+    for index in 0..names.Len() {
+        atomcore.MakeDirectories(stagedInitramfs + "/" + names.At(index))?
+    }
+    stageProgram("out/initramfs-init", "/init")?
+    stageProgram("out/initramfs-init", "/sbin/init")?
+    stageShell()?
+    stageTree()?
+    stageModules()?
+    packInitramfs()?
+    show("initramfs", initramfs)
+}

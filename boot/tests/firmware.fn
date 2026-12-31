@@ -1,0 +1,139 @@
+package bootkit
+
+import linux
+import std.fs
+import texts
+import std.text
+
+fn overlay(data String, target String, version u64, valid bool) bool {
+    const spec = parseOverlay(data)
+    spec.target == target && spec.version == version && spec.valid == valid
+}
+
+test "an overlay bundle names a directory under /usr and a version" {
+    expect(overlay(
+            "target=/usr/lib/sinty-framework\nversion=42\n",
+            "/usr/lib/sinty-framework",
+            42,
+            true
+        ))
+    expect(overlay("version=7\ntarget=/usr/share/x", "/usr/share/x", 7, true))
+    expect(overlay("target=/usr/lib/sinty-framework\n", "", 0, false))
+    expect(overlay("target=/usr/lib/x\nversion=0", "", 0, false))
+    expect(overlay("target=/usr/lib/x\nversion=-1", "", 0, false))
+    expect(overlay("target=/etc\nversion=3", "", 0, false))
+    expect(overlay("target=/usr/lib/../../etc\nversion=3", "", 0, false))
+    expect(overlay("target=/usr/lib/x/\nversion=3", "", 0, false))
+    expect(overlay("target=/usr/lib/firmware\nversion=3", "", 0, false))
+    expect(overlay("target=usr/lib/x\nversion=3", "", 0, false))
+}
+
+fn sandbox(prefix String) String {
+    const directory = fs.CreateTempDirectory(temporaryParent(), prefix) else {
+        panic("no scratch directory")
+    }
+    directory
+}
+
+fn putFile(path String, content String) void {
+    fs.WriteTextAtomic(path, content, 65536) else {
+        panic("cannot write " + path)
+    }
+}
+
+fn mkdir(path String) void {
+    fs.CreateDirectory(path) else {
+        panic("cannot create " + path)
+    }
+}
+
+test "an overlay is wanted only when it is newer than the system" {
+    const root = sandbox("overlay-")
+    const directory = root + "/usr/lib/sinty-framework"
+    mkdir(directory)
+    expect(overlayWanted(root, "/usr/lib/sinty-framework", 1))
+    putFile(directory + "/.overlay-version", "10\n")
+    expect(!overlayWanted(root, "/usr/lib/sinty-framework", 10))
+    expect(!overlayWanted(root, "/usr/lib/sinty-framework", 9))
+    expect(overlayWanted(root, "/usr/lib/sinty-framework", 11))
+    expect(!overlayWanted(root, "/usr/lib/missing", 99))
+    linux.SymbolicLink(directory, root + "/usr/lib/link") else {
+        fail("cannot create a symbolic link")
+    }
+    expect(!overlayWanted(root, "/usr/lib/link", 99))
+    putFile(directory + "/.overlay-version", "garbage")
+    expect(!overlayWanted(root, "/usr/lib/sinty-framework", 99))
+}
+
+test "only real directories are bundle directories" {
+    const root = sandbox("bundles-")
+    mkdir(root + "/amd")
+    mkdir(root + "/singularity-framework")
+    putFile(root + "/stray-file", "x")
+    linux.SymbolicLink(root + "/amd", root + "/link") else {
+        fail("cannot create a symbolic link")
+    }
+    const found = bundleDirs(root)
+    expect(found.Len() == 2)
+    expect(found.At(0) == root + "/amd")
+    expect(found.At(1) == root + "/singularity-framework")
+    expect(bundleDirs(root + "/missing").Len() == 0)
+}
+
+fn device(devices String, name String, vendor String, model String) void {
+    mkdir(devices + "/" + name)
+    putFile(devices + "/" + name + "/vendor", vendor + "\n")
+    if model != "" {
+        putFile(devices + "/" + name + "/device", model + "\n")
+    }
+}
+
+fn vendorFile(directory String, name String, content String) String {
+    const path = directory + "/pci-" + name
+    putFile(path, content)
+    path
+}
+
+test "a bundle is wanted when one of its PCI vendors is present" {
+    const directory = sandbox("pci-")
+    const devices = directory + "/devices"
+    device(devices, "0000:00:02.0", "0x8086", "")
+    device(devices, "0000:01:00.0", "0x10de", "")
+    expect(pciWanted(directory + "/missing", devices))
+    expect(pciWanted(vendorFile(directory, "a", "0x10de"), devices))
+    expect(pciWanted(vendorFile(directory, "b", "10DE"), devices))
+    expect(!pciWanted(vendorFile(directory, "c", "0x1002"), devices))
+    expect(pciWanted(vendorFile(directory, "d", "0x1002 0x8086"), devices))
+    expect(!pciWanted(vendorFile(directory, "e", ""), devices))
+}
+
+test "the firmware choice is kept until the hardware changes" {
+    const directory = sandbox("choice-")
+    const devices = directory + "/devices"
+    device(devices, "0000:00:02.0", "0x8086", "0x46a6")
+    const store = directory + "/choice"
+    var choice = loadChoice(store, devices)
+    expect(choice.skipNames.Len() == 0)
+    expect(choice.path != "")
+    choice.keep("nvidia", "aaa")
+    choice.keep("amd", "bbb")
+    choice.save()
+    const reloaded = loadChoice(store, devices)
+    expect(reloaded.skipNames.Len() == 2)
+    expect(reloaded.skipped("nvidia") == "aaa")
+    expect(reloaded.skipped("amd") == "bbb")
+    device(devices, "0000:01:00.0", "0x10de", "0x2520")
+    expect(loadChoice(store, devices).skipNames.Len() == 0)
+}
+
+// Names the directory for the files of the tests.
+fn temporaryParent() String {
+    const entries = texts.Split(linux.Environment(), 0)
+    var index = 0
+    while index < entries.Len() {
+        const halves = texts.Cut(entries.At(index), "=")
+        if halves.Before == "TMPDIR" return text.Copy(halves.After)
+        index += 1
+    }
+    "/tmp"
+}

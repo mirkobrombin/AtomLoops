@@ -1,0 +1,219 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.fs
+import std.parse
+import std.time
+
+fn sealedVendor() String {
+    "6a1c5e1d-5b8e-4c2f-9d4e-5349584f5301"
+}
+
+fn maxInitRecords() u64 {
+    32
+}
+
+// Names the EFI variable file of a sealed log variable.
+fn sealedPath(directory String, name String) String {
+    directory + "/" + name + "-" + sealedVendor()
+}
+
+fn putVarint(&builder bytes.Builder, value u64) void {
+    var rest = value
+    while rest >= 128 {
+        // The builder was made large enough.
+        discard builder.WriteByte((rest & 127) | 128)
+        rest = rest >> 7
+    }
+    // The builder was made large enough.
+    discard builder.WriteByte(rest)
+}
+
+// Returns the offset just past the variable-length integer at position, or
+// 0 when it is cut short.
+fn varintEnd(data bytes.Bytes, position u64, size u64) u64 {
+    var index = position
+    while index < size {
+        if at(data, index) < 128 return index + 1
+        index += 1
+    }
+    0
+}
+
+// What the records already waiting in the variable look like.
+struct waiting {
+    // Counts the records.
+    count u64
+    // Holds the offset where the next record goes, 0 when the payload is
+    // not usable.
+    end u64
+}
+
+// Walks a payload: a base time, then records of component, code, argument
+// count, time delta and arguments. Three zero bytes end it.
+fn walkPayload(data bytes.Bytes, start u64, size u64) waiting {
+    var position = varintEnd(data, start, size)
+    var count u64 = 0
+    while position != 0 && position + 3 <= size {
+        const component = at(data, position)
+        const code = at(data, position + 1)
+        const arguments = at(data, position + 2) & 3
+        if component == 0 && code == 0 && at(data, position + 2) == 0 {
+            return waiting { count = count end = position }
+        }
+        var next = varintEnd(data, position + 3, size)
+        var argument u64 = 0
+        while argument < arguments && next != 0 {
+            next = varintEnd(data, next, size)
+            argument += 1
+        }
+        if next == 0 || code == 31 return waiting { count = count end = 0 }
+        position = next
+        count += 1
+    }
+    if position == 0 return waiting { count = count end = 0 }
+    waiting { count = count end = position }
+}
+
+fn readVariable(directory String, name String) Option<own bytes.Bytes> {
+    const value = linux.ReadRange(sealedPath(directory, name), 0, 65536) else {
+        return .None
+    }
+    const size = value.Len() else {
+        return .None
+    }
+    if size < 4 return .None
+    const content = value.Slice(4, size) else {
+        return .None
+    }
+    .Some(content)
+}
+
+// Returns the boot number the loader recorded, 0 when it recorded none.
+fn loaderBoot(directory String) u64 {
+    const value = readVariable(directory, "SintyLogBoot")
+    match value {
+        None: 0
+        Some(content): {
+            const size = content.Len() else {
+                return 0
+            }
+            if size < 12 return 0
+            little(content, 0, 4)
+        }
+    }
+}
+
+fn writeVariable(
+    directory String,
+    name String,
+    content bytes.Bytes
+) Result<void, String> {
+    const path = sealedPath(directory, name)
+    const cleared = linux.ClearImmutable(path)
+    const present = match cleared {
+        Ok: true
+        Err(error): false
+    }
+    if present {
+        fs.RemoveFile(path) else {
+            return .Err("remove " + path + ": cannot delete the variable")
+        }
+    }
+    var builder = builderOf(65536)
+    putLittle(&builder, 7, 4)
+    // The builder was made large enough.
+    discard builder.Write(content)
+    const whole = finished(&builder)
+    linux.WriteWhole(path, whole) else error {
+        return .Err("open " + path + ": " + linux.Describe(error))
+    }
+    .Ok
+}
+
+// Appends one record of the init to the variable the log daemon collects
+// after boot. Records of an earlier boot are dropped; a full variable keeps
+// what it has.
+fn logInit(directory String, code u64, first u64, second u64) void {
+    const boot = loaderBoot(directory)
+    var builder = builderOf(65536)
+    putLittle(&builder, boot, 4)
+    var kept = false
+    const previous = readVariable(directory, "SintyLogInit")
+    match previous {
+        None: {}
+        Some(content): {
+            const size = content.Len() else {
+                return
+            }
+            if size >= 5 && little(content, 0, 4) == boot {
+                const found = walkPayload(content, 4, size)
+                if found.count >= maxInitRecords() return
+                if found.end != 0 {
+                    const payload = content.Slice(4, found.end) else {
+                        return
+                    }
+                    // The builder was made large enough.
+                    discard builder.Write(payload)
+                    kept = true
+                }
+            }
+        }
+    }
+    if !kept {
+        putVarint(&builder, time.Now().Unix() * 1000)
+    }
+    putLittle(&builder, 5, 1)
+    putLittle(&builder, code, 1)
+    putLittle(&builder, 2, 1)
+    putVarint(&builder, 0)
+    putVarint(&builder, first)
+    putVarint(&builder, second)
+    const content = finished(&builder)
+    const written = writeVariable(directory, "SintyLogInit", content)
+    match written {
+        Ok: {}
+        Err(reason): Logf("sealed log: " + reason)
+    }
+}
+
+fn flag(value bool) u64 {
+    if value return 1
+    0
+}
+
+fn verdictCode(verdict CheckVerdict) u64 {
+    match verdict {
+        Clean: 0
+        Accounting: 1
+        NeedsUser: 2
+        Unrepairable: 3
+    }
+}
+
+fn diagnosisNumber(code String) u64 {
+    const number = parse.U64(Slice(code, 1, 3)) else {
+        return 0
+    }
+    number
+}
+
+// Records the diagnosis of a failed boot in the sealed log.
+fn LogDiagnosis(directory String, diagnosis Diagnosis) void {
+    logInit(
+        directory,
+        32,
+        diagnosisNumber(diagnosis.Code),
+        flag(diagnosis.RollbackHelps)
+    )
+}
+
+// Records a check or a repair of the data partition in the sealed log.
+fn LogDataRepair(directory String, repair Repair) void {
+    var code u64 = 33
+    if repair.Fix != "" || repair.Fixed {
+        code = 34
+    }
+    logInit(directory, code, verdictCode(repair.Verdict), flag(repair.Fixed))
+}

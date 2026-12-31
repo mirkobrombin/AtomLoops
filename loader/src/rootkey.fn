@@ -1,0 +1,27 @@
+package loader
+
+// The public key every other key and image is trusted through. A distribution
+// replaces the digits with those of its own key before it builds.
+const rootKeyDigits String =
+    "23fe50e62c0c91bb3cbfc68590e258efb2d57f497cf4c24dcad4845e9ecf8d94"
+
+fn rootKey() [32]u8 {
+    var out [32]u8 = [0; 32]
+    var at usize = 0
+    while at < 32 {
+        const high = nibbleOf(letterAt(rootKeyDigits, at * 2))
+        const low = nibbleOf(letterAt(rootKeyDigits, at * 2 + 1))
+        out[at] = lowByte(high * 16 + low)
+        at += 1
+    }
+    out
+}
+
+// Returns the value of a digit in base 16, or 16 for any other letter.
+fn nibbleOf(letter u8) u64 {
+    const code = u64.From(letter)
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    if code >= 65 && code <= 70 return code - 55
+    16
+}

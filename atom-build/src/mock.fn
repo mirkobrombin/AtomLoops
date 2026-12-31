@@ -1,0 +1,48 @@
+package main
+
+import atomcore
+import std.text
+
+const mockVersion = "v2"
+
+// The hash of the mebibyte of zeros that stands for the new root image.
+const mockHash =
+    "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
+
+fn recordPending(path String) Result<void, String> {
+    var record = atomcore.NewDeployment("mock", "", atomcore.UnixNow())
+    if atomcore.Present(path) {
+        const found = atomcore.LoadDeployment(path) else reason {
+            return .Err(reason + "")
+        }
+        record = found
+    }
+    record.RootFS.Pending = mockVersion
+    if record.RootFS.LastKnownGood == "" {
+        record.RootFS.LastKnownGood = text.Copy(record.RootFS.Current)
+    }
+    atomcore.SaveDeployment(record, path)
+}
+
+// Goes through an update without a server: compares, stages, checks and
+// records what the next boot has to try.
+fn mockUpdate(directory String) Result<void, String> {
+    if directory == "" return .Err("name the directory of the slots")
+    const active = directory + "/rootfs-active.erofs"
+    if atomcore.Missing(active) {
+        atomcore.Say("[mock] no local rootfs found, first install")
+    } else {
+        if atomcore.HashFile(active)? == mockHash {
+            atomcore.Say("[mock] local rootfs is up to date")
+            return .Ok
+        }
+    }
+    atomcore.Say("[mock] update available: " + mockVersion)
+    const next = directory + "/rootfs-next.erofs"
+    blankFile(next, 1048576)?
+    atomcore.VerifySHA256(next, mockHash)?
+    atomcore.Say("[mock] pre-verification passed")
+    recordPending(directory + "/deployment.json")?
+    atomcore.Say("[mock] update staged, reboot to apply")
+    .Ok
+}

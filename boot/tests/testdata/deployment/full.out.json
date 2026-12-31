@@ -1,0 +1,74 @@
+{
+  "rootfs": {
+    "current": "v400",
+    "pending": "v401",
+    "pending_hash": "abc",
+    "rollback": "v399",
+    "boot_attempts": 1,
+    "max_attempts": 3,
+    "last_known_good": "v400",
+    "last_known_good_at": "2026-11-01T10:00:00Z"
+  },
+  "kernelcache": {
+    "current_version": 7,
+    "pending_version": 8,
+    "state": "updating",
+    "stable_boots": 2,
+    "stable_threshold": 3,
+    "format": "uki"
+  },
+  "firmware": {
+    "bundles": {
+      "audio": {
+        "current_version": 1,
+        "pending_version": 0,
+        "state": "stable",
+        "probe_confirms": 0,
+        "stable_threshold": 3,
+        "last_known_good": 1,
+        "min_version": 0,
+        "last_updated": ""
+      },
+      "wifi": {
+        "current_version": 2,
+        "pending_version": 3,
+        "pending_hash": "ff",
+        "state": "updating",
+        "probe_confirms": 1,
+        "stable_threshold": 3,
+        "last_known_good": 2,
+        "min_version": 1,
+        "last_updated": "x"
+      }
+    }
+  },
+  "recovery": {
+    "version": "r5",
+    "path": "/boot/recovery",
+    "last_updated": "y"
+  },
+  "security": {
+    "level": 2,
+    "dm_verity": true,
+    "secure_boot": true,
+    "ima": false,
+    "signing_cert": "c\u003c1\u003e\u0026\"q\"",
+    "remote_attestation": false
+  },
+  "anti_rollback": {
+    "hardware": "tpm",
+    "counter_value": 12,
+    "last_updated": "z"
+  },
+  "orphan_homes": [
+    "/home/a",
+    "/home/b\twith tab"
+  ],
+  "recovery_entry": "Boot0003",
+  "meta": {
+    "schema_version": 2,
+    "device_id": "dev-1",
+    "channel": "stable",
+    "last_update_check": "w"
+  }
+}

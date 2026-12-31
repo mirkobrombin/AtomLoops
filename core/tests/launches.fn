@@ -1,0 +1,370 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+const persistKilled = "killed"
+
+// Stands in for a TPM with one persistent handle.
+struct heldLaunch implements LaunchDevice {
+    held String
+    prepared String
+    made i32
+    refuses bool
+    // Kills the program before or after the object is kept.
+    killed String
+
+    fn Open(&self) Result<void, String> {
+        .Ok
+    }
+
+    fn Close(&self) void {
+        self.prepared = ""
+    }
+
+    fn Name(&self, handle u64) Result<HeldObject, String> {
+        expect(handle == LaunchHandle())
+        const name = text.Copy(self.held)
+        .Ok(HeldObject { Present = name != "" Name = name })
+    }
+
+    fn Prepare(&self, policy LaunchPolicy) Result<String, String> {
+        discard policy
+        if self.refuses return .Err("owner authorization required")
+        self.made += 1
+        self.prepared = f"000b0${self.made}"
+        .Ok(text.Copy(self.prepared))
+    }
+
+    fn Persist(&self, handle u64) Result<void, String> {
+        expect(handle == LaunchHandle())
+        if self.killed == "before" return .Err(persistKilled)
+        if self.held != "" return .Err(OccupiedHandle)
+        self.held = text.Copy(self.prepared)
+        if self.killed == "after" return .Err(persistKilled)
+        .Ok
+    }
+
+    fn Remove(&self, handle u64, name String) Result<void, String> {
+        expect(handle == LaunchHandle())
+        if self.held == "" return .Ok
+        if self.held != name return .Err(ForeignObject)
+        self.held = ""
+        .Ok
+    }
+}
+
+// A computer about to try SIX.
+struct launchLab {
+    it bench
+    device heldLaunch
+    release Manifest
+
+    fn bridge(self) String {
+        self.it.path("bridge")
+    }
+
+    fn errand(self) Errand {
+        Errand {
+            Machine = self.it.machine.Clone()
+            WAL = text.Copy(self.it.wal)
+            Manifest = ""
+            Revocation = ""
+            Directory = ""
+            Expected = ""
+            Root = bytes.FromText("")
+            Dirs = self.it.dirs.Clone()
+            Bridge = self.bridge()
+            Foreign = false
+            Now = testNow
+        }
+    }
+
+    fn prepare(&self) String {
+        const errand = self.errand()
+        const release = sixRelease()
+        failureOf(prepareLaunch(
+                errand,
+                release,
+                launchFixture(release),
+                &self.device
+            ))
+    }
+
+    fn arm(self) void {
+        var record = self.it.record()
+        record.Deploy("v418")
+        record.RootFS.PendingHash = text.Copy(self.release.RootFSVerityHash)
+        saved(record, self.it.wal)
+        self.it.arm("next", true, 3)
+    }
+
+    // Leaves Linux as the only thing installed.
+    fn rest(self) void {
+        saved(NewDeployment("lab", "v372", testNow), self.it.wal)
+        self.it.arm("active", false, 0)
+    }
+
+    fn reconcile(&self) void {
+        const outcome = ReconcileLaunch(
+            text.Copy(self.it.wal),
+            self.it.dirs.Clone(),
+            self.bridge(),
+            &self.device
+        )
+        expect(failureOf(outcome) == "")
+    }
+
+    // Returns the state of the journal, or nothing when there is none.
+    fn journal(self) String {
+        const found = readJournal(self.bridge()) else reason {
+            panic(reason)
+        }
+        match found {
+            Some(journal): text.Copy(journal.state)
+            None: ""
+        }
+    }
+
+    fn commit(self) void {
+        expect(failureOf(commitLaunch(self.bridge())) == "")
+    }
+}
+
+fn launchFixture(release Manifest) LaunchFixture {
+    LaunchFixture {
+        SchemaVersion = 1
+        ReleaseVersion = "v418"
+        Kernelcache = text.Copy(release.KernelcacheHash)
+        PCR9Event = text.Repeat("1", 64)
+        PCR10Event = text.Repeat("2", 64)
+        PCR11Event = text.Repeat("3", 64)
+    }
+}
+
+const sixImage String = "six kernelcache"
+
+fn sixRelease() Manifest {
+    var release = NewManifest()
+    release.Version = "v418"
+    release.RootFSVerityHash = text.Repeat("c", 64)
+    release.KernelcacheHash = hashOfWords(sixImage)
+    release
+}
+
+fn openLab() launchLab {
+    const it = benchRunning("v372")
+    put(it.esp("kernelcache-next.efi"), sixImage, 420)
+    const register = "class/tpm/tpm0/pcr-sha256/7"
+    const value = text.Repeat("AB", 32) + "\n"
+    put(JoinPath(it.machine.Sysfs, register), value, 420)
+    makeAll(it.path("bridge"))
+    const lab = launchLab {
+        it
+        device = heldLaunch {
+            held = ""
+            prepared = ""
+            made = 0
+            refuses = false
+            killed = ""
+        }
+        release = sixRelease()
+    }
+    lab.rest()
+    lab
+}
+
+fn preparedLab() launchLab {
+    var lab = openLab()
+    expect(lab.prepare() == "")
+    lab
+}
+
+fn committedLab() launchLab {
+    const lab = preparedLab()
+    lab.arm()
+    lab.commit()
+    lab
+}
+
+test "a start of SIX is recorded before it is authorized" {
+    const lab = preparedLab()
+    expect(lab.journal() == "persisted")
+    const words = contentAt(JoinPath(lab.bridge(), launchJournalFile))
+    expect(text.Contains(words, "release=v418\n"))
+    expect(text.Contains(words, "name=" + lab.device.held + "\n"))
+    expect(lab.it.state().Target == "active")
+    lab.arm()
+    lab.commit()
+    expect(lab.journal() == "committed")
+}
+
+test "a handle that is in use is left alone" {
+    var lab = openLab()
+    lab.device.held = "ffff"
+    expect(lab.prepare() == "stage: " + OccupiedHandle)
+    expect(lab.journal() == "")
+    expect(lab.device.held == "ffff")
+    expect(lab.device.made == 0)
+}
+
+test "nothing changes when the owner of the TPM refuses" {
+    var lab = openLab()
+    lab.device.refuses = true
+    expect(lab.prepare() != "")
+    expect(lab.journal() == "")
+    expect(lab.device.held == "")
+}
+
+test "a stop before the object is kept leaves nothing behind" {
+    var lab = openLab()
+    lab.device.killed = "before"
+    expect(text.EndsWith(lab.prepare(), persistKilled))
+    expect(lab.device.held == "")
+    expect(lab.journal() == "pending")
+    lab.reconcile()
+    expect(lab.journal() == "")
+}
+
+test "a stop after the object is kept leaves nothing behind" {
+    var lab = openLab()
+    lab.device.killed = "after"
+    expect(text.EndsWith(lab.prepare(), persistKilled))
+    expect(lab.device.held != "")
+    expect(lab.journal() == "pending")
+    lab.reconcile()
+    expect(lab.device.held == "")
+    expect(lab.journal() == "")
+}
+
+test "an armed trial keeps its authorization after a stop" {
+    var lab = preparedLab()
+    lab.arm()
+    lab.reconcile()
+    expect(lab.journal() == "committed")
+    expect(lab.device.held != "")
+    expect(lab.it.state().Target == "next")
+    expect(lab.it.state().Attempts == 3)
+}
+
+test "a trial that went back to Linux loses its authorization" {
+    var lab = committedLab()
+    lab.rest()
+    lab.reconcile()
+    expect(lab.device.held == "")
+    expect(lab.journal() == "")
+}
+
+test "a running SIX keeps its authorization" {
+    var lab = preparedLab()
+    var record = lab.it.record()
+    record.RootFS.Current = "v418"
+    saved(record, lab.it.wal)
+    lab.reconcile()
+    expect(lab.device.held != "")
+    expect(lab.journal() == "committed")
+}
+
+test "a trial of Linux is not disturbed" {
+    var lab = openLab()
+    lab.device.killed = "after"
+    discard lab.prepare()
+    var record = lab.it.record()
+    record.Deploy("v375")
+    record.RootFS.PendingHash = text.Repeat("d", 64)
+    saved(record, lab.it.wal)
+    lab.it.arm("next", true, 3)
+    lab.reconcile()
+    expect(lab.it.state().Target == "next")
+    expect(lab.it.state().Attempts == 3)
+    expect(lab.device.held == "")
+}
+
+fn cancelBegun(lab launchLab) launchJournal {
+    const begun = beginLaunchCancel(lab.bridge()) else reason {
+        panic(reason)
+    }
+    const journal = begun else {
+        panic("no journal")
+    }
+    journal
+}
+
+test "a cancelled trial is disarmed before its authorization goes" {
+    var lab = committedLab()
+    discard cancelBegun(lab)
+    lab.reconcile()
+    expect(lab.device.held != "")
+    lab.rest()
+    lab.reconcile()
+    expect(lab.device.held == "")
+    expect(lab.journal() == "")
+}
+
+test "cancelling leaves the object of somebody else" {
+    var lab = preparedLab()
+    const journal = cancelBegun(lab)
+    lab.device.held = "ffff"
+    const bridge = lab.bridge()
+    const ended = finishLaunchCancel(bridge, journal, &lab.device)
+    expect(failureOf(ended) == "")
+    expect(lab.device.held == "ffff")
+}
+
+fn fixtureWords(release Manifest) String {
+    "{\"schema_version\":1,\"release_version\":\"v418\"," +
+        "\"kernelcache_sha256\":\"" + release.KernelcacheHash +
+        "\",\"pcr9_event_sha256\":\"" + text.Repeat("1", 64) +
+        "\",\"pcr10_event_sha256\":\"" + text.Repeat("2", 64) +
+        "\",\"pcr11_event_sha256\":\"" + text.Repeat("3", 64) + "\"}"
+}
+
+fn fixtureRefused(words String, release Manifest) bool {
+    match parseFixture(bytes.FromText(words), release) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+fn policyRefused(fixture LaunchFixture, machine Machine) bool {
+    match fixture.policy(machine) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "the measurements of a start belong to one release" {
+    const lab = openLab()
+    const good = fixtureWords(lab.release)
+    const read = parseFixture(bytes.FromText(good), lab.release)
+    const fixture = read else reason {
+        panic(reason)
+    }
+    expect(!policyRefused(fixture, lab.it.machine))
+    const other = text.Replace(good, "v418", "v419")
+    expect(fixtureRefused(other, lab.release))
+    const hash = text.Copy(lab.release.KernelcacheHash)
+    const image = text.Replace(good, hash, text.Repeat("9", 64))
+    expect(fixtureRefused(image, lab.release))
+    const schema = text.Replace(good, "version\":1", "version\":2")
+    expect(fixtureRefused(schema, lab.release))
+    var loud = fixture
+    loud.PCR9Event = text.Repeat("A", 64)
+    expect(policyRefused(loud, lab.it.machine))
+}
+
+test "a register that was read is what the policy asks for" {
+    const lab = openLab()
+    const policy = launchFixture(lab.release).policy(
+        lab.it.machine
+    ) else reason {
+        panic(reason)
+    }
+    expect(policy.PCR7 == text.Repeat("ab", 32))
+    const first = ZeroRegister() + text.Repeat("1", 64)
+    const measured = texts.FromHex(first) else {
+        panic("not hexadecimal")
+    }
+    expect(policy.PCR9 == HexSum(measured))
+}

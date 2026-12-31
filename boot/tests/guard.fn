@@ -1,0 +1,98 @@
+package bootkit
+
+import texts
+
+fn phone() fakeDisk {
+    var fake = newFake()
+    fake.parts.Append(named("/dev/sda30", "sda", "persist"))
+    fake.parts.Append(named("/dev/sda31", "sda", "userdata"))
+    fake.parts.Append(named("/dev/sdb1", "sdb", "efs"))
+    fake.files.Append("/dev/sda30:data")
+    fake.files.Append("/dev/sda31:data")
+    fake.files.Append(slotFile("active", ".erofs"))
+    fake.files.Append(slotFile("active", ".hash"))
+    fake.pair(slotFile("active", ".erofs"), slotFile("active", ".hash"))
+    fake.guarding = true
+    fake.guardScript.Append("3")
+    fake
+}
+
+fn userdata() Config {
+    var config = asking(goodHash())
+    config.DataPart = "userdata"
+    config
+}
+
+test "the named data partition is the only candidate once the guard settles" {
+    var fake = phone()
+    var media = NoMedia()
+    const root = SelectRoot(userdata(), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Source != "")
+    expect(media.DataDev == "/dev/sda31")
+    expect(fake.guardKeep == "userdata")
+    expect(fake.guardCalls >= guardSettle() + 1)
+}
+
+test "no data is mounted while the guard fails" {
+    var fake = phone()
+    fake.guardFails = true
+    var media = NoMedia()
+    var config = userdata()
+    config.Attempts = 10
+    const selected = SelectRoot($config, &media, &fake)
+    match selected {
+        Ok(root): fail("a root was found with a writable disk left")
+        Err(error): pass()
+    }
+    expect(media.DataDev == "")
+}
+
+test "the guard starts over when new disks appear" {
+    var fake = phone()
+    fake.guardScript = texts.NewList()
+    fake.guardScript.Append("1")
+    fake.guardScript.Append("2")
+    fake.guardScript.Append("2")
+    fake.guardScript.Append("3")
+    fake.guardScript.Append("3")
+    fake.guardScript.Append("3")
+    fake.guardScript.Append("3")
+    var media = NoMedia()
+    const root = SelectRoot(userdata(), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Source != "")
+    expect(fake.guardCalls == 7)
+}
+
+test "the data partition grows once before it is mounted" {
+    var fake = phone()
+    fake.growing = true
+    var media = NoMedia()
+    const root = SelectRoot(userdata(), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Source != "")
+    expect(fake.grown.Len() == 1)
+    expect(fake.grown.At(0) == "/dev/sda31")
+}
+
+test "a flashed board grows only its data partition" {
+    var fake = phone()
+    fake.guarding = false
+    fake.growing = true
+    fake.parts = NoPartitions()
+    fake.parts.Append(named("/dev/mmcblk0p67", "mmcblk0", "efi"))
+    fake.parts.Append(named("/dev/mmcblk0p68", "mmcblk0", "atom-data"))
+    fake.parts.Append(named("/dev/sda1", "sda", "atom-data-other"))
+    fake.files.Append("/dev/mmcblk0p68:data")
+    var media = NoMedia()
+    const root = SelectRoot(asking(goodHash()), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Source != "")
+    expect(fake.grown.Len() == 1)
+    expect(fake.grown.At(0) == "/dev/mmcblk0p68")
+}

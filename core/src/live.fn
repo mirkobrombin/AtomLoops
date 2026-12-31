@@ -1,0 +1,174 @@
+package atomcore
+
+import gojson
+import linux
+import std.bytes
+import std.text
+
+// Tells whether the staged update may take the place of the running system
+// without a restart. The class is what the release says; the system
+// decides what it means and when to apply it.
+struct LiveOffer {
+    // Names the class of the release.
+    Class String
+    // Names the release that runs.
+    From String
+    // Names the staged one.
+    To String
+    // Tells that it may be applied.
+    Eligible bool
+    // Says why not.
+    Reason String
+
+    // Writes the offer as a JSON object into a document.
+    fn Write(self, &writer gojson.Writer) void {
+        writer.Open()
+        WriteSomeWord(&writer, "class", self.Class)
+        WriteSomeWord(&writer, "from", self.From)
+        WriteSomeWord(&writer, "to", self.To)
+        WriteFlag(&writer, "eligible", self.Eligible)
+        WriteSomeWord(&writer, "reason", self.Reason)
+        writer.Close()
+    }
+}
+
+// The staged release, with what a live swap needs to mount it.
+struct LiveCandidate {
+    // Tells whether it may be applied.
+    Offer LiveOffer
+    // Names the system image.
+    Image String
+    // Names its hash tree.
+    HashTree String
+    // Holds its root hash.
+    RootHash String
+    // Holds the root hash of the running system.
+    FromHash String
+}
+
+fn noCandidate(reason String) LiveCandidate {
+    LiveCandidate {
+        Offer = LiveOffer {
+            Class = ""
+            From = ""
+            To = ""
+            Eligible = false
+            Reason = text.Copy(reason)
+        }
+        Image = ""
+        HashTree = ""
+        RootHash = ""
+        FromHash = ""
+    }
+}
+
+// Says why a staged release cannot replace the running system, or nothing.
+fn liveObstacle(
+    machine Machine,
+    record Deployment,
+    manifest Manifest
+) String {
+    const running = machine.Booted()
+    const version = text.Copy(running.Version)
+    if running.VerityHash == "" || version == "" {
+        return "the running root has no signed identity"
+    }
+    if running.VerityHash == record.RootFS.PendingHash {
+        return "the staged update is already running"
+    }
+    const installed = sameRelease(version, record.RootFS.Current) ||
+        sameRelease(version, record.RootFS.LastKnownGood)
+    if !installed {
+        return f"the running release ${version} is not the installed one"
+    }
+    if !manifest.LiveFrom(version) {
+        return f"release ${manifest.Version} cannot be applied live from " +
+            version
+    }
+    const kernel = text.Copy(manifest.KernelRelease)
+    if kernel == "" || kernel != machine.RunningKernel() {
+        return "the update does not run on the running kernel"
+    }
+    if manifest.RootFSVerityHash != record.RootFS.PendingHash {
+        return "the kept manifest does not describe the staged root"
+    }
+    ""
+}
+
+// Checks whether the staged release may replace the running system: its
+// kept manifest has a good signature, names the running release and the
+// running kernel, and the running system is the installed one.
+fn FindLiveCandidate(
+    machine Machine,
+    wal String,
+    dirs StageDirs,
+    root bytes.Bytes,
+    now i64
+) Result<LiveCandidate, String> {
+    const record = LoadDeployment(wal)?
+    if !record.HasPending() || record.RootFS.PendingHash == "" {
+        return .Ok(noCandidate("no staged update"))
+    }
+    const pending = text.Copy(record.RootFS.Pending)
+    var out = noCandidate("")
+    out.Offer.To = text.Copy(pending)
+    const kept = keptRelease(
+        machine,
+        dirs.Rootfs,
+        pending,
+        root,
+        now
+    ) else reason {
+        out.Offer.Reason = reason
+        return .Ok(out)
+    }
+    const running = machine.Booted()
+    out.Offer.Class = kept.Manifest.ApplyClass()
+    out.Offer.From = text.Copy(running.Version)
+    out.FromHash = text.Copy(running.VerityHash)
+    out.Offer.Reason = liveObstacle(machine, record, kept.Manifest)
+    out.Image = JoinPath(dirs.Rootfs, "rootfs-next.erofs")
+    out.HashTree = JoinPath(dirs.Rootfs, "rootfs-next.hash")
+    out.RootHash = text.Copy(record.RootFS.PendingHash)
+    const whole = nonEmpty(out.Image) && nonEmpty(out.HashTree)
+    if out.Offer.Reason == "" && !whole {
+        out.Offer.Reason = "the staged root is missing"
+    }
+    out.Offer.Eligible = out.Offer.Reason == ""
+    .Ok(out)
+}
+
+// Records a live swap as a good start of the staged release, as
+// `BootSuccess` does after a restart. Until the release has proved itself
+// the next start still tries it, so the old system stays the way back.
+fn CommitLive(
+    machine Machine,
+    wal String,
+    dirs StageDirs,
+    store CounterStore,
+    now i64
+) Result<String, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    if !record.HasPending() return .Err("no staged update to commit")
+    const candidate = text.Copy(record.RootFS.Pending)
+    if !machine.runsCandidate(record) {
+        const running = machine.Booted()
+        return .Err(
+            f"the running root ${running.Version} is not the staged " +
+            candidate
+        )
+    }
+    if record.RecordGoodBoot(true, now) {
+        commitPromotion(record, wal, dirs, "candidate " + candidate)?
+        armCounter(store, record, candidate)?
+        return .Ok(candidate + " applied live and promoted")
+    }
+    writeBootStateOf(record, dirs)?
+    linux.Sync()
+    SaveDeployment(record, wal)?
+    .Ok(
+        f"${candidate} applied live (${record.Kernelcache.StableBoots}/" +
+        f"${record.Kernelcache.StableThreshold} stable)"
+    )
+}

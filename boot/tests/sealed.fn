@@ -1,0 +1,59 @@
+package bootkit
+
+import std.fs
+import texts
+
+test "records of the init wait in the EFI variable" {
+    const directory = fs.CreateTempDirectory(
+        temporaryParent(),
+        "sealed-"
+    ) else {
+        fail("no scratch directory")
+    }
+    const repair = Repair {
+        Device = "/dev/vda2"
+        Verdict = .NeedsUser
+        Failed = texts.NewList()
+        Before = ""
+        Fix = ""
+        After = ""
+        Fixed = false
+    }
+    LogDataRepair(directory, repair)
+    LogDiagnosis(directory, fault("B03", "data-mount", "cause", "remedy"))
+    const stored = readVariable(directory, "SintyLogInit")
+    match stored {
+        None: fail("no variable was written")
+        Some(content): {
+            const size = content.Len() else {
+                fail("no content")
+            }
+            expect(little(content, 0, 4) == 0)
+            const found = walkPayload(content, 4, size)
+            expect(found.count == 2)
+            expect(found.end == size)
+            const first = found.end - 12
+            expect(at(content, first) == 5)
+            expect(at(content, first + 1) == 33)
+            expect(at(content, first + 2) == 2)
+            expect(at(content, first + 4) == 2)
+            expect(at(content, first + 5) == 0)
+            expect(at(content, first + 6) == 5)
+            expect(at(content, first + 7) == 32)
+            expect(at(content, first + 10) == 3)
+            expect(at(content, first + 11) == 0)
+        }
+    }
+}
+
+test "a variable-length integer is seven bits per byte, low bits first" {
+    var builder = builderOf(16)
+    putVarint(&builder, 300)
+    putVarint(&builder, 5)
+    const encoded = finished(&builder)
+    expect(at(encoded, 0) == 172)
+    expect(at(encoded, 1) == 2)
+    expect(at(encoded, 2) == 5)
+    expect(varintEnd(encoded, 0, 3) == 2)
+    expect(varintEnd(encoded, 2, 3) == 3)
+}

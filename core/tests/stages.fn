@@ -1,0 +1,539 @@
+package atomcore
+
+import std.text
+import texts
+
+fn stagedAs(it bench, errand Errand) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.Stage(errand, &watch)
+}
+
+test "a release is staged" {
+    const from = openedFeed()
+    const it = benchRunning("v1")
+    discard saidOf(it.stage(from))
+    expect(Present(it.rootfs("rootfs-next.erofs")))
+    expect(Present(it.esp("kernelcache-next.efi")))
+    const record = it.record()
+    expect(record.RootFS.Pending == "v2")
+    expect(record.RootFS.BootAttempts == 3)
+    expect(it.state().Target == "next")
+    expect(it.state().Trial)
+}
+
+test "nothing changes when the proof cannot be kept" {
+    const from = openedFeed()
+    const it = benchRunning("v1")
+    expect(failureOf(SyncBootState(it.wal, it.dirs)) == "")
+    const state = contentAt(it.esp("boot-state"))
+    const record = contentAt(it.wal)
+    put(it.rootfs("release"), "", 420)
+    const reason = refusalOf(it.stage(from))
+    expect(text.Contains(reason, "keeping its signed manifest"))
+    expect(contentAt(it.esp("boot-state")) == state)
+    expect(contentAt(it.wal) == record)
+}
+
+test "only the release that was checked is staged" {
+    const from = openedFeed()
+    const words = from.release.Encode() else reason {
+        panic(reason)
+    }
+    const it = benchRunning("v1")
+    var errand = it.errand(from)
+    errand.Expected = text.Repeat("0", 64)
+    const reason = refusalOf(stagedAs(it, errand))
+    expect(text.Contains(reason, "manifest changed since update check"))
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+    errand.Expected = hashOfWords(words)
+    discard saidOf(stagedAs(it, errand))
+}
+
+test "a bad signature and a strange root key are refused" {
+    const from = openedFeed()
+    const it = benchRunning("v1")
+    var errand = it.errand(from)
+    errand.Root = CopyOf(keyFrom("stranger").Public)
+    discard refusalOf(stagedAs(it, errand))
+    from.spoilSignature()
+    discard refusalOf(it.stage(from))
+    expect(!it.record().HasPending())
+}
+
+test "an older release is refused" {
+    const from = openedFeed()
+    const it = benchRunning("v5")
+    const reason = refusalOf(it.stage(from))
+    expect(text.Contains(reason, "anti-rollback"))
+    expect(!it.record().HasPending())
+}
+
+test "a stale image makes room for the new one" {
+    const from = openedFeed()
+    const it = benchRunning("v1")
+    const slot = it.esp("kernelcache-next.efi")
+    put(slot, text.Repeat("s", 1_048_576), 420)
+    discard saidOf(it.stage(from))
+    expect(contentAt(slot) == "UKI kernelcache v2")
+}
+
+fn bridgeOf(it bench) String {
+    it.path("bridge")
+}
+
+fn sixErrand(it bench, from feed, manifest String) Errand {
+    var errand = it.errand(from)
+    errand.Manifest = text.Copy(manifest)
+    errand.Bridge = bridgeOf(it)
+    errand
+}
+
+fn sixStaged(
+    it bench,
+    from feed,
+    manifest String
+) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.StageSIX(sixErrand(it, from, manifest), &watch)
+}
+
+fn sixFeed(kernel String) own feed {
+    var from = openFeed()
+    from.release.KernelRelease = text.Copy(kernel)
+    from.publish()
+    from
+}
+
+// Makes a computer with Linux installed that wants to try SIX.
+fn linuxBench() bench {
+    const it = installedBench()
+    it.arm("active", false, 0)
+    put(JoinPath(bridgeOf(it), "enabled"), "", 420)
+    it
+}
+
+fn linuxStays(it bench) void {
+    for path in it.activePaths() {
+        expect(contentAt(path) == "v1 " + lastName(path))
+    }
+}
+
+fn expectRefused(it bench, from feed, manifest String, why String) void {
+    const record = contentAt(it.wal)
+    const state = contentAt(it.esp("boot-state"))
+    const reason = refusalOf(sixStaged(it, from, manifest))
+    expect(text.Contains(reason, why))
+    linuxStays(it)
+    expect(contentAt(it.wal) == record)
+    expect(contentAt(it.esp("boot-state")) == state)
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+}
+
+const sixKernel String = "SIX-0.1-DEVELOPMENT"
+
+test "a trial of SIX needs a SIX kernel" {
+    const from = sixFeed("7.3.5")
+    const why = "does not carry a SIX kernel"
+    expectRefused(linuxBench(), from, from.address(), why)
+}
+
+test "a trial of SIX waits for the update before it" {
+    const from = sixFeed(sixKernel)
+    const it = linuxBench()
+    var record = it.record()
+    record.Deploy("v3")
+    saved(record, it.wal)
+    expectRefused(it, from, from.address(), "become stable")
+}
+
+test "a trial of SIX waits for another trial" {
+    const from = sixFeed(sixKernel)
+    const it = linuxBench()
+    it.arm("next", true, 2)
+    expectRefused(it, from, from.address(), "another boot trial")
+}
+
+test "a trial of SIX needs a good signature" {
+    const from = sixFeed(sixKernel)
+    from.spoilSignature()
+    expectRefused(linuxBench(), from, from.address(), "signature")
+}
+
+test "a trial of SIX needs the switch on" {
+    const from = sixFeed(sixKernel)
+    const it = linuxBench()
+    erase(JoinPath(bridgeOf(it), "enabled"))
+    expectRefused(it, from, from.address(), "opt-in")
+}
+
+// Copies what a server offers into a directory, as on a stick.
+fn localCopy(from feed) String {
+    const place = scratchDirectory()
+    const names = wordsOf(
+        "manifest.json|manifest.json|manifest.json.sig|manifest.json.sig|" +
+        "signing-cert.json|signing-cert.json|signing-cert.json.sig|" +
+        "signing-cert.json.sig|rootfs|rootfs.erofs|rootfs-hashtree|" +
+        "rootfs.hash|kernelcache|kernelcache.efi|kernelcache-sig|" +
+        "kernelcache.efi.sig"
+    )
+    var index = 0
+    while index < names.Len() {
+        const source = from.server.Directory + "/" + names.At(index)
+        const target = JoinPath(place, names.At(index + 1))
+        copyFileSync(source, target) else reason {
+            panic(reason)
+        }
+        index += 2
+    }
+    place
+}
+
+test "a changed local release is refused" {
+    const from = sixFeed(sixKernel)
+    const place = localCopy(from)
+    put(JoinPath(place, "rootfs.erofs"), "untrusted bytes", 420)
+    const manifest = fileScheme + JoinPath(place, "manifest.json")
+    expectRefused(linuxBench(), from, manifest, "sha256")
+}
+
+fn expectTrial(from feed, manifest String) void {
+    const it = linuxBench()
+    discard saidOf(sixStaged(it, from, manifest))
+    linuxStays(it)
+    const record = it.record()
+    expect(record.RootFS.Pending == "v2")
+    expect(record.RootFS.LastKnownGood == "v1")
+    const state = it.state()
+    expect(state.Target == "next")
+    expect(state.Trial)
+    expect(state.Attempts == 3)
+    expect(text.Contains(refusalOf(it.stage(from)), "SIX trial"))
+    const digest = texts.TrimSpace(contentAt(JoinPath(bridgeOf(it), "staged")))
+    const slot = it.esp("kernelcache-next.efi")
+    expect(failureOf(VerifySHA256(slot, digest)) == "")
+    expectCancelled(it, from, manifest)
+}
+
+fn expectCancelled(it bench, from feed, manifest String) void {
+    erase(JoinPath(bridgeOf(it), "enabled"))
+    var stager = quickStager(it.machine)
+    const errand = sixErrand(it, from, manifest)
+    const line = "six.root_anchor=1 sing.roothash="
+    put(it.machine.CommandLine, line + "trial atom.version=v2", 420)
+    discard refusalOf(stager.CancelSIX(errand))
+    put(it.machine.CommandLine, line + "original atom.version=v1", 420)
+    discard saidOf(stager.CancelSIX(errand))
+    const record = it.record()
+    expect(!record.HasPending())
+    expect(record.RootFS.Current == "v1")
+    put(JoinPath(bridgeOf(it), "enabled"), "", 420)
+    discard saidOf(sixStaged(it, from, manifest))
+    const state = it.state()
+    expect(state.Target == "active")
+    expect(!state.Trial)
+}
+
+test "a trial of SIX keeps Linux as it is and can be taken back" {
+    const from = sixFeed(sixKernel)
+    expectTrial(from, from.address())
+}
+
+test "a local release can be tried too" {
+    const from = sixFeed(sixKernel)
+    const place = localCopy(from)
+    expectTrial(from, fileScheme + JoinPath(place, "manifest.json"))
+}
+
+// Remembers what others could see while the files came.
+struct spy implements Watch {
+    progress String
+    state String
+    seen String
+    armed bool
+
+    fn Progress(&self, done i64, total i64) void {
+        discard done
+        discard total
+        if contentAt(self.state) != "target=active\ntrial=0\nattempts=0\n" {
+            self.armed = true
+        }
+        const shown = contentAt(self.progress)
+        if shown != "<none>" {
+            self.seen = shown
+        }
+    }
+
+    fn Stopped(&self) bool {
+        false
+    }
+}
+
+test "the progress of a SIX download is shown and then removed" {
+    const from = sixFeed(sixKernel)
+    const it = linuxBench()
+    const path = JoinPath(bridgeOf(it), "progress")
+    put(path, "21\n", 420)
+    var watch = spy {
+        progress = text.Copy(path)
+        state = it.esp("boot-state")
+        seen = ""
+        armed = false
+    }
+    var stager = quickStager(it.machine)
+    const errand = sixErrand(it, from, from.address())
+    discard saidOf(stager.StageSIX(errand, &watch))
+    expect(watch.seen == "99\n")
+    expect(!watch.armed)
+    expect(Missing(path))
+    expect(it.state().Target == "next")
+    expect(it.state().Attempts == 3)
+}
+
+// Remembers the files a release is fetched in.
+struct filesHeard implements ReleaseListener {
+    names texts.List
+
+    fn Starts(&self, index i32, count i32, name String) void {
+        discard index
+        discard count
+        self.names.Append(text.Copy(name))
+    }
+}
+
+const releaseNames String =
+    "rootfs.erofs|rootfs.hash|kernelcache.efi|kernelcache.efi.sig|" +
+    "loader.efi|loader.efi.sig|kernelcache-recovery.efi|" +
+    "kernelcache-recovery.efi.sig"
+
+fn served(from feed, arch String, name String) String {
+    const words = arch + " " + name
+    from.server.Put(name, words)
+    hashOfWords(words)
+}
+
+// Serves a whole release, with kernels for these families.
+fn releaseFeed(arch String, families String) own feed {
+    var from = openFeed()
+    var release = NewManifest()
+    release.Version = "v9"
+    release.MinVersion = "v9"
+    release.Arch = text.Copy(arch)
+    release.RootFSURL = from.at("rootfs.erofs")
+    release.RootFSHash = served(from, arch, "rootfs.erofs")
+    release.RootFSHashTreeURL = from.at("rootfs.hash")
+    release.RootFSHashTreeHash = served(from, arch, "rootfs.hash")
+    release.KernelcacheURL = from.at("kernelcache.efi")
+    release.KernelcacheHash = served(from, arch, "kernelcache.efi")
+    release.KernelcacheSigURL = from.at("kernelcache.efi.sig")
+    release.KernelcacheSigHash = served(from, arch, "kernelcache.efi.sig")
+    release.LoaderVersion = 4
+    release.LoaderURL = from.at("loader.efi")
+    release.LoaderHash = served(from, arch, "loader.efi")
+    release.LoaderSigURL = from.at("loader.efi.sig")
+    release.LoaderSigHash = served(from, arch, "loader.efi.sig")
+    const recovery = "kernelcache-recovery.efi"
+    release.RecoveryVersion = 4
+    release.RecoveryURL = from.at(recovery)
+    release.RecoveryHash = served(from, arch, recovery)
+    release.RecoverySigURL = from.at(recovery + ".sig")
+    release.RecoverySigHash = served(from, arch, recovery + ".sig")
+    const names = texts.Fields(families)
+    for index in 0..names.Len() {
+        const image = "kernelcache." + names.At(index) + ".efi"
+        release.KernelFamilies.Push(KernelFamily {
+            Name = text.Copy(names.At(index))
+            URL = from.at(image)
+            Hash = served(from, arch, image)
+            SigURL = from.at(image + ".sig")
+            SigHash = served(from, arch, image + ".sig")
+            KernelRelease = ""
+        })
+    }
+    from.release = release
+    from.publish()
+    from
+}
+
+fn releaseFetched(
+    it bench,
+    from feed,
+    place String,
+    &heard filesHeard
+) Result<Manifest, String> {
+    var fetcher = NewFetcher(it.machine)
+    fetcher.FirstPause = 1
+    var watch = Unwatched { Idle = true }
+    fetcher.FetchRelease(
+        it.machine,
+        from.server.URL + "/",
+        "aarch64",
+        from.root.Public,
+        place,
+        testNow,
+        &heard,
+        &watch
+    )
+}
+
+fn fetchProblem(it bench, from feed, place String) String {
+    var heard = filesHeard { names = texts.NewList() }
+    match releaseFetched(it, from, place, &heard) {
+        Ok(_): ""
+        Err(reason): reason + ""
+    }
+}
+
+test "a release for another architecture can be fetched" {
+    const from = releaseFeed("aarch64", "")
+    const it = emptyBench()
+    const place = it.path("release")
+    var heard = filesHeard { names = texts.NewList() }
+    const release = releaseFetched(it, from, place, &heard) else reason {
+        panic(reason)
+    }
+    expect(release.Version == "v9")
+    expect(release.Arch == "aarch64")
+    const names = wordsOf(releaseNames)
+    expect(heard.names.Len() == names.Len())
+    expect(heard.names.At(names.Len() - 1) == "rootfs.erofs")
+    for index in 0..names.Len() {
+        const name = names.At(index)
+        expect(contentAt(JoinPath(place, name)) == "aarch64 " + name)
+    }
+    expect(Present(JoinPath(place, "signing-cert.json")))
+    expect(Present(JoinPath(place, "signing-cert.json.sig")))
+}
+
+test "a release comes with the kernel of this board only" {
+    const from = releaseFeed("aarch64", "l4t rk")
+    const it = emptyBench()
+    it.board("nvidia,p3768-0000+p3767-0005\0nvidia,tegra234\0")
+    const place = it.path("release")
+    expect(fetchProblem(it, from, place) == "")
+    const image = "kernelcache.l4t.efi"
+    expect(contentAt(JoinPath(place, image)) == "aarch64 " + image)
+    const signature = JoinPath(place, image + ".sig")
+    expect(contentAt(signature) == "aarch64 " + image + ".sig")
+    expect(Missing(JoinPath(place, "kernelcache.rk.efi")))
+    it.board("linux,dummy-virt\0")
+    const plain = it.path("plain")
+    expect(fetchProblem(it, from, plain) == "")
+    expect(Missing(JoinPath(plain, image)))
+}
+
+test "a changed file of a release is refused and removed" {
+    const from = releaseFeed("aarch64", "l4t")
+    const it = emptyBench()
+    from.server.Put("loader.efi", "tampered")
+    const place = it.path("release")
+    const reason = fetchProblem(it, from, place)
+    expect(text.Contains(reason, "loader.efi"))
+    expect(Missing(JoinPath(place, "loader.efi")))
+    const other = releaseFeed("aarch64", "l4t")
+    other.server.Put("kernelcache.l4t.efi", "tampered")
+    it.board("nvidia,tegra234\0")
+    expect(fetchProblem(it, other, it.path("other")) != "")
+}
+
+test "a release for the wrong architecture is refused" {
+    const from = releaseFeed("x86_64", "")
+    const it = emptyBench()
+    const reason = fetchProblem(it, from, it.path("release"))
+    expect(text.Contains(reason, "built for x86_64"))
+}
+
+fn exported(it bench, from feed, place String) Result<String, String> {
+    const kept = ExportRelease(
+        it.machine,
+        it.wal,
+        it.dirs,
+        from.root.Public,
+        place,
+        testNow
+    )
+    match kept {
+        Ok(found): .Ok(text.Copy(found.Manifest.Version))
+        Err(reason): .Err(text.Copy(reason))
+    }
+}
+
+fn stagedFrom(
+    it bench,
+    from feed,
+    place String,
+    foreign bool
+) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    var errand = it.errand(from)
+    errand.Foreign = foreign
+    stager.StageFrom(errand, place, &watch)
+}
+
+test "an installed release goes to another computer" {
+    const from = openedFeed()
+    const it = settledBench(from)
+    expect(Present(it.rootfs("release/v2/manifest.json.sig")))
+    const place = it.path("exported")
+    expect(saidOf(exported(it, from, place)) == "v2")
+    const other = benchRunning("v1")
+    discard saidOf(stagedFrom(other, from, place, true))
+    const record = other.record()
+    expect(record.RootFS.Pending == "v2")
+    expect(record.RootFS.PendingHash == "verity-v2")
+    const image = contentAt(other.rootfs("rootfs-next.erofs"))
+    expect(image == "EROFS rootfs image v2")
+    expect(Present(other.rootfs("release/v2/manifest.json")))
+}
+
+test "a changed slot is not exported" {
+    const from = openedFeed()
+    const it = settledBench(from)
+    const slot = it.esp("kernelcache-active.efi")
+    erase(slot)
+    put(slot, "changed kernel", 420)
+    const reason = refusalOf(exported(it, from, it.path("exported")))
+    expect(text.Contains(reason, "kernelcache.efi"))
+}
+
+test "a changed export is not installed" {
+    const from = openedFeed()
+    const it = settledBench(from)
+    const place = it.path("exported")
+    discard saidOf(exported(it, from, place))
+    const path = JoinPath(place, "manifest.json")
+    const words = contentAt(path)
+    put(path, texts.Cut(words, "v2").Before + "v9\"}", 420)
+    discard refusalOf(stagedFrom(benchRunning("v1"), from, place, false))
+    put(path, words, 420)
+    const image = JoinPath(place, "rootfs.erofs")
+    erase(image)
+    put(image, "other root", 420)
+    discard refusalOf(stagedFrom(benchRunning("v1"), from, place, false))
+    erase(image)
+    put(image, "EROFS rootfs image v2", 420)
+    const newer = refusalOf(stagedFrom(benchRunning("v3"), from, place, false))
+    expect(text.Contains(newer, "anti-rollback"))
+    discard saidOf(stagedFrom(benchRunning("v1"), from, place, false))
+}
+
+test "installing to another disk ignores what runs here" {
+    const from = openedFeed()
+    const it = settledBench(from)
+    const place = it.path("exported")
+    discard saidOf(exported(it, from, place))
+    const key = benchRunning("v1")
+    var record = key.record()
+    record.Deploy("v2")
+    record.RootFS.PendingHash = "verity-v2"
+    record.Kernelcache.StableBoots = 1
+    saved(record, key.wal)
+    key.boot("v2", "verity-v2")
+    putPairs(key)
+    discard saidOf(stagedFrom(key, from, place, true))
+    expect(key.record().RootFS.Pending == "v2")
+    const active = contentAt(key.rootfs("rootfs-active.erofs"))
+    expect(active == "v-active")
+}

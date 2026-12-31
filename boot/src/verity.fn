@@ -1,0 +1,242 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.text
+
+// The header `veritysetup format` writes at the start of a hash device. It
+// carries everything the kernel table needs except the root hash, which must
+// come from a trusted source.
+struct VeritySuperblock {
+    // Holds the version of the format.
+    Version u32
+    // Holds the kind of the hash tree.
+    HashType u32
+    // Names the hash.
+    Algorithm String
+    // Holds the size of a block of data.
+    DataBlockSize u32
+    // Holds the size of a block of the tree.
+    HashBlockSize u32
+    // Counts the blocks of data.
+    DataBlocks u64
+    // Holds the salt as lowercase hex, empty when there is none.
+    SaltHex String
+    // Counts the salt bytes.
+    SaltSize u64
+}
+
+fn at(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else {
+        return 0
+    }
+    value
+}
+
+fn little(data bytes.Bytes, offset u64, width u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < width {
+        value = value | (at(data, offset + index) << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn hexDigitOf(value u64) String {
+    const digits = "0123456789abcdef"
+    Slice(digits, value, value + 1)
+}
+
+fn hexOf(data bytes.Bytes, start u64, size u64) String {
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        const value = at(data, start + index)
+        out += hexDigitOf(value / 16)
+        out += hexDigitOf(value % 16)
+        index += 1
+    }
+    out
+}
+
+fn magicMatches(data bytes.Bytes) bool {
+    const head = data.Slice(0, 6) else {
+        return false
+    }
+    const word = head.Text() else {
+        return false
+    }
+    word == "verity" && at(data, 6) == 0 && at(data, 7) == 0
+}
+
+fn zeroTrimmed(data bytes.Bytes, start u64, end u64) String {
+    var stop = end
+    while stop > start && at(data, stop - 1) == 0 {
+        stop -= 1
+    }
+    const part = data.Slice(start, stop) else {
+        return ""
+    }
+    const value = part.Text() else {
+        return ""
+    }
+    value
+}
+
+fn validBlockSize(size u64) bool {
+    if size < 512 || size > 65536 return false
+    (size & (size - 1)) == 0
+}
+
+fn narrow32(value u64) u32 {
+    const narrowed = u32.From(value) else {
+        return 0
+    }
+    narrowed
+}
+
+// Decodes the 512-byte verity superblock.
+fn ParseVeritySuperblock(data bytes.Bytes) Result<VeritySuperblock, String> {
+    const size = data.Len() else {
+        return .Err("not a verity hash device")
+    }
+    if size < 512 || !magicMatches(data) return .Err("not a verity hash device")
+    const version = little(data, 8, 4)
+    const hashType = little(data, 12, 4)
+    const algorithm = zeroTrimmed(data, 32, 64)
+    const dataBlock = little(data, 64, 4)
+    const hashBlock = little(data, 68, 4)
+    const blocks = little(data, 72, 8)
+    const saltSize = little(data, 80, 2)
+    if version != 1 || hashType != 1 || saltSize > 256 {
+        return .Err(
+            "unsupported verity superblock (version " + format.U64(
+                version
+            ) + ", type " +
+            format.U64(hashType) + ")"
+        )
+    }
+    if algorithm != "sha256" {
+        return .Err("unsupported verity hash \"" + algorithm + "\"")
+    }
+    if !validBlockSize(dataBlock) {
+        return .Err("invalid verity block size " + format.U64(dataBlock))
+    }
+    if !validBlockSize(hashBlock) {
+        return .Err("invalid verity block size " + format.U64(hashBlock))
+    }
+    if blocks == 0 return .Err("verity superblock lists no data blocks")
+    .Ok(VeritySuperblock {
+        Version = narrow32(version)
+        HashType = narrow32(hashType)
+        Algorithm = algorithm
+        DataBlockSize = narrow32(dataBlock)
+        HashBlockSize = narrow32(hashBlock)
+        DataBlocks = blocks
+        SaltHex = hexOf(data, 88, saltSize)
+        SaltSize = saltSize
+    })
+}
+
+fn lower(value String) String {
+    var out = ""
+    var index u64 = 0
+    const size = text.ByteLen(value)
+    while index < size {
+        const code = ByteAt(value, index)
+        if code >= 65 && code <= 90 {
+            out += hexDigitOf(code - 55)
+        } else {
+            out += Slice(value, index, index + 1)
+        }
+        index += 1
+    }
+    out
+}
+
+// Returns the kernel dm-verity table line for a data and hash device pair,
+// both given as major:minor.
+fn VerityTable(
+    superblock VeritySuperblock,
+    dataDevice String,
+    hashDevice String,
+    rootHash String
+) String {
+    var salt = "-"
+    if superblock.SaltSize > 0 {
+        salt = text.Copy(superblock.SaltHex)
+    }
+    format.U32(
+        superblock.HashType
+    ) + " " + dataDevice + " " + hashDevice + " " +
+        format.U32(
+        superblock.DataBlockSize
+    ) + " " + format.U32(superblock.HashBlockSize) +
+        " " + format.U64(
+        superblock.DataBlocks
+    ) + " 1 " + superblock.Algorithm + " " +
+        lower(rootHash) + " " + salt
+}
+
+// Reads and checks the superblock of a hash device.
+fn ReadVeritySuperblock(hashDevice String) Result<VeritySuperblock, String> {
+    const head = linux.ReadRange(hashDevice, 0, 512) else error {
+        return .Err(linux.Describe(error))
+    }
+    ParseVeritySuperblock(head)
+}
+
+// What `VerityRootHash` found on a hash device.
+struct VerityRoot {
+    // Holds the root hash.
+    Hash String
+    // Holds how the tree was made.
+    Superblock VeritySuperblock
+}
+
+// Computes the root hash of a hash device from its top level block, without
+// the kernel. It only selects which hash device to map: the mapping itself
+// still checks every block against the signed root hash.
+fn VerityRootHash(hashDevice String) Result<VerityRoot, String> {
+    const head = linux.ReadRange(hashDevice, 0, 512) else error {
+        return .Err(linux.Describe(error))
+    }
+    const superblock = ParseVeritySuperblock(head) else reason {
+        return .Err(reason)
+    }
+    const blockSize = u64.From(superblock.HashBlockSize)
+    const top = linux.ReadRange(hashDevice, blockSize, blockSize) else error {
+        return .Err(linux.Describe(error))
+    }
+    const topSize = top.Len() else {
+        return .Err("short read")
+    }
+    if topSize != blockSize return .Err("short read")
+    const salt = head.Slice(88, 88 + superblock.SaltSize) else {
+        return .Err("short read")
+    }
+    var hasher = bytes.NewSha256()
+    hasher.WriteBytes(salt) else {
+        return .Err("cannot hash")
+    }
+    hasher.WriteBytes(top) else {
+        return .Err("cannot hash")
+    }
+    const digest = hasher.Finish() else {
+        return .Err("cannot hash")
+    }
+    .Ok(VerityRoot { Hash = hexOf(digest, 0, 32) Superblock = superblock })
+}
+
+// Returns the mount options for the data partition of the given size.
+fn F2FSOptions(size u64) String {
+    const options = "gc_merge,atgc,nodiscard"
+    if size == 0 return options
+    var reserve = size / 100
+    if reserve > 2147483648 {
+        reserve = 2147483648
+    }
+    options + ",reserve_root=" + format.U64(reserve / 4096)
+}

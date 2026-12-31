@@ -1,0 +1,305 @@
+package atomcore
+
+import linux
+import std.array
+import std.text
+
+test "an update is staged, tried three times and kept" {
+    const from = openedFeed()
+    const it = installedBench()
+    expect(text.Contains(saidOf(it.stage(from)), "v2"))
+    const staged = it.record()
+    expect(staged.RootFS.Pending == "v2")
+    expect(staged.RootFS.PendingHash == "verity-v2")
+    it.boot("v2", "verity-v2")
+    it.confirmTimes(2)
+    // A directory with something in it is in the way of the kernel image.
+    const blocked = it.esp("kernelcache-prev.efi")
+    put(blocked + "/busy", "", 420)
+    const refused = refusalOf(it.confirm())
+    expect(text.Contains(refused, "slot promotion failed"))
+    const waiting = it.record()
+    expect(waiting.HasPending())
+    expect(waiting.RootFS.LastKnownGood == "v1")
+    expect(waiting.Kernelcache.StableBoots == 2)
+    const trial = it.state()
+    expect(trial.Target == "next")
+    expect(trial.Trial)
+    const root = contentAt(it.rootfs("rootfs-active.erofs"))
+    expect(root == "EROFS rootfs image v2")
+    const kernel = contentAt(it.esp("kernelcache-active.efi"))
+    expect(kernel == "v1 kernelcache-active.efi")
+    forgetTree(blocked)
+    it.confirmTimes(1)
+    const record = it.record()
+    expect(!record.HasPending())
+    expect(record.RootFS.Current == "v2")
+    expect(record.RootFS.LastKnownGood == "v2")
+    const settled = it.state()
+    expect(settled.Target == "active")
+    expect(!settled.Trial)
+    expect(settled.Attempts == 0)
+    const active = contentAt(it.rootfs("rootfs-active.erofs"))
+    expect(active == "EROFS rootfs image v2")
+    const before = contentAt(it.rootfs("rootfs-prev.erofs"))
+    expect(before == "v1 rootfs-active.erofs")
+    const booted = contentAt(it.esp("kernelcache-active.efi"))
+    expect(booted == "UKI kernelcache v2")
+    const old = contentAt(it.esp("kernelcache-prev.efi"))
+    expect(old == "v1 kernelcache-active.efi")
+}
+
+test "an update that does not boot is given up" {
+    const from = openedFeed()
+    const it = installedBench()
+    discard saidOf(it.stage(from))
+    it.boot("v1", "verity-v1")
+    it.arm("next", true, 0)
+    it.confirmTimes(1)
+    const record = it.record()
+    expect(!record.HasPending())
+    expect(record.RootFS.Current == "v1")
+    expect(record.RootFS.LastKnownGood == "v1")
+    const state = it.state()
+    expect(state.Target == "active")
+    expect(!state.Trial)
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+    expect(Missing(it.rootfs("rootfs-next.hash")))
+    expect(Missing(it.esp("kernelcache-next.efi")))
+    expect(Missing(it.esp("kernelcache-next.efi.sig")))
+}
+
+test "the boot state survives writing and reading" {
+    const it = benchRunning("v1")
+    const state = BootState { Target = "next" Trial = true Attempts = 3 }
+    expect(state.Marshal() == "target=next\ntrial=1\nattempts=3\n")
+    it.arm("next", true, 3)
+    const read = it.state()
+    expect(read.Target == "next")
+    expect(read.Trial)
+    expect(read.Attempts == 3)
+}
+
+fn putSlots(it bench, slots String) void {
+    const names = wordsOf(slots)
+    for index in 0..names.Len() {
+        const slot = names.At(index)
+        const root = it.rootfs("rootfs-" + slot)
+        put(root + ".erofs", "rfs-" + slot, 420)
+        put(root + ".hash", "hash-" + slot, 420)
+        const kernel = it.esp("kernelcache-" + slot)
+        put(kernel + ".efi", "kc-" + slot, 420)
+        put(kernel + ".efi.sig", "sig-" + slot, 420)
+    }
+}
+
+fn turned(it bench) bool {
+    failureOf(PromoteSlots(it.dirs)) == ""
+}
+
+test "promotion turns the slots and may be repeated" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    expect(turned(it))
+    expect(contentAt(it.rootfs("rootfs-active.hash")) == "hash-next")
+    expect(contentAt(it.esp("kernelcache-active.efi.sig")) == "sig-next")
+    expect(contentAt(it.esp("kernelcache-active.efi")) == "kc-next")
+    expect(contentAt(it.esp("kernelcache-prev.efi")) == "kc-active")
+    expect(contentAt(it.esp("kernelcache-next.efi")) == "kc-next")
+    expect(contentAt(it.rootfs("rootfs-active.erofs")) == "rfs-next")
+    expect(contentAt(it.rootfs("rootfs-next.erofs")) == "rfs-next")
+    expect(turned(it))
+    expect(contentAt(it.rootfs("rootfs-prev.erofs")) == "rfs-active")
+    CleanupNextSlots(it.dirs)
+    expect(Missing(it.esp("kernelcache-next.efi")))
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+}
+
+test "promotion refuses an image without its hash tree" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    erase(it.rootfs("rootfs-next.hash"))
+    expect(!turned(it))
+    expect(contentAt(it.rootfs("rootfs-active.erofs")) == "rfs-active")
+    expect(contentAt(it.rootfs("rootfs-active.hash")) == "hash-active")
+    expect(contentAt(it.esp("kernelcache-active.efi")) == "kc-active")
+}
+
+test "promotion refuses an empty kernel image" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    put(it.esp("kernelcache-next.efi"), "", 420)
+    expect(!turned(it))
+    expect(contentAt(it.esp("kernelcache-active.efi")) == "kc-active")
+}
+
+test "promotion needs a candidate and an active image" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|prev")
+    expect(!turned(it))
+    expect(contentAt(it.rootfs("rootfs-active.erofs")) == "rfs-active")
+    const other = benchRunning("v1")
+    putSlots(other, "next|prev")
+    expect(!turned(other))
+    expect(contentAt(other.rootfs("rootfs-prev.erofs")) == "rfs-prev")
+}
+
+test "the first candidate becomes active without a slot before it" {
+    const it = benchRunning("v1")
+    put(it.esp("kernelcache-next.efi"), "next-kernel", 420)
+    put(it.esp("kernelcache-next.efi.sig"), "next-sig", 420)
+    const dirs = StageDirs {
+        Rootfs = ""
+        ESP = text.Copy(it.dirs.ESP)
+        Firmware = ""
+    }
+    expect(failureOf(PromoteSlots(dirs)) == "")
+    expect(contentAt(it.esp("kernelcache-active.efi")) == "next-kernel")
+    expect(Missing(it.esp("kernelcache-prev.efi")))
+}
+
+test "the boot state follows the record" {
+    const it = benchRunning("v1")
+    var record = it.record()
+    record.Deploy("v2")
+    saved(record, it.wal)
+    expect(failureOf(SyncBootState(it.wal, it.dirs)) == "")
+    expect(it.state().Target == "next")
+    expect(it.state().Trial)
+    expect(failureOf(SyncBootState(it.wal, NoSlots())) == "")
+}
+
+fn wholeSet(it bench, base String, first String, second String) bool {
+    const slots = wordsOf("prev|active|next")
+    for index in 0..slots.Len() {
+        const path = base + "-" + slots.At(index)
+        const image = contentAt(path + first)
+        if image == contentAt(path + second) && image == "v-active" {
+            return true
+        }
+    }
+    discard it
+    false
+}
+
+fn putPairs(it bench) void {
+    const slots = wordsOf("prev|active|next")
+    for index in 0..slots.Len() {
+        const slot = slots.At(index)
+        put(it.rootfs("rootfs-" + slot + ".erofs"), "v-" + slot, 420)
+        put(it.rootfs("rootfs-" + slot + ".hash"), "v-" + slot, 420)
+        put(it.esp("kernelcache-" + slot + ".efi"), "v-" + slot, 420)
+        put(it.esp("kernelcache-" + slot + ".efi.sig"), "v-" + slot, 420)
+    }
+}
+
+fn expectTurned(base String, suffix String) void {
+    expect(contentAt(base + "-active" + suffix) == "v-next")
+    expect(contentAt(base + "-prev" + suffix) == "v-active")
+    expect(contentAt(base + "-next" + suffix) == "v-next")
+}
+
+test "a power cut at any step of a promotion leaves a whole system" {
+    var cut i64 = 0
+    while true {
+        const it = benchRunning("v1")
+        putPairs(it)
+        var work = promoter { budget = cut }
+        const outcome = failureOf(work.run(it.dirs))
+        const root = it.rootfs("rootfs")
+        const kernel = it.esp("kernelcache")
+        if outcome == "" {
+            expect(cut >= 8)
+            return
+        }
+        expect(wholeSet(it, root, ".erofs", ".hash"))
+        expect(wholeSet(it, kernel, ".efi", ".efi.sig"))
+        expect(turned(it))
+        expectTurned(root, ".erofs")
+        expectTurned(root, ".hash")
+        expectTurned(kernel, ".efi")
+        expectTurned(kernel, ".efi.sig")
+        cut += 1
+    }
+}
+
+test "a counter in a file only goes up" {
+    const place = scratchDirectory()
+    const store = FileCounter { Path = JoinPath(place, "lib/atom/count") }
+    expect(counted(store) == 0)
+    expect(failureOf(store.Advance(43)) == "")
+    expect(counted(store) == 43)
+    expect(failureOf(store.Advance(40)) == "")
+    expect(counted(store) == 43)
+}
+
+fn counted(store CounterStore) u64 {
+    const value = store.Read() else reason {
+        panic(reason)
+    }
+    value
+}
+
+fn shellCounter(path String) CommandCounter {
+    CommandCounter {
+        ReadArgv = wordsOf("/bin/cat|" + path)
+        AdvanceArgv = wordsOf(
+            "/bin/sh|-c|printf %s \"$ATOM_COUNTER\" > \"$0\"|" + path
+        )
+    }
+}
+
+test "a counter behind two programs only goes up" {
+    const path = JoinPath(scratchDirectory(), "hwcount")
+    put(path, "0", 420)
+    const store = shellCounter(path)
+    expect(counted(store) == 0)
+    expect(failureOf(store.Advance(5)) == "")
+    expect(counted(store) == 5)
+    expect(failureOf(store.Advance(3)) == "")
+    expect(counted(store) == 5)
+}
+
+test "a counter without programs or without a value fails" {
+    const none = CommandCounter {
+        ReadArgv = wordsOf("")
+        AdvanceArgv = wordsOf("")
+    }
+    expect(counterFails(none))
+    expect(counterFails(shellCounter("/nowhere/at/all")))
+}
+
+fn counterFails(store CounterStore) bool {
+    match store.Read() {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+fn benchTrying() bench {
+    const it = benchRunning("v1")
+    var record = it.record()
+    record.Deploy("v2")
+    record.RootFS.PendingHash = "hash-v2"
+    saved(record, it.wal)
+    it.boot("v2", "hash-v2")
+    bench {
+        place = text.Copy(it.place)
+        machine = it.machine.Clone()
+        wal = text.Copy(it.wal)
+        dirs = NoSlots()
+    }
+}
+
+test "promotion moves the counter, and a late counter catches up" {
+    const it = benchTrying()
+    const path = it.path("count")
+    const store = FileCounter { Path = text.Copy(path) }
+    for index in 0..3 {
+        discard saidOf(it.confirmWith(store))
+    }
+    expect(counted(store) == 2)
+    put(path, "1", 384)
+    discard saidOf(it.confirmWith(store))
+    expect(counted(store) == 2)
+}

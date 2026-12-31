@@ -1,0 +1,253 @@
+package bootkit
+
+import std.parse
+import std.text
+import texts
+
+// Names the graphics chips of this machine a driver bundle may target, out
+// of `nvidia` and `amd`, as the PCI bus under a sysfs root reports them.
+fn DetectGPUChips(sysfsRoot String) texts.List {
+    var root = "/sys"
+    if sysfsRoot != "" {
+        root = text.Copy(sysfsRoot)
+    }
+    const devices = root + "/bus/pci/devices"
+    const names = ChildNames(devices)
+    var nvidia = false
+    var amd = false
+    var index = 0
+    while index < names.Len() {
+        const device = devices + "/" + names.At(index)
+        index += 1
+        const class = readText(device + "/class", 64)
+        const display = match class {
+            None: false
+            Some(value): text.StartsWith(Trim(value), "0x03")
+        }
+        if !display continue
+        const vendor = readText(device + "/vendor", 64)
+        match vendor {
+            None: {}
+            Some(value): {
+                if Trim(value) == "0x10de" {
+                    nvidia = true
+                }
+                if Trim(value) == "0x1002" {
+                    amd = true
+                }
+            }
+        }
+    }
+    var out = texts.NewList()
+    if nvidia {
+        out.Append("nvidia")
+    }
+    if amd {
+        out.Append("amd")
+    }
+    out
+}
+
+// Returns the release of the running kernel.
+fn RunningKernel() String {
+    const release = readText("/proc/sys/kernel/osrelease", 256)
+    match release {
+        None: ""
+        Some(value): Trim(value)
+    }
+}
+
+fn versionBreak(code u64) bool {
+    code == 46 || code == 45 || code == 95
+}
+
+// Splits a kernel release at dots, dashes and underscores.
+fn versionParts(value String) texts.List {
+    var out = texts.NewList()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var index u64 = 0
+    while index <= size {
+        if index == size || versionBreak(ByteAt(value, index)) {
+            if index > start {
+                out.Append(Slice(value, start, index))
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    out
+}
+
+fn numberOf(value String) Option<i64> {
+    const number = parse.I64(value) else {
+        return .None
+    }
+    .Some(number)
+}
+
+fn comparePart(left String, right String) i32 {
+    const first = numberOf(left)
+    const second = numberOf(right)
+    match first {
+        None: {}
+        Some(one): match second {
+            None: {}
+            Some(other): {
+                if one < other return -1
+                if one > other return 1
+                return 0
+            }
+        }
+    }
+    text.Compare(left, right)
+}
+
+// Orders two kernel releases part by part, numbers as numbers.
+fn CompareKernel(left String, right String) i32 {
+    const first = versionParts(left)
+    const second = versionParts(right)
+    var count = first.Len()
+    if second.Len() > count {
+        count = second.Len()
+    }
+    var index = 0
+    while index < count {
+        const order = comparePart(first.At(index), second.At(index))
+        if order < 0 return -1
+        if order > 0 return 1
+        index += 1
+    }
+    0
+}
+
+fn gpuChip(name String) bool {
+    name == "nvidia" || name == "amd"
+}
+
+// Reads the names of the optional bundles the owner asked for, one a line.
+fn OptedIn(path String) texts.List {
+    var out = texts.NewList()
+    const content = readText(path, 65536)
+    match content {
+        None: {}
+        Some(value): {
+            var start u64 = 0
+            var index u64 = 0
+            const size = text.ByteLen(value)
+            while index <= size {
+                if index == size || ByteAt(value, index) == 10 {
+                    const name = Trim(Slice(value, start, index))
+                    if name != "" && !out.Contains(name) {
+                        out.Append(text.Copy(name))
+                    }
+                    start = index + 1
+                }
+                index += 1
+            }
+        }
+    }
+    out
+}
+
+// Where the owner's choice of optional bundles is kept.
+fn OptInPath() String {
+    "/var/lib/atom/firmware-optin"
+}
+
+methods FirmwareSpec {
+    // Reports whether the bundle is installed without being asked for, or
+    // was asked for.
+    fn Wanted(self, opted texts.List) bool {
+        !self.OptIn || opted.Contains(self.Name)
+    }
+
+    // Reports whether the bundle fits the graphics chips and the kernel of
+    // a machine. A bundle that names no graphics chip fits any.
+    fn MatchesHardware(self, chips texts.List, kernel String) bool {
+        var needs = false
+        var hit = false
+        var index = 0
+        while index < self.Chips.Len() {
+            const chip = self.Chips.At(index)
+            if gpuChip(chip) {
+                needs = true
+                if chips.Contains(chip) {
+                    hit = true
+                }
+            }
+            index += 1
+        }
+        if needs && !hit return false
+        if self.KernelMin != "" && kernel != "" &&
+            CompareKernel(kernel, self.KernelMin) < 0 {
+            return false
+        }
+        if self.KernelMax != "" && kernel != "" &&
+            CompareKernel(kernel, self.KernelMax) > 0 {
+            return false
+        }
+        true
+    }
+
+    // Reports whether the bundle is a driver for the chip built for a range
+    // of kernels.
+    fn kernelBoundFor(self, chip String) bool {
+        if self.KernelMin == "" && self.KernelMax == "" return false
+        self.Chips.Contains(chip)
+    }
+}
+
+fn strands(
+    manifest Manifest,
+    chip String,
+    opted texts.List,
+    target String
+) bool {
+    var offers = false
+    var matches = false
+    var only = texts.NewList()
+    only.Append(text.Copy(chip))
+    var index = 0
+    while index < manifest.Firmware.Len() {
+        const entry = manifest.Firmware.At(index)
+        index += 1
+        match entry {
+            None: {}
+            Some(spec): {
+                if spec.Wanted(opted) && spec.kernelBoundFor(chip) {
+                    offers = true
+                    if spec.MatchesHardware(only, target) {
+                        matches = true
+                    }
+                }
+            }
+        }
+    }
+    offers && !matches
+}
+
+// Refuses a release that changes the kernel while shipping no driver bundle
+// built for it for one of the machine's graphics chips.
+fn CoupledKernelCheck(
+    manifest Manifest,
+    chips texts.List,
+    opted texts.List,
+    running String
+) Result<void, String> {
+    const target = text.Copy(manifest.KernelRelease)
+    if target == "" || target == running return .Ok
+    var index = 0
+    while index < chips.Len() {
+        const chip = chips.At(index)
+        if strands(manifest, chip, opted, target) {
+            return .Err(
+                "coupled-kernel: update targets kernel " + target +
+                " but ships no " + chip +
+                " driver bundle for it; refusing to strand the GPU"
+            )
+        }
+        index += 1
+    }
+    .Ok
+}

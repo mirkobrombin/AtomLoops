@@ -1,0 +1,254 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+fn schemaExample() String {
+    "{\"rootfs\":{\"current\":\"v43\",\"pending\":null,\"rollback\":\"v42\"," +
+        "\"boot_attempts\":0,\"max_attempts\":3,\"last_known_good\":\"v43\"," +
+        "\"last_known_good_at\":\"2026-04-17T13:00:00Z\"}," +
+        "\"kernelcache\":{\"current_version\":43,\"pending_version\":null," +
+        "\"state\":\"stable\",\"stable_boots\":0,\"stable_threshold\":3," +
+        "\"format\":\"uki\"},\"recovery\":{\"version\":\"r12\"," +
+        "\"path\":\"ESP/EFI/atom/recovery.efi\"," +
+        "\"last_updated\":\"2026-03-01T00:00:00Z\"}," +
+        "\"security\":{\"level\":2,\"dm_verity\":true,\"secure_boot\":true," +
+        "\"ima\":false,\"signing_cert\":\"v2\"," +
+        "\"remote_attestation\":false},\"anti_rollback\":" +
+        "{\"hardware\":\"tpm2\",\"counter_value\":43," +
+        "\"last_updated\":\"2026-04-17T14:00:00Z\"},\"orphan_homes\":[]," +
+        "\"recovery_entry\":\"recovery\",\"meta\":{\"schema_version\":1," +
+        "\"device_id\":\"rpi4-abc123\",\"channel\":\"stable\"," +
+        "\"last_update_check\":\"2026-04-17T14:00:00Z\"}}"
+}
+
+fn loaded(path String) Deployment {
+    const found = LoadDeployment(path) else reason {
+        panic(reason)
+    }
+    found
+}
+
+fn saved(record Deployment, path String) void {
+    SaveDeployment(record, path) else reason {
+        panic(reason)
+    }
+}
+
+test "the record reads the documented example" {
+    const record = ParseDeployment(bytes.FromText(schemaExample())) else {
+        panic("refused")
+    }
+    expect(record.RootFS.Current == "v43")
+    expect(record.RootFS.Pending == "")
+    expect(record.RootFS.Rollback == "v42")
+    expect(record.RootFS.MaxAttempts == 3)
+    expect(record.RootFS.LastKnownGood == "v43")
+    expect(record.Kernelcache.CurrentVersion == 43)
+    expect(record.Kernelcache.StableThreshold == 3)
+    expect(record.Kernelcache.Format == "uki")
+    expect(record.Recovery.Path == "ESP/EFI/atom/recovery.efi")
+    expect(record.Security.Level == 2)
+    expect(record.Security.DMVerity)
+    expect(record.AntiRollback.Hardware == "tpm2")
+    expect(record.RecoveryEntry == "recovery")
+    expect(record.Meta.DeviceID == "rpi4-abc123")
+    expect(!record.NoOrphanHomes)
+}
+
+test "the record survives a damaged primary and refuses two damaged copies" {
+    const path = scratchDirectory() + "/deployment.json"
+    saved(NewDeployment("dev-1", "v1", 100), path)
+    const first = loaded(path)
+    expect(first.RootFS.Current == "v1" && first.Meta.DeviceID == "dev-1")
+    expect(!Missing(path + ".bak"))
+    put(path, "{ this is not json", 420)
+    expect(loaded(path).RootFS.Current == "v1")
+    erase(path + ".bak")
+    match LoadDeployment(path) {
+        Ok(_): panic("loaded a damaged record")
+        Err(reason): {
+            expect(text.StartsWith(
+                    reason,
+                    "deployment: no valid WAL: primary: invalid character"
+                ))
+            expect(text.EndsWith(reason, ": no such file or directory"))
+        }
+    }
+}
+
+test "a value of the wrong type refuses the record" {
+    const wrong = "{\"rootfs\":{\"current\":7}}"
+    match ParseDeployment(bytes.FromText(wrong)) {
+        Ok(_): panic("accepted a number as a name")
+        Err(reason): expect(text.StartsWith(reason, "json: cannot unmarshal"))
+    }
+}
+
+test "a staged release is switched to, counted and promoted" {
+    var record = NewDeployment("dev-1", "v1", 100)
+    record.Deploy("v2")
+    expect(record.BootVersion() == "v2" && record.HasPending())
+    expect(record.RootFS.BootAttempts == 3)
+    expect(record.Kernelcache.State == "updating")
+    expect(record.RootFS.Current == "v1")
+    expect(record.RootFS.LastKnownGood == "v1")
+    discard record.DecrementBootAttempt()
+    expect(!record.RecordGoodBoot(true, 200))
+    expect(record.RootFS.Current == "v2")
+    expect(record.RootFS.Rollback == "v1")
+    expect(record.RootFS.LastKnownGood == "v1")
+    expect(record.RootFS.BootAttempts == 3)
+    discard record.DecrementBootAttempt()
+    expect(!record.RecordGoodBoot(true, 200))
+    discard record.DecrementBootAttempt()
+    expect(record.RecordGoodBoot(true, 200))
+    expect(!record.HasPending())
+    expect(record.RootFS.LastKnownGood == "v2")
+    expect(record.RootFS.LastKnownGoodAt == "1970-01-01T00:03:20Z")
+    expect(record.Kernelcache.State == "stable")
+    expect(record.AntiRollback.CounterValue == 2)
+    expect(record.RootFS.BootAttempts == 0)
+}
+
+test "an unconfirmed identity never promotes" {
+    var record = NewDeployment("dev-1", "v1", 100)
+    record.Deploy("v2")
+    var boot = 0
+    while boot < 5 {
+        discard record.DecrementBootAttempt()
+        expect(!record.RecordGoodBoot(false, 200))
+        boot += 1
+    }
+    expect(record.HasPending())
+    expect(record.RootFS.LastKnownGood == "v1")
+    expect(record.AntiRollback.CounterValue == 0)
+}
+
+test "a release that stops booting is rolled back with its kernel" {
+    var record = NewDeployment("dev-1", "v1", 100)
+    record.Deploy("v2")
+    discard record.DecrementBootAttempt()
+    discard record.RecordGoodBoot(true, 200)
+    expect(record.RootFS.Current == "v2")
+    expect(record.Kernelcache.CurrentVersion == 2)
+    expect(!record.DecrementBootAttempt())
+    expect(!record.DecrementBootAttempt())
+    expect(record.DecrementBootAttempt())
+    expect(!record.NeedsRecovery())
+    record.Rollback()
+    expect(record.RootFS.Current == "v1" && !record.HasPending())
+    expect(record.Kernelcache.State == "stable")
+    expect(record.Kernelcache.CurrentVersion == 1)
+}
+
+fn exhausted(fallback bool) Deployment {
+    var record = NewDeployment("d", "v1", 100)
+    if !fallback {
+        record.RootFS.LastKnownGood = ""
+        record.RootFS.Rollback = ""
+    }
+    record.Deploy("v2")
+    discard record.DecrementBootAttempt()
+    discard record.DecrementBootAttempt()
+    discard record.DecrementBootAttempt()
+    record
+}
+
+test "the slot to boot follows the state of the record" {
+    var record = NewDeployment("d", "v1", 100)
+    expect(SlotName(PickBootTarget(record)) == "active")
+    record.Deploy("v2")
+    expect(SlotName(PickBootTarget(record)) == "next")
+    expect(SlotName(PickBootTarget(exhausted(true))) == "prev")
+    expect(exhausted(false).NeedsRecovery())
+    expect(SlotName(PickBootTarget(exhausted(false))) == "recovery")
+}
+
+test "the pending hash leaves with the staged release" {
+    var record = NewDeployment("dev-1", "v1", 100)
+    record.Deploy("v2")
+    record.RootFS.PendingHash = "aa"
+    discard record.RecordGoodBoot(true, 1)
+    discard record.RecordGoodBoot(true, 1)
+    discard record.RecordGoodBoot(true, 1)
+    expect(!record.HasPending() && record.RootFS.PendingHash == "")
+    record.Deploy("v3")
+    record.RootFS.PendingHash = "bb"
+    record.Rollback()
+    expect(!record.HasPending() && record.RootFS.PendingHash == "")
+}
+
+test "loading drops a pending hash without a release" {
+    const path = scratchDirectory() + "/deployment.json"
+    var record = NewDeployment("dev-1", "v1", 100)
+    record.RootFS.PendingHash = "aa"
+    saved(record, path)
+    var again = loaded(path)
+    expect(again.RootFS.PendingHash == "")
+    again.Deploy("v2")
+    again.RootFS.PendingHash = "bb"
+    saved(again, path)
+    expect(loaded(path).RootFS.PendingHash == "bb")
+}
+
+test "firmware is promoted after three clean starts" {
+    var record = NewDeployment("dev", "v1", 100)
+    expect(record.DeployFirmware("wifi", 1, "hash-1"))
+    expect(record.HasPendingFirmware("wifi"))
+    expect(!record.RecordFirmwareProbe("wifi", 5))
+    expect(!record.RecordFirmwareProbe("wifi", 5))
+    expect(record.RecordFirmwareProbe("wifi", 5))
+    const bundle = record.Firmware.Named("wifi")
+    expect(bundle.CurrentVersion == 1 && bundle.LastKnownGood == 1)
+    expect(bundle.MinVersion == 1 && bundle.State == "stable")
+    expect(!record.HasPendingFirmware("wifi"))
+    expect(!record.DeployFirmware("wifi", 1, "same"))
+    expect(!record.DeployFirmware("wifi", 0, "old"))
+    expect(record.DeployFirmware("wifi", 3, "hash-3"))
+}
+
+fn promoted(&record Deployment, name String) void {
+    discard record.RecordFirmwareProbe(name, 5)
+    discard record.RecordFirmwareProbe(name, 5)
+    discard record.RecordFirmwareProbe(name, 5)
+}
+
+test "a dropped firmware does not raise the floor" {
+    var record = NewDeployment("dev", "v1", 100)
+    discard record.DeployFirmware("wifi", 1, "h1")
+    promoted(&record, "wifi")
+    discard record.DeployFirmware("wifi", 2, "h2")
+    discard record.RecordFirmwareProbe("wifi", 5)
+    expect(record.Firmware.Named("wifi").CurrentVersion == 2)
+    record.RollbackFirmware("wifi")
+    const bundle = record.Firmware.Named("wifi")
+    expect(bundle.CurrentVersion == 1 && bundle.MinVersion == 1)
+    expect(bundle.State == "stable" && !record.HasAnyPendingFirmware())
+}
+
+test "firmware bundles and the system are independent" {
+    var record = NewDeployment("dev", "v1", 100)
+    discard record.DeployFirmware("wifi", 1, "w1")
+    discard record.DeployFirmware("gpu", 1, "g1")
+    expect(texts.Join(record.PendingFirmwareBundles(), " ") == "gpu wifi")
+    promoted(&record, "wifi")
+    record.RollbackFirmware("gpu")
+    expect(record.Firmware.Named("wifi").MinVersion == 1)
+    expect(record.Firmware.Named("gpu").MinVersion == 0)
+    expect(!record.HasPendingFirmware("gpu"))
+    expect(record.RootFS.Current == "v1" && !record.HasPending())
+    expect(record.Kernelcache.CurrentVersion == 1)
+    record.Deploy("v2")
+    expect(record.Firmware.Named("wifi").CurrentVersion == 1)
+}
+
+test "an older record with one unnamed firmware still loads" {
+    const old = "{\"firmware\":{\"current_version\":4,\"state\":\"stable\"}}"
+    const record = ParseDeployment(bytes.FromText(old)) else {
+        panic("refused")
+    }
+    expect(record.Firmware.Len() == 1)
+    expect(record.Firmware.Named("default").CurrentVersion == 4)
+}

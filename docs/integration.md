@@ -28,7 +28,7 @@ the signed metadata; Atom Loops does the rest. This page describes the contract.
 
 - **An ESP.** Beyond a small EFI System Partition, Atom Loops does not require a
   fixed A/B partition layout with two full copies of the OS.
-- **The loader and initramfs engine.** The Zig UEFI loader and the initramfs engine
+- **The loader and initramfs engine.** The UEFI loader and the initramfs engine
   handle slot selection, signature verification, dm-verity setup and the atomic
   switch. See [Components](architecture/components.md).
 - **`atomd`.** The daemon runs on the device to prepare and stage updates.

@@ -1,0 +1,89 @@
+package bootloader
+
+import loader
+
+// The few steps the language cannot express, as machine code in read-only
+// data. README.md lists the instructions. The linker gives them the names the
+// Foundation runtime and the compiler ask for.
+// The code that returns the address stored right after it.
+@layout(c)
+struct ContextCode {
+    // Loads the next field and returns.
+    Code [8]u8
+    // Holds the place of the runtime state.
+    Place extern c fn() void
+}
+
+extern c fn contextPlace() void as atom_context_place
+
+@section(".state")
+export c var context [8]u64 as atom_context = [0, 0, 0, 0, 0, 0, 0, 0]
+
+@section(".hooks")
+export c const contextHook ContextCode as atom_context_hook = ContextCode {
+    Code = [64, 0, 0, 88, 192, 3, 95, 214]
+    Place = contextPlace
+}
+
+@section(".hooks")
+export c const nothingCode [16]u8 as atom_nothing_hook =
+    [
+        0, 0, 128, 210, 192, 3, 95, 214, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const haltCode [16]u8 as atom_halt_hook =
+    [
+        95, 32, 3, 213, 255, 255, 255, 23, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const moveCode [96]u8 as atom_move =
+    [
+        227, 3, 0, 170, 4, 0, 1, 203, 159, 0, 2, 235, 163, 1, 0, 84, 66, 64,
+        0, 241, 131, 0, 0, 84, 36, 20, 193, 168, 100, 20, 129, 168, 252,
+        255, 255, 23, 66, 64, 0, 145, 162, 0, 0, 180, 36, 20, 64, 56, 100,
+        20, 0, 56, 66, 4, 0, 209, 252, 255, 255, 23, 192, 3, 95, 214, 33, 0,
+        2, 139, 99, 0, 2, 139, 162, 255, 255, 180, 36, 252, 95, 56, 100,
+        252, 31, 56, 66, 4, 0, 209, 252, 255, 255, 23, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const fillCode [64]u8 as atom_fill =
+    [
+        227, 3, 0, 170, 33, 28, 64, 146, 228, 195, 0, 178, 33, 124, 4, 155,
+        66, 64, 0, 241, 99, 0, 0, 84, 97, 4, 129, 168, 253, 255, 255, 23,
+        66, 64, 0, 145, 130, 0, 0, 180, 97, 20, 0, 56, 66, 4, 0, 209, 253,
+        255, 255, 23, 192, 3, 95, 214, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const compareCode [48]u8 as atom_compare =
+    [
+        3, 0, 128, 210, 194, 0, 0, 180, 3, 20, 64, 56, 36, 20, 64, 56, 66,
+        4, 0, 209, 99, 0, 4, 107, 96, 255, 255, 84, 224, 3, 3, 42, 192, 3,
+        95, 214, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const probeCode [16]u8 as atom_probe =
+    [
+        192, 3, 95, 214, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+@section(".hooks")
+export c const clockCode [16]u8 as atom_clock_code =
+    [
+        64, 224, 59, 213, 192, 3, 95, 214, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+
+extern c fn EfiMain(image *void, table *void) u64 as efi_main {
+    loader.Start(image, table, true)
+    0
+}
+
+// The entry of the small program that stands for a kernel in trials.
+extern c fn StageMain(image *void, table *void) u64 as efi_stage2 {
+    loader.RunStage(image, table, true)
+    0
+}

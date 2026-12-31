@@ -1,0 +1,7 @@
+format foundation.package/v1
+name loader
+version 4.0.0
+language 2
+fcs strict
+source src
+test_source tests

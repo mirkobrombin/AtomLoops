@@ -1,0 +1,110 @@
+package atomcore
+
+import std.array
+
+test "a board belongs to a family of kernels" {
+    const it = emptyBench()
+    it.board("nvidia,p3768-0000+p3767-0005\0nvidia,tegra234\0")
+    expect(it.machine.Family() == "l4t")
+    it.board("rockchip,rk3588\0")
+    expect(it.machine.Family() == "")
+    erase(it.machine.DeviceTree)
+    expect(it.machine.Family() == "")
+}
+
+fn putFamily(it bench, slot String, words String) void {
+    const path = it.esp("kernelcache-" + slot + ".l4t.efi")
+    put(path, words, 420)
+    put(path + ".sig", "sig " + words, 420)
+}
+
+fn familyAt(it bench, slot String) String {
+    contentAt(it.esp("kernelcache-" + slot + ".l4t.efi"))
+}
+
+test "a family kernel is promoted with the others" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    putFamily(it, "active", "l4t-a")
+    putFamily(it, "next", "l4t-n")
+    expect(turned(it))
+    expect(familyAt(it, "active") == "l4t-n")
+    expect(familyAt(it, "prev") == "l4t-a")
+    const signature = it.esp("kernelcache-active.l4t.efi.sig")
+    expect(contentAt(signature) == "sig l4t-n")
+    expect(turned(it))
+    expect(familyAt(it, "prev") == "l4t-a")
+    CleanupNextSlots(it.dirs)
+    expect(familyAt(it, "next") == "<none>")
+}
+
+test "a release without a family kernel retires the old one" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    putFamily(it, "active", "l4t-a")
+    put(it.esp("kernelcache-prev.l4t.efi"), "l4t-older", 420)
+    expect(turned(it))
+    expect(familyAt(it, "active") == "<none>")
+    expect(familyAt(it, "prev") == "l4t-a")
+    expect(turned(it))
+    expect(familyAt(it, "prev") == "l4t-a")
+}
+
+test "an interrupted family promotion is finished later" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    putFamily(it, "active", "l4t-a")
+    putFamily(it, "next", "l4t-n")
+    var work = promoter { budget = 8 }
+    expect(failureOf(work.run(it.dirs)) != "")
+    expect(contentAt(it.esp("kernelcache-active.efi")) == "kc-next")
+    expect(familyAt(it, "active") == "l4t-a")
+    expect(turned(it))
+    expect(familyAt(it, "active") == "l4t-n")
+    expect(Missing(it.esp(familiesPending())))
+}
+
+test "a family kernel without its signature is refused" {
+    const it = benchRunning("v1")
+    putSlots(it, "active|next")
+    put(it.esp("kernelcache-next.l4t.efi"), "l4t-n", 420)
+    expect(!turned(it))
+}
+
+test "a family already promoted is not turned again" {
+    const it = benchRunning("v1")
+    putFamily(it, "prev", "l4t-a")
+    put(it.esp(familiesPending()), "l4t\n", 420)
+    var work = promoter { budget = -1 }
+    expect(failureOf(work.promoteFamilies(it.dirs.ESP)) == "")
+    expect(familyAt(it, "prev") == "l4t-a")
+    expect(Missing(it.esp(familiesPending())))
+}
+
+fn familyStaged(it bench, from feed) bool {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    const errand = it.errand(from)
+    failureOf(stager.stageFamily(errand, from.release, &watch)) == ""
+}
+
+test "only the kernel of this board is downloaded" {
+    var from = openFeed()
+    from.release.KernelFamilies.Push(from.family("l4t"))
+    const it = benchRunning("v1")
+    put(it.esp("kernelcache-next.l4t.efi"), "stale", 420)
+    it.board("rockchip,rk3588\0")
+    expect(familyStaged(it, from))
+    expect(familyAt(it, "next") == "<none>")
+    it.board("nvidia,tegra234\0")
+    expect(familyStaged(it, from))
+    expect(familyAt(it, "next") == "l4t kernelcache")
+    const signature = it.esp("kernelcache-next.l4t.efi.sig")
+    expect(contentAt(signature) == "l4t signature")
+    var wrong = from.family("l4t")
+    wrong.Hash = hashOfWords("something else")
+    from.release.KernelFamilies = array.New<KernelFamily>()
+    from.release.KernelFamilies.Push($wrong)
+    expect(!familyStaged(it, from))
+    expect(familyAt(it, "next") == "<none>")
+}

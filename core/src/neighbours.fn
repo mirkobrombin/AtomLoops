@@ -1,0 +1,216 @@
+package atomcore
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Looks for the computers that have a release.
+contract PeerFinder {
+    // Lists where they are, as `address:port`.
+    fn Find(&self, id String, &watch Watch) Result<texts.List, String>
+}
+
+// The computers that answered, and the release they have.
+struct PeersFound {
+    // Lists where they are.
+    Places texts.List
+    // Names the release.
+    ID String
+
+    // Takes one answer. The first one names the release when nobody asked
+    // for a certain one.
+    fn hear(&self, descriptor i32) void {
+        const came = linux.ReceiveFrom(descriptor, 512) else {
+            return
+        }
+        const answer = haveIn(came.Data) else {
+            return
+        }
+        if answer.port == 0 return
+        if self.ID == "" {
+            self.ID = text.Copy(answer.id)
+        }
+        if answer.id != self.ID return
+        const place = f"${bracketed(hostOf(came.From))}:${answer.port}"
+        if self.Places.Contains(place) return
+        self.Places.Append($place)
+    }
+}
+
+fn sleepUnlessStopped(limit i64, &watch Watch) bool {
+    const until = milliseconds() + limit
+    while milliseconds() < until {
+        if watch.Stopped() return false
+        const left = until - milliseconds()
+        const step = u64.From(left) else 0
+        linux.Pause(lesser(step, 50))
+    }
+    true
+}
+
+// Asks a group for a release, or for the newest one when no name is given.
+// The question goes out after a random while, so that a room of computers
+// that start together does not shout at once.
+fn FindPeers(
+    group String,
+    id String,
+    wait i64,
+    &watch Watch
+) Result<PeersFound, String> {
+    const early = i64.From(anyBelow(500)) else 0
+    if !sleepUnlessStopped(early, &watch) return .Err(stoppedWords)
+    const descriptor = linux.BindInternet("0.0.0.0:0") else error {
+        return .Err(
+            "listen udp4: " + linux.ErrorText(linux.ErrorNumber(error))
+        )
+    }
+    const socket = own openFile { descriptor }
+    linux.SendTo(socket.descriptor, group, askPacket(id)) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(f"write udp ${group}: sendto: ${words}")
+    }
+    const poller = linux.NewPoller() else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    watched(poller, socket.descriptor, 1)?
+    var out = PeersFound { Places = texts.NewList() ID = text.Copy(id) }
+    const until = milliseconds() + wait
+    while milliseconds() < until && out.Places.Len() < 8 {
+        if watch.Stopped() return .Err(stoppedWords)
+        const left = until - milliseconds()
+        const ready = poller.Wait(left if left < 100 else 100) else {
+            continue
+        }
+        if ready.TimedOut continue
+        out.hear(socket.descriptor)
+    }
+    .Ok(out)
+}
+
+// Finds neighbours by asking the local network.
+struct GroupFinder implements PeerFinder {
+    // Holds how long answers are waited for, in milliseconds.
+    Wait i64
+
+    // Lists the computers that answered.
+    fn Find(&self, id String, &watch Watch) Result<texts.List, String> {
+        const found = FindPeers(PeerGroup, id, self.Wait, &watch)?
+        .Ok(found.Places.Copy())
+    }
+}
+
+// Reads the missing blocks from the server of the release.
+struct ServerBlocks implements BlockSource {
+    // Reaches the server.
+    Client WebClient
+    // Tells where the system image is.
+    URL String
+
+    // Reads a range of the system image.
+    fn Range(
+        &self,
+        offset i64,
+        count i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, String> {
+        const url = text.Copy(self.URL)
+        const data = self.Client.FetchRange(
+            url,
+            offset,
+            count,
+            &watch
+        ) else reason {
+            return .Err(text.Copy(reason.Text))
+        }
+        .Ok(data)
+    }
+}
+
+// Hears of the releases that neighbours may have from now on.
+contract PeerOutlet {
+    // Takes a release to offer.
+    fn Offer(&self, $release PeerRelease) void
+}
+
+// Takes system images from the neighbours, at most one try in a while.
+struct Neighbours implements Carrier {
+    // Finds them.
+    Finder own PeerFinder
+    // Says how blocks are taken.
+    Fetcher PeerFetcher
+    // Hears of what this computer can offer.
+    Outlet own PeerOutlet
+    // Tells whether neighbours may be used.
+    Allowed bool
+    // Holds the least time between two searches, in milliseconds.
+    Every i64
+    // Holds when the last search began, or 0.
+    Last i64
+
+    // Tells whether there is anybody to ask.
+    fn Ready(&self) bool {
+        self.Allowed
+    }
+
+    // Takes the system image of a release into a file.
+    fn FetchRootFS(
+        &self,
+        release Manifest,
+        proof Proof,
+        destination String,
+        &watch Watch
+    ) Result<void, String> {
+        const nobodyHasIt = "peers: no neighbour has this release"
+        if !self.Allowed return .Err(nobodyHasIt)
+        const plan = release.RootFSBlockPlan()?
+        const now = milliseconds()
+        if self.Last > 0 && now - self.Last < self.Every {
+            return .Err(nobodyHasIt)
+        }
+        self.Last = now
+        const id = HexSum(proof.Manifest)
+        const places = self.Finder.Find(id, &watch)?
+        if places.Len() == 0 return .Err(nobodyHasIt)
+        var source = ServerBlocks {
+            Client = NewWebClient()
+            URL = text.Copy(release.RootFSURL)
+        }
+        const got = self.Fetcher.Fetch(
+            id,
+            plan,
+            places,
+            destination,
+            &source,
+            &watch
+        )?
+        const dropped = texts.Join(got.Dropped, " ")
+        Note(
+            f"peers: ${release.Version} carried, ${got.FromPeers} blocks " +
+            f"from neighbours, ${got.FromServer} from the server, " +
+            f"dropped [${dropped}]"
+        )
+        .Ok
+    }
+
+    // Offers a system image that was just installed.
+    fn Offer(&self, release Manifest, proof Proof, path String) void {
+        discard release
+        const offered = PeerReleaseOf(proof, path) else {
+            return
+        }
+        self.Outlet.Offer($offered)
+    }
+}
+
+// Makes a carrier that asks the local network.
+fn NewNeighbours($outlet own PeerOutlet, allowed bool) Neighbours {
+    Neighbours {
+        Finder = own GroupFinder { Wait = 1500 }
+        Fetcher = NewPeerFetcher()
+        Outlet = outlet
+        Allowed = allowed
+        Every = 60_000
+        Last = 0
+    }
+}

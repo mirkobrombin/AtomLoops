@@ -10,32 +10,24 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
-
-      - name: Test disclosure policy
-        run: node --test .github/scripts/check-ai-disclosure.test.cjs
-
-      - name: Check pull request
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+      - uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
         with:
-          script: |
-            const { checkDisclosure } = require("./.github/scripts/check-ai-disclosure.cjs");
-            const commits = await github.paginate(github.rest.pulls.listCommits, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: context.issue.number,
-              per_page: 100,
-            });
-            const errors = checkDisclosure(
-              context.payload.pull_request.body || "",
-              commits.map((commit) => ({
-                sha: commit.sha,
-                message: commit.commit.message,
-              })),
-            );
-            if (errors.length > 0) core.setFailed(errors.join("\n"));
+          foundation-version: 1.7.9
+      - run: foundation package prepare atom-build --compiler "$(command -v foundationc)"
+      - run: foundationc build atom-build -o out/atom-build
+      - name: List the commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMITS: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/commits
+        run: |
+          gh api --paginate "$COMMITS" --jq '.[] | {sha, message: .commit.message} | tojson' > commits.jsonl
+      - name: Check the pull request
+        env:
+          PULL_REQUEST_BODY: ${{ github.event.pull_request.body }}
+        run: out/atom-build disclosure commits.jsonl

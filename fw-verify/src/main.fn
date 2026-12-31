@@ -1,0 +1,72 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+fn usage() i32 {
+    atomcore.Note(
+        "usage: fw-verify <bundle-dir> <slot> <rootpub-path> " +
+        "<bundle-name> [field]\n" +
+        "  field: verity (default, prints the dm-verity root hash) | " +
+        "critical (prints the\n" +
+        "         bundle's critical-device checks, one per line, for " +
+        "the early device-probe)"
+    )
+    2
+}
+
+fn failed(reason String) i32 {
+    atomcore.Note("fw-verify: " + reason)
+    1
+}
+
+fn show(bundle atomcore.FirmwareBundleSpec, field String) i32 {
+    match field {
+        "verity": {
+            atomcore.Say(bundle.VerityHash)
+            0
+        }
+        "critical": {
+            for index in 0..bundle.CriticalDevices.Len() {
+                atomcore.Say(bundle.CriticalDevices.At(index))
+            }
+            0
+        }
+        _: {
+            const quoted = texts.Quoted(field)
+            atomcore.Note(
+                f"fw-verify: unknown field ${quoted} (want verity|critical)"
+            )
+            2
+        }
+    }
+}
+
+// Checks the signed description of an installed firmware bundle and prints
+// a part of it, for the programs that run before the system is up.
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() < 4 return usage()
+    const root = atomcore.ReadFile(words.At(2)) else reason {
+        return failed("root pub: " + reason)
+    }
+    const name = text.Copy(words.At(3))
+    const machine = atomcore.ThisMachine()
+    const bundle = atomcore.VerifiedFirmwareBundle(
+        words.At(0),
+        words.At(1),
+        root,
+        atomcore.UnixNow(),
+        name,
+        machine.Arch
+    ) else reason {
+        return failed(reason)
+    }
+    atomcore.Note(
+        f"fw-verify: firmware bundle ${texts.Quoted(name)} " +
+        f"v${bundle.Version} verified"
+    )
+    if words.Len() < 5 return show(bundle, "verity")
+    show(bundle, words.At(4))
+}

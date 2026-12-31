@@ -1,0 +1,134 @@
+package bootkit
+
+import linux
+import std.format
+import std.fs
+import std.io
+import std.text
+
+fn say(message String) void {
+    // There is nowhere to report that to.
+    discard io.WriteStderrText(message + "\n")
+}
+
+// Syncs and powers the machine off, and never returns.
+fn Halt() never {
+    linux.Sync()
+    linux.Pause(2000)
+    // The caller stops when the machine goes on.
+    discard linux.PowerOff()
+    while true {
+        linux.Pause(60000)
+    }
+    panic("the machine did not power off")
+}
+
+// Returns the volume label of an ext4 file system, or nothing.
+fn Ext4Label(device String) String {
+    const superblock = linux.ReadRange(device, 1024, 1024) else {
+        return ""
+    }
+    const size = superblock.Len() else {
+        return ""
+    }
+    if size < 1024 || little(superblock, 56, 2) != 61267 return ""
+    zeroTrimmed(superblock, 120, 136)
+}
+
+fn writeDiagnostics(directory String, name String, content String) bool {
+    const temporary = directory + "/." + name + "." + format.U32(
+        linux.Process()
+    )
+    removeQuietly(temporary)
+    const written = fs.WriteTextAtomic(temporary, content, 16777216)
+    var saved = false
+    match written {
+        Ok: {
+            // The file is then read with its usual rights.
+            discard linux.ChangeMode(temporary, 384)
+            const renamed = fs.Replace(temporary, directory + "/" + name)
+            saved = match renamed {
+                Ok: true
+                Err(error): false
+            }
+        }
+        Err(error): {}
+    }
+    removeQuietly(temporary)
+    saved
+}
+
+// Writes a diagnostics file to the ext4 partition with the given label and
+// reports whether it was saved.
+fn SaveDiagnostics(label String, name String, content String) bool {
+    const directory = "/run/" + lowerASCII(label)
+    const flags = linux.NoSetUser() | linux.NoDevices() | linux.NoExecute()
+    const parts = ListPartitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        index += 1
+        if Ext4Label(candidate.Device) != label continue
+        const mounted = MountAt(candidate.Device, directory, "ext4", flags, "")
+        const usable = match mounted {
+            Ok: true
+            Err(reason): false
+        }
+        if !usable continue
+        const saved = writeDiagnostics(directory, name, content)
+        linux.Sync()
+        Unmount(directory)
+        if saved return true
+    }
+    false
+}
+
+task typedLine() String {
+    const reading = spawn io.ReadStdinLine()
+    const read = $reading.wait()
+    const line = read else {
+        return ""
+    }
+    match line {
+        None: ""
+        Some(value): text.Copy(value)
+    }
+}
+
+// Stops the boot. A locked device powers off; an unlocked one offers a root
+// shell after the exact confirmation phrase is typed.
+fn Rescue(reason String, unlocked bool, shell String) never {
+    say("initramfs: " + reason)
+    if !unlocked {
+        say("device locked: refusing a rescue shell")
+        Halt()
+    }
+    say("DEVICE UNLOCKED. Type OPEN DEBUG SHELL to start a root shell:")
+    const asking = spawn typedLine()
+    const line = $asking.wait()
+    if !DebugShellConfirmed(line) {
+        say("rescue shell confirmation denied")
+        Halt()
+    }
+    say("starting confirmed rescue shell")
+    // The person sees the messages of the shell.
+    discard linux.RunAttached(shell, shell + "\0")
+    Halt()
+}
+
+fn stateOf(ran Result<ranProgram, String>) Option<String> {
+    match ran {
+        Err(reason): .None
+        Ok(result): {
+            if result.exitCode != 0 return .None
+            .Some(text.Copy(result.output))
+        }
+    }
+}
+
+// Asks the key tool whether the device is unlocked with verity off.
+fn DeviceUnlocked(sintykey String) bool {
+    const lock = runProgram(sintykey, ["lock-state"])
+    const verity = runProgram(sintykey, ["verity-state"])
+    UnlockGrantsNoVerity(stateOf(lock), stateOf(verity))
+}

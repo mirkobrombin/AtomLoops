@@ -1,0 +1,1 @@
+{"version":"v400","rootfs_url":"https://x/r","rootfs_hash":"16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6f5","kernelcache_url":"https://x/k","kernelcache_hash":"16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6f5","firmware_bundles":[{"name":"a","url":"u","hash":"h","verity_hash":"v"}]}

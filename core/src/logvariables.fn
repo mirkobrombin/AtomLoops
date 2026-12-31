@@ -1,0 +1,155 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.text
+
+// The variables of the firmware the sealed log uses. The boot loader, the
+// kernels that cannot reach the disk and the collector share them.
+const LogVariables = "6a1c5e1d-5b8e-4c2f-9d4e-5349584f5301"
+
+// Names what the boot loader leaves for this boot only: the number of the
+// boot and the sequence of the block it wrote.
+const LogBootVariable = "SintyLogBoot"
+
+// Names what a kernel leaves that cannot reach the ring: the number of
+// the boot, then a payload. The collector seals it and clears it.
+const LogEarlyVariable = "SintyLogEarly"
+
+// Names where a kernel moves what an earlier boot left and nobody took.
+const LogEarlierVariable = "SintyLogPrev"
+
+// Names what the first program of a boot leaves, in the same form: what it
+// found before the system was mounted. It outlives a boot that ends in
+// recovery.
+const LogInitVariable = "SintyLogInit"
+
+const efivarfsMagic u64 = 3_730_735_588
+
+// The variables of the firmware, as files of a directory.
+struct FirmwareVariables {
+    // Names the directory.
+    Directory String
+
+    // Mounts the variables when the firmware has them and nobody did yet.
+    // A computer without UEFI has none, and that is no error.
+    fn Mount(self) Result<void, String> {
+        const directory = text.Copy(self.Directory)
+        if Missing(directory) return .Ok
+        const magic = linux.FilesystemMagic(directory) else 0
+        if magic == efivarfsMagic return .Ok
+        const flags = linux.NoSetUser() | linux.NoDevices() |
+            linux.NoExecute()
+        linux.Mount("efivarfs", directory, "efivarfs", flags, "") else error {
+            return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+        }
+        .Ok
+    }
+
+    fn path(self, name String) String {
+        JoinPath(self.Directory, name + "-" + LogVariables)
+    }
+
+    // Returns the data of a variable, without the word of attributes
+    // before it.
+    fn Read(self, name String) Result<own bytes.Bytes, String> {
+        const whole = ReadFile(self.path(name))?
+        const size = LengthOf(whole)
+        if size < 4 return .Err("sealedlog: short EFI variable")
+        const data = whole.Slice(4, size) else {
+            return .Err("sealedlog: short EFI variable")
+        }
+        .Ok(data)
+    }
+
+    // Removes a variable. The kernel marks them immutable, so that mark
+    // goes first.
+    fn Delete(self, name String) Result<void, String> {
+        const path = self.path(name)
+        if Missing(path) return .Ok
+        const file = linux.Open(path, .Read) else error {
+            return .Err(gofiles.PathFailure("open", path, error))
+        }
+        const none = bytes.FromText("")
+        match file.Control(2_148_034_049, none, 8) {
+            Ok(found): {
+                var flags = newLogWords()
+                const held = littleAt(found, 0, 8)
+                flags.word(held - (held & 16), 8)
+                match file.Control(1_074_292_226, flags.done(), 8) {
+                    Ok(_): {}
+                    // The removal below says what is wrong.
+                    Err(_): {}
+                }
+            }
+            // A file system without marks has nothing to clear.
+            Err(_): {}
+        }
+        linux.RemovePath(path) else error {
+            return .Err(gofiles.PathFailure("remove", path, error))
+        }
+        .Ok
+    }
+
+    // Replaces a variable that outlives the boot.
+    fn Write(self, name String, data bytes.Bytes) Result<void, String> {
+        self.Delete(name)?
+        var whole = newLogWords()
+        whole.word(7, 4)
+        whole.put(data)
+        const path = self.path(name)
+        const flags = linux.WriteOnlyFlag() | linux.CreateFlag()
+        const file = openWith(path, flags)?
+        linux.WriteAll(file.descriptor, whole.done()) else error {
+            return .Err(gofiles.PathFailure("write", path, error))
+        }
+        .Ok
+    }
+
+    // Returns what the boot loader left, when it wrote to the log.
+    fn LoaderBoot(self) Option<LoaderBoot> {
+        const data = self.Read(LogBootVariable) else {
+            return .None
+        }
+        if LengthOf(data) < 12 return .None
+        .Some(LoaderBoot {
+            Boot = littleAt(data, 0, 4)
+            Sequence = littleAt(data, 4, 8)
+        })
+    }
+}
+
+// Returns the variables of the running system.
+fn SystemVariables() FirmwareVariables {
+    FirmwareVariables { Directory = "/sys/firmware/efi/efivars" }
+}
+
+// What the boot loader tells the system it started.
+struct LoaderBoot {
+    // Holds the number of the boot.
+    Boot u64
+    // Holds the sequence of the block it wrote.
+    Sequence u64
+}
+
+// What a kernel left in a variable.
+struct EarlyLog {
+    // Holds the number of the boot.
+    Boot u64
+    // Holds what it says.
+    Payload LogPayload
+}
+
+// Reads what a kernel left.
+fn ParseEarlyLog(data bytes.Bytes) Result<EarlyLog, String> {
+    const size = LengthOf(data)
+    if size < 5 return .Err(shortRecord)
+    const rest = data.Slice(4, size) else {
+        return .Err(shortRecord)
+    }
+    .Ok(EarlyLog {
+        Boot = littleAt(data, 0, 4)
+        Payload = DecodeLogPayload(rest)?
+    })
+}

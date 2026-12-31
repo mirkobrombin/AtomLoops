@@ -1,0 +1,260 @@
+package atomcore
+
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Holds the TCP port neighbours offer releases on.
+const PeerPort u32 = 7713
+
+// Names the multicast group neighbours look for a release in.
+const PeerGroup = "239.255.77.13:7714"
+
+const peerMagic = "SINTY-PEER-1"
+
+const askMagic = "SINTY-WHO-1"
+
+const haveMagic = "SINTY-HAVE-1"
+
+const askSize u64 = 64
+
+const peerHello u64 = 1
+
+const peerAccept u64 = 2
+
+const peerRefuse u64 = 3
+
+const peerBlock u64 = 4
+
+const peerData u64 = 5
+
+const peerRelease u64 = 7
+
+const maxPeerRequest u64 = 64
+
+const maxPeerRelease u64 = 1_048_576
+
+const badPeerFrame = "peers: malformed frame"
+
+const peerRefused = "peers: the neighbour refused"
+
+// Reads a number of `size` bytes, the highest first.
+fn bigAt(data bytes.Bytes, offset u64, size u64) u64 {
+    var value u64 = 0
+    for index in 0..size {
+        const byte = data.At(offset + index) else 0
+        value = value * 256 + byte
+    }
+    value
+}
+
+fn frame(kind u64, payload bytes.Bytes) own bytes.Bytes {
+    var out = wordsUpTo(LengthOf(payload) + 5)
+    out.u8(kind)
+    out.u32(LengthOf(payload))
+    out.put(payload)
+    out.done()
+}
+
+fn emptyFrame(kind u64) own bytes.Bytes {
+    frame(kind, bytes.FromText(""))
+}
+
+// Says hello and names the release that is wanted. No name asks for the
+// newest one.
+fn helloFrame(id String) own bytes.Bytes {
+    var out = newWords()
+    out.put(bytes.FromText(peerMagic))
+    out.put(unhex(id, 32))
+    frame(peerHello, out.done())
+}
+
+fn blockFrame(index u64) own bytes.Bytes {
+    var out = newWords()
+    out.u32(index)
+    frame(peerBlock, out.done())
+}
+
+fn startsWith(data bytes.Bytes, magic String) bool {
+    const head = data.Slice(0, text.ByteLen(magic)) else {
+        return false
+    }
+    texts.Lossy(head) == magic
+}
+
+const nobody =
+    "0000000000000000000000000000000000000000000000000000000000000000"
+
+// Returns the name of a release in a packet, or nothing for the newest.
+fn namedAt(data bytes.Bytes, offset u64) String {
+    const id = hexAt(data, offset, 32)
+    if id == nobody return ""
+    id
+}
+
+fn helloIn(payload bytes.Bytes) Option<String> {
+    const start = text.ByteLen(peerMagic)
+    if LengthOf(payload) != start + 32 return .None
+    if !startsWith(payload, peerMagic) return .None
+    .Some(namedAt(payload, start))
+}
+
+fn askPacket(id String) own bytes.Bytes {
+    var out = newWords()
+    out.put(bytes.FromText(askMagic))
+    out.put(unhex(id, 32))
+    out.put(zeros(askSize - text.ByteLen(askMagic) - 32))
+    out.done()
+}
+
+fn askIn(packet bytes.Bytes) Option<String> {
+    if LengthOf(packet) != askSize return .None
+    if !startsWith(packet, askMagic) return .None
+    .Some(namedAt(packet, text.ByteLen(askMagic)))
+}
+
+fn havePacket(id String, port u32) own bytes.Bytes {
+    var out = newWords()
+    out.put(bytes.FromText(haveMagic))
+    out.put(unhex(id, 32))
+    out.u16(u64.From(port))
+    out.done()
+}
+
+struct haveAnswer {
+    id String
+    port u64
+}
+
+fn haveIn(packet bytes.Bytes) Option<haveAnswer> {
+    const start = text.ByteLen(haveMagic)
+    if LengthOf(packet) != start + 34 return .None
+    if !startsWith(packet, haveMagic) return .None
+    .Some(haveAnswer {
+        id = hexAt(packet, start, 32)
+        port = bigAt(packet, start + 32, 2)
+    })
+}
+
+fn copyProof(proof Proof) Proof {
+    Proof {
+        Manifest = CopyOf(proof.Manifest)
+        Signature = CopyOf(proof.Signature)
+        Cert = CopyOf(proof.Cert)
+        CertSignature = CopyOf(proof.CertSignature)
+    }
+}
+
+// Packs the files that prove a release.
+fn EncodeProof(proof Proof) own bytes.Bytes {
+    const manifest = LengthOf(proof.Manifest) + LengthOf(proof.Signature)
+    const cert = LengthOf(proof.Cert) + LengthOf(proof.CertSignature)
+    var out = wordsUpTo(manifest + cert + 16)
+    out.u32(LengthOf(proof.Manifest))
+    out.put(proof.Manifest)
+    out.u32(LengthOf(proof.Signature))
+    out.put(proof.Signature)
+    out.u32(LengthOf(proof.Cert))
+    out.put(proof.Cert)
+    out.u32(LengthOf(proof.CertSignature))
+    out.put(proof.CertSignature)
+    out.done()
+}
+
+// Unpacks the files that prove a release.
+fn DecodeProof(data bytes.Bytes) Result<Proof, String> {
+    const size = LengthOf(data)
+    var parts = array.New<own bytes.Bytes>()
+    var at u64 = 0
+    for _ in 0..4 {
+        if size - at < 4 return .Err(badPeerFrame)
+        const count = bigAt(data, at, 4)
+        at += 4
+        if count > size - at return .Err(badPeerFrame)
+        const part = data.Slice(at, at + count) else {
+            return .Err(badPeerFrame)
+        }
+        parts.Push($part)
+        at += count
+    }
+    if at != size return .Err(badPeerFrame)
+    .Ok(Proof {
+        Manifest = parts.Remove(0)
+        Signature = parts.Remove(0)
+        Cert = parts.Remove(0)
+        CertSignature = parts.Remove(0)
+    })
+}
+
+// A release a computer can give to its neighbours.
+struct PeerRelease {
+    // Identifies it: the SHA-256 of its manifest.
+    ID String
+    // Holds its version.
+    Version String
+    // Holds the files that prove it.
+    Proof Proof
+    // Names its system image.
+    Path String
+    // Counts the bytes of a block.
+    BlockSize u64
+    // Lists the SHA-256 of every block.
+    Blocks texts.List
+
+    // Returns a copy.
+    fn Clone(self) PeerRelease {
+        PeerRelease {
+            ID = text.Copy(self.ID)
+            Version = text.Copy(self.Version)
+            Proof = copyProof(self.Proof)
+            Path = text.Copy(self.Path)
+            BlockSize = self.BlockSize
+            Blocks = self.Blocks.Copy()
+        }
+    }
+}
+
+// Reads what is needed to offer a system image to neighbours.
+fn PeerReleaseOf(proof Proof, path String) Result<PeerRelease, String> {
+    const manifest = ParseManifest(proof.Manifest, "")?
+    const plan = manifest.RootFSBlockPlan()?
+    const size = u64.From(plan.Size) else 0
+    .Ok(PeerRelease {
+        ID = HexSum(proof.Manifest)
+        Version = text.Copy(manifest.Version)
+        Proof = copyProof(proof)
+        Path = text.Copy(path)
+        BlockSize = size
+        Blocks = plan.Hashes.Copy()
+    })
+}
+
+// Checks what a neighbour says is a release: the chain up to the root key,
+// its expiry, and that it is newer than the installed one.
+fn VerifyPeerRelease(
+    proof Proof,
+    root bytes.Bytes,
+    installed String,
+    now i64
+) Result<Manifest, String> {
+    const key = VerifyCert(proof.Cert, proof.CertSignature, root, now)?
+    if !Verify(proof.Manifest, proof.Signature, key.Public) {
+        return .Err("peers: the neighbour's manifest signature is invalid")
+    }
+    const manifest = ParseManifest(proof.Manifest, "")?
+    if manifest.ExpiredAt(now) {
+        return .Err(
+            f"peers: the neighbour's manifest for ${manifest.Version} " +
+            "has expired"
+        )
+    }
+    if !Newer(manifest.Version, installed) {
+        return .Err(
+            "peers: the neighbour's release is not newer than the " +
+            "installed one"
+        )
+    }
+    discard manifest.RootFSBlockPlan()?
+    .Ok(manifest)
+}

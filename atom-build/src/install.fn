@@ -1,0 +1,125 @@
+package main
+
+import atomcore
+import gofiles
+import linux
+import std.text
+import texts
+
+const espType = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+const linuxType = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+
+// Describes the disk to genimage.
+fn diskLayout() String {
+    f"""
+image disk.img {
+    hdimage {
+        partition-table-type = "gpt"
+    }
+    partition esp {
+        partition-type-uuid = "${espType}"
+        image = "esp.img"
+        bootable = "true"
+    }
+    partition system {
+        partition-type-uuid = "${linuxType}"
+        image = "system.ext4"
+    }
+    partition var {
+        partition-type-uuid = "${linuxType}"
+        image = "var.img"
+    }
+}
+"""
+}
+
+fn installImage(target String) Result<void, String> {
+    const work = "out/genimage-tmp"
+    emptyDirectory(work)?
+    removeFile(target)?
+    writeText("out/genimage.cfg", diskLayout())?
+    runLine(
+        "genimage --config out/genimage.cfg --inputpath out " +
+        "--outputpath out --tmppath " + work
+    )?
+    if target != "out/disk.img" {
+        runLine("mv -f out/disk.img " + target)?
+    }
+    show("install", target)
+}
+
+// Describes the partitions to sfdisk; the last one takes what is left.
+fn partitionTable(esp u64, system u64) String {
+    const first = f"start=1MiB, size=${esp}MiB, type=${espType}, " +
+        "name=ESP, bootable\n"
+    const second = f"start=${esp + 1}MiB, size=${system}MiB, " +
+        f"type=${linuxType}, name=atom-system\n"
+    const third = f"start=${esp + system + 1}MiB, " +
+        f"type=${linuxType}, name=atom-var\n"
+    "label: gpt\n" + first + second + third
+}
+
+// Names a partition of a disk: nvme0n1p1, but sda1.
+fn partitionOf(disk String, number i32) String {
+    const last = texts.ByteAt(disk, text.ByteLen(disk) - 1)
+    if last >= 48 && last <= 57 return f"${disk}p${number}"
+    f"${disk}${number}"
+}
+
+fn fillDataPartition(partition String) Result<void, String> {
+    // Without the project quota flag: a kernel built without quotas refuses
+    // to mount a file system that has it.
+    runLine(
+        "mkfs.f2fs -f -l atom-var -O encrypt,extra_attr " + partition
+    )?
+    const place = gofiles.MakeTemporaryDirectory("out", "var")?
+    runLine(f"mount -t f2fs ${partition} ${place}")?
+    var failure = ""
+    match fillVar(place) {
+        Ok: {}
+        Err(reason): {
+            failure = reason + ""
+        }
+    }
+    runLine("umount " + place)?
+    runLine("rmdir " + place)?
+    if failure != "" return .Err(failure)
+    .Ok
+}
+
+fn installDisk(disk String) Result<void, String> {
+    const status = linux.Status(disk) else error {
+        return .Err(gofiles.PathFailure("stat", disk, error))
+    }
+    if !status.IsBlockDevice() return .Err(disk + " is not a block device")
+    if linux.EffectiveUser() != 0 {
+        return .Err("provisioning a real disk needs root")
+    }
+    const esp = mebibytes(sizeOfFile(espImage)?)
+    const system = mebibytes(sizeOfFile(systemImage)?)
+    atomcore.Say("[install] WARNING: this will ERASE " + disk)
+    const made = printedBy("sfdisk " + disk, partitionTable(esp, system))?
+    atomcore.Say(texts.TrimSpace(made))
+    match printedBy("partprobe " + disk, "") {
+        Ok(_): {}
+        // sfdisk already asked the kernel to read the table again.
+        Err(_): {}
+    }
+    const first = partitionOf(disk, 1)
+    const second = partitionOf(disk, 2)
+    const how = "bs=4M conv=fsync status=none"
+    runLine(f"dd if=${espImage} of=${first} ${how}")?
+    runLine(f"dd if=${systemImage} of=${second} ${how}")?
+    fillDataPartition(partitionOf(disk, 3))
+}
+
+fn install(words texts.List) Result<void, String> {
+    if words.Len() == 0 return .Err("name a disk, or --image")
+    demand(espImage, "run atom-build esp")?
+    demand(systemImage, "run atom-build system")?
+    demand(varImage, "run atom-build var")?
+    if words.At(0) == "--image" {
+        return installImage(argumentOr(words, 1, "out/disk.img"))
+    }
+    installDisk(words.At(0))
+}

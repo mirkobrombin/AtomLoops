@@ -15,7 +15,7 @@ the last:
 
 1. **Firmware verifies the bootloader.** UEFI Secure Boot validates the loader
    before it runs.
-2. **The loader selects a slot and verifies it.** The Zig UEFI loader picks the
+2. **The loader selects a slot and verifies it.** The UEFI loader picks the
    boot slot and checks the signature before chainloading the kernelcache. It will
    not hand control to an image it cannot verify.
 3. **The initramfs decides whether to switch.** The early-boot engine reads the

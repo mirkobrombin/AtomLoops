@@ -1,0 +1,345 @@
+package atomcore
+
+import crypto
+import std.array
+import std.bytes
+import std.text
+import testfeed
+import texts
+
+const testNow i64 = 1_790_000_000
+
+// A computer in a scratch directory, with its slots and its record.
+struct bench {
+    place String
+    machine Machine
+    wal String
+    dirs StageDirs
+
+    fn path(self, name String) String {
+        JoinPath(self.place, name)
+    }
+
+    fn rootfs(self, name String) String {
+        JoinPath(self.dirs.Rootfs, name)
+    }
+
+    fn esp(self, name String) String {
+        JoinPath(self.dirs.ESP, name)
+    }
+
+    // Boots a release, as its command line tells.
+    fn boot(self, version String, hash String) void {
+        put(
+            self.machine.CommandLine,
+            f"console=ttyS0 ATOM_ROOT_HASH=${hash} " +
+            f"ATOM_VERSION=${version} ro\n",
+            420
+        )
+    }
+
+    fn board(self, compatible String) void {
+        put(self.machine.DeviceTree, compatible, 420)
+    }
+
+    fn record(self) Deployment {
+        loaded(self.wal)
+    }
+
+    fn state(self) BootState {
+        const state = ReadBootState(self.esp("boot-state")) else reason {
+            panic(reason)
+        }
+        state
+    }
+
+    fn arm(self, target String, trial bool, attempts i64) void {
+        const state = BootState {
+            Target = text.Copy(target)
+            Trial = trial
+            Attempts = attempts
+        }
+        WriteBootState(self.esp("boot-state"), state) else reason {
+            panic(reason)
+        }
+    }
+
+    // Runs what the daemon does after a boot without failing checks.
+    fn confirm(self) Result<String, String> {
+        self.confirmWith(NoCounter { Unused = false })
+    }
+
+    fn confirmWith(self, store CounterStore) Result<String, String> {
+        const checks = self.path("health")
+        makeAll(checks)
+        BootSuccess(
+            self.machine,
+            self.wal,
+            checks,
+            store,
+            self.dirs,
+            testNow
+        )
+    }
+
+    fn confirmTimes(self, count i32) void {
+        for index in 0..count {
+            const said = self.confirm() else reason {
+                panic(reason)
+            }
+            discard said
+        }
+    }
+
+    fn errand(self, from feed) Errand {
+        NewErrand(
+            self.machine,
+            self.wal,
+            self.dirs,
+            from.address(),
+            from.root.Public,
+            testNow
+        )
+    }
+
+    fn stage(self, from feed) Result<String, String> {
+        var stager = quickStager(self.machine)
+        var watch = Unwatched { Idle = true }
+        stager.Stage(self.errand(from), &watch)
+    }
+
+    // Puts the four images of the first release in the active slots.
+    fn install(self) void {
+        for path in self.activePaths() {
+            put(path, "v1 " + lastName(path), 420)
+        }
+    }
+
+    fn activePaths(self) array.Array<String> {
+        var out = array.New<String>()
+        out.Push(self.rootfs("rootfs-active.erofs"))
+        out.Push(self.rootfs("rootfs-active.hash"))
+        out.Push(self.esp("kernelcache-active.efi"))
+        out.Push(self.esp("kernelcache-active.efi.sig"))
+        out
+    }
+}
+
+fn lastName(path String) String {
+    const parts = texts.Split(path, 47)
+    text.Copy(parts.At(parts.Len() - 1))
+}
+
+fn emptyBench() bench {
+    const place = scratchDirectory()
+    const machine = Machine {
+        Arch = "x86_64"
+        DeviceTree = JoinPath(place, "compatible")
+        CommandLine = JoinPath(place, "cmdline")
+        LiveIdentity = JoinPath(place, "live/identity")
+        BootIdentity = JoinPath(place, "boot-identity")
+        OptIn = JoinPath(place, "atom/firmware-optin")
+        KernelHooks = JoinPath(place, "kernel.d")
+        Sysfs = JoinPath(place, "sys")
+        KernelRelease = JoinPath(place, "osrelease")
+        TPM = JoinPath(place, "no-tpm")
+        HealthTimeout = 5_000
+        FreeBytes = -1
+    }
+    put(machine.KernelRelease, "7.3.5\n", 420)
+    bench {
+        machine
+        wal = JoinPath(place, "wal/deployment.json")
+        dirs = StageDirs {
+            Rootfs = JoinPath(place, "rootfs")
+            ESP = JoinPath(place, "EFI/atom")
+            Firmware = JoinPath(place, "firmware")
+        }
+        place
+    }
+}
+
+// Makes a computer that runs a release and has its record.
+fn benchRunning(version String) bench {
+    const out = emptyBench()
+    makeAll(out.dirs.Rootfs)
+    makeAll(out.dirs.ESP)
+    makeAll(ParentOf(out.wal))
+    saved(NewDeployment("dev-1", version, testNow), out.wal)
+    out
+}
+
+// Makes one with all its images too.
+fn installedBench() bench {
+    const out = benchRunning("v1")
+    out.install()
+    out
+}
+
+fn quickStager(machine Machine) Stager {
+    var stager = NewStager(machine)
+    stager.Fetcher.FirstPause = 1
+    stager.Fetcher.LongestPause = 2
+    stager
+}
+
+fn contentAt(path String) String {
+    const content = ReadText(path) else {
+        return "<none>"
+    }
+    content
+}
+
+fn hashOfWords(content String) String {
+    HexSum(bytes.FromText(content))
+}
+
+fn saidOf(result Result<String, String>) String {
+    match result {
+        Ok(said): said + ""
+        Err(reason): panic(reason)
+    }
+}
+
+// Returns why something was refused; it stops the test when it was not.
+fn refusalOf(result Result<String, String>) String {
+    match result {
+        Ok(said): panic("not refused: " + said)
+        Err(reason): reason + ""
+    }
+}
+
+// A server with a signed release, and the keys that sign it.
+struct feed {
+    server own testfeed.Server
+    signer own crypto.Ed25519Key
+    root own crypto.Ed25519Key
+    release Manifest
+
+    fn address(self) String {
+        self.server.URL + "/manifest.json"
+    }
+
+    fn at(self, name String) String {
+        self.server.URL + "/" + name
+    }
+
+    // Serves the manifest as it is now, signed.
+    fn publish(self) void {
+        const written = self.release.Encode() else reason {
+            panic(reason)
+        }
+        self.server.Put("manifest.json", written)
+        const signature = signedBy(self.signer, written)
+        self.server.PutBytes("manifest.json.sig", signature)
+        const cert = certFor(self.signer, "2099-01-01T00:00:00Z")
+        self.server.Put("signing-cert.json", cert)
+        const vouched = signedBy(self.root, cert)
+        self.server.PutBytes("signing-cert.json.sig", vouched)
+    }
+
+    // Serves the manifest with a signature that does not fit it.
+    fn spoilSignature(self) void {
+        const other = signedBy(self.signer, "something else")
+        self.server.PutBytes("manifest.json.sig", other)
+    }
+
+    // Adds the image of a loader, signed unless words are given for it.
+    fn offerLoader(
+        &self,
+        version i64,
+        image bytes.Bytes,
+        signature bytes.Bytes
+    ) void {
+        self.server.PutBytes("loader", image)
+        self.server.PutBytes("loader-sig", signature)
+        self.release.LoaderVersion = version
+        self.release.LoaderURL = self.at("loader")
+        self.release.LoaderHash = HexSum(image)
+        self.release.LoaderSigURL = self.at("loader-sig")
+        self.release.LoaderSigHash = HexSum(signature)
+    }
+
+    fn offerRecovery(
+        &self,
+        version i64,
+        image String,
+        signature bytes.Bytes
+    ) void {
+        self.server.Put("recovery", image)
+        self.server.PutBytes("recovery-sig", signature)
+        self.release.RecoveryVersion = version
+        self.release.RecoveryURL = self.at("recovery")
+        self.release.RecoveryHash = hashOfWords(image)
+        self.release.RecoverySigURL = self.at("recovery-sig")
+        self.release.RecoverySigHash = HexSum(signature)
+    }
+
+    // Serves a firmware bundle and describes it.
+    fn bundle(self, name String) FirmwareBundleSpec {
+        const image = "signed firmware add-on image v5 contents"
+        const tree = "dm-verity hash tree for firmware v5"
+        self.server.Put("firmware", image)
+        self.server.Put("firmware-hashtree", tree)
+        var spec = NewFirmwareBundle(name)
+        spec.URL = self.at("firmware")
+        spec.Hash = hashOfWords(image)
+        spec.VerityHash = "abcdef0123456789"
+        spec.HashTreeURL = self.at("firmware-hashtree")
+        spec.HashTreeHash = hashOfWords(tree)
+        spec.Version = 5
+        spec
+    }
+
+    fn family(self, name String) KernelFamily {
+        const image = name + " kernelcache"
+        const signature = name + " signature"
+        self.server.Put(name, image)
+        self.server.Put(name + ".sig", signature)
+        KernelFamily {
+            Name = text.Copy(name)
+            URL = self.at(name)
+            Hash = hashOfWords(image)
+            SigURL = self.at(name + ".sig")
+            SigHash = hashOfWords(signature)
+            KernelRelease = ""
+        }
+    }
+}
+
+// Serves release v2, which may be changed before `publish`.
+fn openFeed() own feed {
+    const server = testfeed.Start(temporaryParent())
+    const rootfs = "EROFS rootfs image v2"
+    const tree = "dm-verity hash tree for rootfs v2"
+    const kernel = "UKI kernelcache v2"
+    const signature = "ed25519 signature over kernelcache v2"
+    server.Put("rootfs", rootfs)
+    server.Put("rootfs-hashtree", tree)
+    server.Put("kernelcache", kernel)
+    server.Put("kernelcache-sig", signature)
+    var release = NewManifest()
+    release.Version = "v2"
+    release.MinVersion = "v1"
+    release.RootFSURL = server.URL + "/rootfs"
+    release.RootFSHash = hashOfWords(rootfs)
+    release.RootFSVerityHash = "verity-v2"
+    release.RootFSHashTreeURL = server.URL + "/rootfs-hashtree"
+    release.RootFSHashTreeHash = hashOfWords(tree)
+    release.KernelcacheURL = server.URL + "/kernelcache"
+    release.KernelcacheHash = hashOfWords(kernel)
+    release.KernelcacheSigURL = server.URL + "/kernelcache-sig"
+    release.KernelcacheSigHash = hashOfWords(signature)
+    own feed {
+        signer = keyFrom("signer")
+        root = keyFrom("root")
+        server
+        release
+    }
+}
+
+fn openedFeed() own feed {
+    const out = openFeed()
+    out.publish()
+    out
+}

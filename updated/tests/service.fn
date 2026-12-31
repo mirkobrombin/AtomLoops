@@ -1,0 +1,436 @@
+package main
+
+import atomcore
+import foundation.worker
+import linux
+import std.text
+import testfeed
+
+const nowhere = "http://127.0.0.1:1"
+
+test "an offer is downloaded without anyone asking" {
+    const feed = openFeed()
+    var chosen = placedFor(feed)
+    chosen.downloadOff = chosen.stageLock + ".off"
+    const it = started(chosen)
+    expect(it.waitFor("ready").latest == "v2")
+    expect(atomcore.Present(chosen.dirs.Rootfs + "/rootfs-next.erofs"))
+}
+
+test "nothing is downloaded alone when that is turned off" {
+    const feed = openFeed()
+    var chosen = placedFor(feed)
+    chosen.downloadOff = chosen.stageLock + ".off"
+    put(chosen.downloadOff, "1\n")
+    const it = started(chosen)
+    discard it.waitFor("available")
+    it.stays("available")
+    expect(feed.images() == 0)
+}
+
+test "nothing is downloaded alone on a network that costs" {
+    const feed = openFeed()
+    var chosen = placedFor(feed)
+    chosen.downloadOff = chosen.stageLock + ".off"
+    chosen.sharing.metered = chosen.stageLock + ".metered"
+    put(chosen.sharing.metered, "")
+    const it = started(chosen)
+    discard it.waitFor("available")
+    it.stays("available")
+    expect(feed.images() == 0)
+    erase(chosen.sharing.metered)
+    discard it.get("/check")
+    discard it.waitFor("ready")
+}
+
+test "a cancelled release is not downloaded alone again" {
+    const feed = openFeed()
+    feed.stall()
+    var chosen = placedFor(feed)
+    chosen.downloadOff = chosen.stageLock + ".off"
+    const it = started(chosen)
+    discard it.waitFor("downloading")
+    feed.awaitImage()
+    const stopped = it.post("/download/cancel")
+    expect(stopped.status == 200)
+    expect(stopped.state().state == "available")
+    discard it.get("/check")
+    it.stays("available")
+}
+
+test "downloading alone can be turned off and on" {
+    const feed = openFeed()
+    var chosen = placed(nowhere, feed.root)
+    chosen.downloadOff = chosen.stageLock + ".off"
+    const file = chosen.stageLock + ".channel"
+    const list = "none=" + nowhere + ",real=" + feed.server.URL
+    chosen.channels = channelsFrom(list, file)
+    put(file, "none\n")
+    const it = started(chosen)
+    expect(it.get("/download/auto").says("\"auto\":true"))
+    const off = it.post("/download/auto?enable=0")
+    expect(off.status == 200)
+    expect(off.says("\"auto\":false"))
+    expect(atomcore.Present(chosen.downloadOff))
+    discard it.post("/channel?name=real")
+    discard it.waitFor("available")
+    it.stays("available")
+    expect(feed.images() == 0)
+    const on = it.post("/download/auto?enable=1")
+    expect(on.says("\"auto\":true"))
+    discard it.waitFor("ready")
+}
+
+test "another channel brings another feed" {
+    const feed = openFeed()
+    var chosen = placed(nowhere, feed.root)
+    const file = chosen.stageLock + ".channel"
+    const list = f"stable=${nowhere},canary=${feed.server.URL}"
+    chosen.channels = channelsFrom(list, file)
+    put(file, "stable\n")
+    const it = started(chosen)
+    const first = it.get("/channel")
+    expect(first.status == 200)
+    expect(first.says("\"channel\":\"stable\""))
+    expect(first.says("[\"stable\",\"canary\"]"))
+    const moved = it.post("/channel?name=canary")
+    expect(moved.status == 200)
+    expect(moved.says("\"channel\":\"canary\""))
+    const found = it.get("/status").state()
+    expect(found.state == "available")
+    expect(found.latest == "v2")
+    const unknown = it.post("/channel?name=nightly")
+    expect(unknown.status == 409)
+    expect(unknown.says("\"channel\":\"canary\""))
+    expect(unknown.says("\"error\":"))
+    expect(it.post("/channel?name=stable").status == 200)
+    expect(it.get("/status").state().state == "error")
+    const wrong = ask(chosen.socket, "DELETE", "/channel")
+    expect(wrong.status == 405)
+}
+
+test "another channel ends the download that runs" {
+    const old = openFeed()
+    old.stall()
+    var chosen = placed(old.server.URL, old.root)
+    const file = chosen.stageLock + ".channel"
+    const list = f"stable=${old.server.URL},gone=${nowhere}"
+    chosen.channels = channelsFrom(list, file)
+    put(file, "stable\n")
+    const it = started(chosen)
+    const offer = it.waitFor("available")
+    const token = "/download?token=" + offer.consentToken
+    expect(it.post(token).status == 200)
+    old.awaitImage()
+    const begun = atomcore.Clock()
+    expect(it.post("/channel?name=gone").status == 200)
+    expect(atomcore.Clock() - begun < 700)
+    expect(it.get("/status").state().state == "error")
+}
+
+test "a device follows the channel its release came from" {
+    const stable = openFeed()
+    stable.publish("v326", "26", "26A100")
+    var chosen = placedFor(stable)
+    const file = chosen.stageLock + ".channel"
+    const list = f"stable=${stable.server.URL},canary=${nowhere}"
+    chosen.channels = channelsFrom(list, file)
+    chosen.current = "v326"
+    expect(adopted(chosen) == "stable")
+    erase(file)
+    chosen.current = "v300"
+    expect(adopted(chosen) == "stable")
+    // Nobody can tell while the other feed does not answer.
+    erase(file)
+    chosen.current = "v343"
+    expect(adopted(chosen) == "failed")
+    expect(!atomcore.Present(file))
+    chosen.channels = channelsFrom("stable=" + stable.server.URL, file)
+    chosen.current = "v400"
+    expect(adopted(chosen) == "")
+    expect(!atomcore.Present(file))
+    // A choice is never replaced, and nothing is asked for it.
+    chosen.channels = channelsFrom(f"stable=${nowhere}", file)
+    done(chosen.channels.choose("stable"))
+    chosen.current = "v343"
+    expect(adopted(chosen) == "")
+    expect(chosen.channels.current() == "stable")
+}
+
+fn adopted(chosen settings) String {
+    match adoptChannel(chosen) {
+        Ok(name): name + ""
+        Err(_): "failed"
+    }
+}
+
+test "the optional firmware is served" {
+    const empty = testfeed.Start(temporaryParent())
+    var chosen = placed(empty.URL, rootKeyDigits)
+    var record = newRecord(chosen.record)
+    var extra = record.Firmware.Named("extra")
+    extra.CurrentVersion = 2
+    record.Firmware.Put($extra)
+    done(atomcore.SaveDeployment(record, chosen.record))
+    put(chosen.dirs.Firmware + "/extra/x", "")
+    done(atomcore.SetOptIn(chosen.machine.OptIn, "extra", true))
+    const it = started(chosen)
+    expect(it.post("/firmware/optional").status == 405)
+    expect(it.get("/firmware/optional/enable?name=extra").status == 405)
+    const list = it.get("/firmware/optional")
+    expect(list.status == 502)
+    expect(list.says("\"bundles\":[]"))
+    expect(list.says("\"error\":"))
+    const other = it.post("/firmware/optional/enable?name=other")
+    expect(other.status == 409)
+    expect(other.says("\"error\":"))
+    const optIn = text.Copy(chosen.machine.OptIn)
+    expect(!atomcore.OptedIn(optIn).Contains("other"))
+    expect(it.post("/firmware/optional/disable?name=../x").status == 409)
+    const gone = it.post("/firmware/optional/disable?name=extra")
+    expect(gone.status == 200)
+    expect(gone.says("\"message\":"))
+    expect(!atomcore.OptedIn(optIn).Contains("extra"))
+    const left = atomcore.LoadDeployment(chosen.record) else reason {
+        panic(reason)
+    }
+    expect(!left.Firmware.Has("extra"))
+    expect(atomcore.Missing(chosen.dirs.Firmware + "/extra"))
+}
+
+test "the boot loader is served" {
+    const feed = openFeed()
+    const chosen = placedFor(feed)
+    const it = started(chosen)
+    const first = it.get("/loader")
+    expect(first.status == 200)
+    expect(first.says("\"installed\":1"))
+    expect(first.says("\"auto\":false"))
+    expect(it.post("/loader").status == 405)
+    const on = it.post("/loader/auto?enable=1")
+    expect(on.status == 200)
+    expect(on.says("\"auto\":true"))
+    expect(it.post("/loader/auto?enable=0").says("\"auto\":false"))
+    const none = it.post("/loader/update")
+    expect(none.status == 409)
+    expect(none.says("\"error\":"))
+    expect(atomcore.Missing(chosen.dirs.ESP + "/kernelcache-next.efi"))
+}
+
+test "a look at the feed downloads nothing" {
+    const feed = openFeed()
+    const chosen = placedFor(feed)
+    const found = pollOnce(chosen)
+    expect(found.state == "available")
+    expect(found.productName == "Example OS Horizon")
+    expect(found.productVersion == "26")
+    expect(found.productBuild == "26A010")
+    expect(text.ByteLen(found.manifestHash) == 64)
+    expect(atomcore.Missing(chosen.dirs.Rootfs + "/rootfs-next.erofs"))
+    expect(feed.images() == 0)
+}
+
+fn certificates(feed signedFeed) i32 {
+    feed.server.Count("signing-cert.json")
+}
+
+test "the first look is repeated while the network is not there" {
+    const feed = openFeed()
+    // A look asks twice, so this is a network that is away for long.
+    feed.server.Rule("signing-cert.json", "status 503 6")
+    const it = started(placedFor(feed))
+    expect(it.waitFor("available").productVersion == "26")
+    expect(certificates(feed) == 7)
+    expect(feed.images() == 0)
+}
+
+test "the first look is repeated behind an installed release" {
+    const feed = openFeed()
+    feed.server.Rule("signing-cert.json", "status 503 2")
+    const chosen = placedFor(feed)
+    var ready = newStatus("ready")
+    ready.current = "v1"
+    ready.latest = "v2"
+    done(writeStatus(chosen.state, ready))
+    const it = started(chosen)
+    for _ in 0..300 {
+        if certificates(feed) >= 3 break
+        linux.Pause(10)
+    }
+    expect(certificates(feed) >= 3)
+    expect(it.get("/status").state().state == "ready")
+    expect(feed.images() == 0)
+}
+
+test "a wrong signature is not asked for again" {
+    const feed = openFeed()
+    feed.server.Put("manifest.json.sig", "invalid signature")
+    const it = started(placedFor(feed))
+    const found = it.waitFor("error")
+    expect(text.Contains(found.error, "manifest signature invalid"))
+    linux.Pause(200)
+    expect(certificates(feed) == 1)
+    expect(feed.images() == 0)
+}
+
+test "only an accepted offer is downloaded" {
+    const feed = openFeed()
+    const chosen = placedFor(feed)
+    const it = started(chosen)
+    const offer = it.waitFor("available")
+    expect(offer.productName == "Example OS Horizon")
+    expect(offer.productBuild == "26A010")
+    expect(text.ByteLen(offer.consentToken) == 64)
+    expect(it.get("/check").status == 200)
+    for path in ["/status", "/check"] {
+        const wrong = it.post(path)
+        expect(wrong.status == 405)
+        expect(wrong.allow == "GET")
+    }
+    for path in ["/download", "/reboot"] {
+        const wrong = it.get(path)
+        expect(wrong.status == 405)
+        expect(wrong.allow == "POST")
+    }
+    expect(it.post("/download").status == 409)
+    const token = "token=" + offer.consentToken
+    expect(it.post("/download?junk=%ZZ&" + token).status == 409)
+    expect(it.post("/reboot").status == 409)
+    expect(feed.images() == 0)
+    const begun = it.post("/download?" + token)
+    expect(begun.status == 200)
+    const ready = it.waitFor("ready")
+    expect(ready.percent == 100)
+    expect(ready.productVersion == "26")
+    expect(ready.productBuild == "26A010")
+    expect(feed.images() == 4)
+    expect(it.get("/check").state().state == "ready")
+    expect(feed.images() == 4)
+    expect(atomcore.Present(chosen.dirs.Rootfs + "/rootfs-next.erofs"))
+    expect(atomcore.Present(chosen.dirs.Rootfs + "/rootfs-next.hash"))
+    expect(atomcore.Present(chosen.dirs.ESP + "/kernelcache-next.efi"))
+    expect(atomcore.Present(chosen.dirs.ESP + "/kernelcache-next.efi.sig"))
+}
+
+test "a cancelled download leaves the offer" {
+    const feed = openFeed()
+    feed.stall()
+    const it = started(placedFor(feed))
+    const offer = it.waitFor("available")
+    expect(it.post("/download/cancel").status == 409)
+    var token = text.Copy(offer.consentToken)
+    for _ in 0..2 {
+        feed.server.Forget()
+        expect(it.post("/download?token=" + token).status == 200)
+        feed.awaitImage()
+        const begun = atomcore.Clock()
+        const stopped = it.post("/download/cancel")
+        expect(atomcore.Clock() - begun < 500)
+        expect(stopped.status == 200)
+        const found = stopped.state()
+        expect(found.state == "available")
+        expect(found.latest == "v2")
+        expect(found.consentToken != "")
+        token = text.Copy(found.consentToken)
+    }
+    const rootfs = it.chosen.dirs.Rootfs + "/rootfs-next.erofs"
+    expect(atomcore.Missing(rootfs))
+}
+
+test "a release that changed needs a new yes" {
+    const feed = openFeed()
+    const chosen = placedFor(feed)
+    const it = started(chosen)
+    const offer = it.waitFor("available")
+    feed.publish("v3", "26.1", "26A011")
+    done(writeStatus(chosen.state, pollOnce(chosen)))
+    discard it.post("/download?token=" + offer.consentToken)
+    const failed = it.waitFor("error")
+    const words = "manifest changed since update check"
+    expect(text.Contains(failed.error, words))
+    expect(feed.images() == 0)
+    const again = it.get("/check").state()
+    expect(again.state == "available")
+    expect(again.latest == "v3")
+    expect(again.productVersion == "26.1")
+    discard it.post("/download?token=" + again.consentToken)
+    const ready = it.waitFor("ready")
+    expect(ready.latest == "v3")
+    expect(ready.productBuild == "26A011")
+}
+
+test "the history is served" {
+    const chosen = placed(nowhere, rootKeyDigits)
+    done(recordRunning(chosen.history, "v225", "26A056", testMoment))
+    const it = started(chosen)
+    const found = it.get("/history")
+    expect(found.status == 200)
+    expect(found.says("\"entries\":[{"))
+    expect(found.says("\"v225\""))
+}
+
+test "the switch of the sharing is served" {
+    var chosen = placed(nowhere, rootKeyDigits)
+    chosen.sharing.kind = chosen.stageLock + ".kind"
+    put(chosen.sharing.kind, "work")
+    const it = started(chosen)
+    const all = "\"enabled\":true,\"network\":true,\"upload\":true"
+    expect(it.get("/neighbours").says(all))
+    const none = "\"enabled\":false,\"network\":false,\"upload\":false"
+    expect(it.post("/neighbours?enable=0").says(none))
+    expect(it.post("/neighbours?enable=1").says(all))
+}
+
+test "a newer release takes the place of an installed one" {
+    const feed = openFeed()
+    const chosen = placedFor(feed)
+    const listener = listenAt(chosen.socket) else reason {
+        panic(reason)
+    }
+    const made = newUpdater(chosen, listener) else reason {
+        panic(reason)
+    }
+    var it = made
+    var ready = newStatus("ready")
+    ready.latest = "v2"
+    done(writeStatus(chosen.state, ready))
+    var idle = newStatus("idle")
+    idle.latest = "v2"
+    expect(keptBy(&it, idle).state == "ready")
+    const newer = keptBy(&it, offered("v3"))
+    expect(newer.state == "available")
+    expect(newer.latest == "v3")
+    const kept = readStatus(chosen.state) else {
+        panic("no status")
+    }
+    expect(kept.state == "available")
+}
+
+fn keptBy(&it updater, found updateStatus) updateStatus {
+    const kept = it.publish(found) else reason {
+        panic(reason)
+    }
+    kept
+}
+
+test "an unanswered question ends with the change" {
+    const chosen = placed(nowhere, rootKeyDigits)
+    const it = started(chosen)
+    const first = it.waitFor("error")
+    expect(first.tag != "")
+    const begun = atomcore.Clock()
+    expect(it.get("/status?wait=0000").state().tag != "")
+    expect(atomcore.Clock() - begun < 1000)
+    const pool = worker.NewPool(1)
+    const state = text.Copy(chosen.state)
+    pool.Start(spawn offerLater($state))
+    const found = it.get("/status?wait=" + first.tag).state()
+    expect(found.state == "available")
+    expect(found.tag != first.tag)
+    expect(atomcore.Clock() - begun >= 250)
+}
+
+task offerLater($state String) void {
+    linux.Pause(300)
+    done(writeStatus(state, offered("v2")))
+}

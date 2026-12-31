@@ -1,0 +1,10 @@
+format foundation.package/v1
+name bootloader
+version 4.0.0
+language 2
+fcs strict
+target freestanding
+source src
+dependency loader ^4.0.0 path ..
+native_library c
+native_name bootloader

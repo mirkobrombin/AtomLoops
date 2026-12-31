@@ -1,0 +1,94 @@
+package atomcore
+
+import gofiles
+import linux
+import std.text
+import texts
+
+// Bounds a single hook, in milliseconds.
+fn HookTimeout() u64 {
+    120000
+}
+
+fn runnable(path String) bool {
+    const status = linux.Status(path) else {
+        return false
+    }
+    status.IsRegular() && status.IsExecutable()
+}
+
+fn hookNames(directory String) Result<texts.List, String> {
+    const found = gofiles.ReadNames(directory)
+    match found {
+        Some(names): {
+            var out = texts.NewList()
+            const sorted = names.Sorted()
+            var index = 0
+            while index < sorted.Len() {
+                if runnable(JoinPath(directory, sorted.At(index))) {
+                    out.Append(text.Copy(sorted.At(index)))
+                }
+                index += 1
+            }
+            .Ok(out)
+        }
+        None: {
+            if Missing(directory) return .Ok(texts.NewList())
+            .Err("open " + directory + ": cannot be read")
+        }
+    }
+}
+
+// Returns the last bytes of what a hook printed.
+fn lastOutput(output String) String {
+    const size = text.ByteLen(output)
+    if size <= 400 return text.Copy(output)
+    texts.Slice(output, size - 400, size)
+}
+
+fn endWords(end linux.ToolEnd) String {
+    if end.TimedOut return "signal: killed"
+    end.Text()
+}
+
+// Runs every executable of a directory in name order, with the phase as
+// its only argument and the entries of `environment` added to the
+// environment, and stops at the first failure. A missing directory runs
+// nothing. `kind` names the hooks in the error.
+fn RunHooks(
+    kind String,
+    directory String,
+    phase String,
+    environment texts.List,
+    limit u64
+) Result<void, String> {
+    const names = hookNames(directory) else reason {
+        return .Err(reason)
+    }
+    var variables = linux.Environment()
+    var entry = 0
+    while entry < environment.Len() {
+        variables = variables + environment.At(entry) + "\0"
+        entry += 1
+    }
+    var index = 0
+    while index < names.Len() {
+        const path = JoinPath(directory, names.At(index))
+        var tool = linux.NewTool(path, path + "\0" + phase + "\0")
+        tool.Environment = text.Copy(variables)
+        tool.Timeout = limit
+        tool.Directory = "/"
+        const name = kind + " hook " + names.At(index) + " " + phase + ": "
+        index += 1
+        const end = linux.RunTool(tool) else error {
+            return .Err(
+                name + "fork/exec " + path + ": " +
+                linux.ErrorText(linux.ErrorNumber(error)) + ": "
+            )
+        }
+        if !end.Succeeded() {
+            return .Err(name + endWords(end) + ": " + lastOutput(end.Output))
+        }
+    }
+    .Ok
+}

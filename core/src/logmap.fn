@@ -1,0 +1,286 @@
+package atomcore
+
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.format
+import std.text
+import sysfiles
+import texts
+
+// A run of the ring on its partition, in bytes from the start of the
+// partition.
+struct LogExtent {
+    // Tells where it begins.
+    Offset u64
+    // Counts its bytes.
+    Length u64
+}
+
+// Tells the boot loader where the ring is without a file system: the
+// partition that holds it, and the runs of its file there.
+struct LogMap {
+    // Identifies the ring.
+    Ring String
+    // Identifies the partition in the GPT.
+    Partition String
+    // Counts the blocks of the ring.
+    Blocks u64
+    // Lists the runs, in the order of the file.
+    Extents array.Array<LogExtent>
+
+    // Returns the text the boot loader reads from the ESP.
+    fn Encode(self) String {
+        var out = f"version=1\nring=${self.Ring}\n" +
+            f"partuuid=${self.Partition}\nblocks=${self.Blocks}\n"
+        for run in self.Extents {
+            out += f"extent=${run.Offset},${run.Length}\n"
+        }
+        out
+    }
+
+    fn whole(self) bool {
+        var total u64 = 0
+        for run in self.Extents {
+            total += run.Length
+        }
+        const named = self.Ring != "" && self.Ring != text.Repeat("0", 32) &&
+            self.Partition != ""
+        named && self.Blocks >= 2 && total == self.Blocks * LogBlockSize
+    }
+
+    fn take(&self, key String, value String) Result<void, String> {
+        match key {
+            "ring": {
+                const id = texts.FromHex(value) else {
+                    return .Err("sealedlog: bad ring id " + texts.Quoted(value))
+                }
+                if LengthOf(id) != 16 {
+                    return .Err("sealedlog: bad ring id " + texts.Quoted(value))
+                }
+                self.Ring = texts.Hex(id)
+            }
+            "partuuid": {
+                self.Partition = text.Copy(value)
+            }
+            "blocks": {
+                const count = texts.ParseUnsigned(value, 10, 63) else 0
+                self.Blocks = count
+            }
+            "extent": {
+                const halves = texts.Cut(value, ",")
+                const run = extentOf(halves.Before, halves.After) else {
+                    return .Err("sealedlog: bad extent " + texts.Quoted(value))
+                }
+                self.Extents.Push(run)
+            }
+            _: {}
+        }
+        .Ok
+    }
+}
+
+fn extentOf(offset String, length String) Option<LogExtent> {
+    const Offset = texts.ParseUnsigned(offset, 10, 64) else {
+        return .None
+    }
+    const Length = texts.ParseUnsigned(length, 10, 64) else {
+        return .None
+    }
+    .Some(LogExtent { Offset Length })
+}
+
+// Reads the text of a map.
+fn ParseLogMap(content String) Result<LogMap, String> {
+    var out = LogMap {
+        Ring = ""
+        Partition = ""
+        Blocks = 0
+        Extents = array.New<LogExtent>()
+    }
+    const lines = texts.Split(content, 10)
+    for index in 0..lines.Len() {
+        const halves = texts.Cut(texts.TrimSpace(lines.At(index)), "=")
+        if !halves.Found continue
+        out.take(halves.Before, halves.After)?
+    }
+    if !out.whole() return .Err("sealedlog: incomplete ring map")
+    .Ok(out)
+}
+
+const f2fsMagic u64 = 4_076_150_800
+
+// Asks f2fs never to move the blocks of a file, so the runs the boot
+// loader writes to stay those of the file. Other file systems that move
+// data have no such call, and nothing is asked of them.
+fn pinFile(path String, descriptor i32) Result<void, String> {
+    const magic = linux.FilesystemMagic(path) else error {
+        return .Err(gofiles.PathFailure("statfs", path, error))
+    }
+    if magic != f2fsMagic return .Ok
+    const memory = memoryOf(4)
+    var answer isize = 0
+    // SAFETY: the memory holds the four bytes the request reads.
+    unsafe {
+        *memory.address = 1
+        *(memory.address + 1) = 0
+        *(memory.address + 2) = 0
+        *(memory.address + 3) = 0
+        answer = syscall(
+            "ioctl",
+            descriptor,
+            1_074_066_701,
+            memory.address
+        )
+    }
+    if answer < 0 return .Err(linux.ErrorText(kernelError(answer)))
+    .Ok
+}
+
+// Pins an empty file and reserves its blocks: f2fs refuses to write into
+// the holes of a pinned file.
+fn pinAndAllocate(
+    path String,
+    descriptor i32,
+    size u64
+) Result<void, String> {
+    pinFile(path, descriptor)?
+    var answer isize = 0
+    // SAFETY: no pointer is passed.
+    unsafe {
+        answer = syscall("fallocate", descriptor, 0, 0, size)
+    }
+    if answer >= 0 return .Ok
+    const number = kernelError(answer)
+    if number == 95 return .Ok
+    .Err(linux.ErrorText(number))
+}
+
+const mapHeader u64 = 32
+
+const mapEntry u64 = 56
+
+const mostRuns u64 = 64
+
+// Marks a run the boot loader could not write raw: of unknown place, not
+// yet on the disk, encoded, encrypted, unaligned, inline, in a tail or
+// never written.
+const badRun u64 = 3_982
+
+// Returns the runs of a file on its partition.
+fn logExtents(
+    path String,
+    size u64
+) Result<array.Array<LogExtent>, String> {
+    const file = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    var ask = newLogWords()
+    ask.word(0, 8)
+    ask.word(size, 8)
+    ask.word(1, 4)
+    ask.word(0, 4)
+    ask.word(mostRuns, 4)
+    ask.word(0, 4)
+    const answer = file.Control(
+        3_223_348_747,
+        ask.done(),
+        mapHeader + mostRuns * mapEntry
+    ) else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    runsIn(answer, size)
+}
+
+fn runsIn(
+    answer bytes.Bytes,
+    size u64
+) Result<array.Array<LogExtent>, String> {
+    var out = array.New<LogExtent>()
+    var covered u64 = 0
+    const count = littleAt(answer, 20, 4)
+    for index in 0..count {
+        const at = mapHeader + index * mapEntry
+        const logical = littleAt(answer, at, 8)
+        const flags = littleAt(answer, at + 40, 4)
+        if (flags & badRun) != 0 {
+            const shown = format.U64Base(flags, 16)
+            return .Err(
+                f"sealedlog: extent at ${logical} has flags 0x${shown}, " +
+                "not raw writable"
+            )
+        }
+        if logical != covered {
+            return .Err(f"sealedlog: hole at ${covered}")
+        }
+        const length = lesser(littleAt(answer, at + 16, 8), size - logical)
+        out.Push(LogExtent {
+            Offset = littleAt(answer, at + 8, 8)
+            Length = length
+        })
+        covered += length
+        if flags % 2 == 1 || covered >= size break
+    }
+    if covered < size {
+        return .Err(f"sealedlog: only ${covered} of ${size} bytes mapped")
+    }
+    .Ok(out)
+}
+
+// Finds the identity in the GPT of the partition that holds a file.
+fn partitionOf(path String) Result<String, String> {
+    const file = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const device = linux.DescriptorDevice(file.Descriptor()) else error {
+        return .Err(gofiles.PathFailure("stat", path, error))
+    }
+    const major = device / 256 % 4096
+    const minor = device % 256 + device / 1_048_576 * 256
+    const link = f"/sys/dev/block/${major}:${minor}"
+    const target = linux.ReadLink(link) else error {
+        return .Err(gofiles.PathFailure("lstat", link, error))
+    }
+    const place = JoinPath("/sys/dev/block", target)
+    const lines = texts.Lines(TextOrNothing(JoinPath(place, "uevent")))
+    for index in 0..lines.Len() {
+        const halves = texts.Cut(lines.At(index), "=")
+        if halves.Before == "PARTUUID" && halves.After != "" {
+            return .Ok(texts.Lower(halves.After))
+        }
+    }
+    partitionNamed(sysfiles.Base(place))
+}
+
+fn partitionNamed(name String) Result<String, String> {
+    const directory = "/dev/disk/by-partuuid"
+    const names = gofiles.ReadNames(directory) else texts.NewList()
+    for index in 0..names.Len() {
+        const id = text.Copy(names.At(index))
+        const target = linux.ReadLink(JoinPath(directory, id)) else {
+            continue
+        }
+        if sysfiles.Base(target) == name return .Ok(texts.Lower(id))
+    }
+    .Err("sealedlog: no partition UUID for " + name)
+}
+
+// Pins the file of a ring and tells where it is on the disk.
+fn MapLogFile(path String) Result<LogMap, String> {
+    const ring = OpenLogRing(path)?
+    match pinFile(path, ring.file.descriptor) {
+        Ok: {}
+        // The runs still tell the truth, until the file system moves them.
+        Err(_): {}
+    }
+    const size = ring.Blocks * LogBlockSize
+    const Extents = logExtents(path, size)?
+    const Partition = partitionOf(path)?
+    .Ok(LogMap {
+        Ring = text.Copy(ring.ID)
+        Partition
+        Blocks = ring.Blocks
+        Extents
+    })
+}

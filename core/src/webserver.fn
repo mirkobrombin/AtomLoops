@@ -1,0 +1,494 @@
+package atomcore
+
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+const maxWebHead u64 = 65_536
+
+// One question of a client.
+struct WebRequest {
+    // Names the client until it is answered.
+    ID u64
+    // Holds the method, such as `GET`.
+    Method String
+    // Holds the path, without its parameters.
+    Path String
+    // Holds the parameters, as they came.
+    Query String
+
+    // Returns the first value of a parameter, or nothing.
+    fn Value(self, name String) String {
+        const found = parametersIn(self.Query)
+        for one in found.all {
+            if one.name == name return text.Copy(one.value)
+        }
+        ""
+    }
+
+    // Returns the value of the only parameter a question may have, or
+    // nothing when it has others, repeats it or is malformed.
+    fn OnlyValue(self, name String) String {
+        const found = parametersIn(self.Query)
+        if found.broken || found.all.Len() != 1 return ""
+        if found.all[0].name != name return ""
+        text.Copy(found.all[0].value)
+    }
+}
+
+struct webParameter {
+    name String
+    value String
+}
+
+struct webParameters {
+    all array.Array<webParameter>
+    broken bool
+}
+
+fn parametersIn(query String) webParameters {
+    var out = webParameters {
+        all = array.New<webParameter>()
+        broken = false
+    }
+    const parts = texts.Split(query, 38)
+    for index in 0..parts.Len() {
+        const part = text.Copy(parts.At(index))
+        if part == "" continue
+        if text.Contains(part, ";") {
+            out.broken = true
+            continue
+        }
+        const halves = texts.Cut(part, "=")
+        const name = webDecoded(halves.Before, true)
+        const value = webDecoded(halves.After, true)
+        if name.IsNone() || value.IsNone() {
+            out.broken = true
+            continue
+        }
+        out.all.Push(webParameter {
+            name = textOr(name)
+            value = textOr(value)
+        })
+    }
+    out
+}
+
+fn textOr(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+}
+
+// Turns `%20` and, in parameters, `+` back into what they stand for.
+fn webDecoded(value String, plus bool) Option<String> {
+    if !text.Contains(value, "%") && !text.Contains(value, "+") {
+        return .Some(text.Copy(value))
+    }
+    var out = newLogWords()
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const byte = texts.ByteAt(value, index)
+        index += 1
+        if byte == 43 && plus {
+            out.byte(32)
+            continue
+        }
+        if byte != 37 {
+            out.byte(byte)
+            continue
+        }
+        if index + 2 > size return .None
+        const digits = texts.Slice(value, index, index + 2)
+        const code = texts.ParseUnsigned(digits, 16, 8) else {
+            return .None
+        }
+        out.byte(code)
+        index += 2
+    }
+    .Some(texts.Lossy(out.done()))
+}
+
+// What a client gets.
+struct WebReply {
+    // Holds the status, such as 200.
+    Status i32
+    // Names the kind of the content.
+    Type String
+    // Lists the methods that are allowed, after a wrong one.
+    Allow String
+    // Holds the content.
+    Body String
+}
+
+// Answers with JSON.
+fn JSONReply(status i32, body String) WebReply {
+    WebReply {
+        Status = status
+        Type = "application/json"
+        Allow = ""
+        Body = body + "\n"
+    }
+}
+
+// Answers with a plain error, as a web server does.
+fn ErrorReply(status i32, body String) WebReply {
+    WebReply {
+        Status = status
+        Type = "text/plain; charset=utf-8"
+        Allow = ""
+        Body = body + "\n"
+    }
+}
+
+// Answers a method a path does not have.
+fn WrongMethod(allowed String) WebReply {
+    var reply = ErrorReply(405, "{\"error\":\"method not allowed\"}")
+    reply.Allow = text.Copy(allowed)
+    reply
+}
+
+fn statusWords(status i32) String {
+    match status {
+        200: "OK"
+        202: "Accepted"
+        400: "Bad Request"
+        404: "Not Found"
+        405: "Method Not Allowed"
+        409: "Conflict"
+        431: "Request Header Fields Too Large"
+        502: "Bad Gateway"
+        503: "Service Unavailable"
+        _: "Internal Server Error"
+    }
+}
+
+methods WebReply {
+    fn encode(self) String {
+        var out = f"HTTP/1.1 ${self.Status} ${statusWords(self.Status)}\r\n"
+        if self.Allow != "" {
+            out += f"Allow: ${self.Allow}\r\n"
+        }
+        if self.Type != "" {
+            out += f"Content-Type: ${self.Type}\r\n"
+        }
+        if text.StartsWith(self.Type, "text/plain") {
+            out += "X-Content-Type-Options: nosniff\r\n"
+        }
+        out + f"Content-Length: ${text.ByteLen(self.Body)}\r\n" +
+            "Connection: close\r\n\r\n" + self.Body
+    }
+}
+
+struct webClient {
+    id u64
+    descriptor i32
+    input String
+    output own nativeMemory
+    filled usize
+    sent usize
+    asked bool
+    ended bool
+    deadline i64
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    // Sends what the socket takes. Returns true once it is all sent or the
+    // client is gone.
+    fn push(&self) bool {
+        while self.sent < self.filled {
+            const place = self.output.at(self.sent)
+            const left = self.filled - self.sent
+            var answer isize = 0
+            // SAFETY: the kernel reads the bytes left in the memory.
+            unsafe {
+                answer = syscall("write", self.descriptor, place, left)
+            }
+            if answer < 0 {
+                const code = kernelError(answer)
+                if code == 4 continue
+                return code != 11
+            }
+            const put = usize.From(answer) else 0
+            self.sent += put
+        }
+        true
+    }
+}
+
+const webListener u64 = 1
+
+const firstWebClient u64 = 16
+
+// A small HTTP server that never waits. `Step` does what is ready, `Next`
+// gives the questions one by one, and each is answered with `Answer`
+// whenever the answer is there.
+struct WebServer {
+    poller own linux.Poller
+    listener i32
+    clients array.Array<own webClient>
+    waiting array.Array<WebRequest>
+    last u64
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.listener)
+    }
+
+    // Returns the descriptor that is ready when `Step` has work.
+    fn Descriptor(self) i32 {
+        self.poller.Descriptor()
+    }
+
+    // Tells whether a client still waits for its answer.
+    fn Waits(self, id u64) bool {
+        const place = self.placeOf(id) else {
+            return false
+        }
+        !self.clients[place].ended
+    }
+
+    // Returns the oldest question nobody took yet.
+    fn Next(&self) Option<WebRequest> {
+        if self.waiting.Len() == 0 return .None
+        .Some(self.waiting.Remove(0))
+    }
+
+    // Answers a question. A client that went away gets nothing.
+    fn Answer(&self, id u64, reply WebReply) void {
+        const place = self.placeOf(id) else {
+            return
+        }
+        const memory = nativeText(reply.encode())
+        self.clients[place].filled = memory.size - 1
+        self.clients[place].output = memory
+        self.clients[place].sent = 0
+        self.clients[place].deadline = milliseconds() + 30_000
+        self.flush(place)
+    }
+
+    // Sends every answer that is ready, at most for some milliseconds.
+    fn Drain(&self, limit i64) void {
+        const until = milliseconds() + limit
+        while milliseconds() < until {
+            var busy = false
+            for client in self.clients {
+                if client.filled > 0 {
+                    busy = true
+                }
+            }
+            if !busy return
+            self.wait(20)
+        }
+    }
+
+    fn wait(&self, limit i64) void {
+        const ready = self.poller.Wait(limit) else {
+            return
+        }
+        if !ready.TimedOut {
+            self.handle(ready.Token, ready.Writable)
+        }
+    }
+
+    // Does everything that is ready.
+    fn Step(&self) void {
+        // A crowd of events must not keep the program from its other work.
+        for _ in 0..64 {
+            const ready = self.poller.Wait(0) else {
+                break
+            }
+            if ready.TimedOut break
+            self.handle(ready.Token, ready.Writable)
+        }
+        self.expire()
+    }
+
+    // Returns how many milliseconds `Step` can wait for, or -1.
+    fn Pause(self) i64 {
+        var least i64 = -1
+        const now = milliseconds()
+        for client in self.clients {
+            if client.asked && client.filled == 0 continue
+            const left = client.deadline - now
+            const wait = left if left > 0 else 0
+            if least < 0 || wait < least {
+                least = wait
+            }
+        }
+        least
+    }
+
+    fn placeOf(self, id u64) Option<usize> {
+        for index in 0..self.clients.Len() {
+            if self.clients[index].id == id return .Some(index)
+        }
+        .None
+    }
+
+    fn handle(&self, token u64, writable bool) void {
+        if token == webListener {
+            self.accept()
+            return
+        }
+        const place = self.placeOf(token) else {
+            return
+        }
+        if writable {
+            self.flush(place)
+            return
+        }
+        self.hear(place)
+    }
+
+    fn accept(&self) void {
+        const taken = linux.Accept(self.listener) else {
+            return
+        }
+        const descriptor = taken.Descriptor
+        nonblocking(descriptor)
+        self.last += 1
+        const id = firstWebClient + self.last
+        self.clients.Push(own webClient {
+            id
+            descriptor
+            input = ""
+            output = memoryOf(1)
+            filled = 0
+            sent = 0
+            asked = false
+            ended = false
+            deadline = milliseconds() + 30_000
+        })
+        watched(self.poller, descriptor, id) else {
+            self.close(self.clients.Len() - 1)
+            return
+        }
+    }
+
+    fn close(&self, place usize) void {
+        const descriptor = self.clients[place].descriptor
+        self.unwatch(descriptor)
+        discard self.clients.Remove(place)
+    }
+
+    fn unwatch(self, descriptor i32) void {
+        match self.poller.Forget(descriptor) {
+            Ok: {}
+            // Closing the descriptor ends the watch as well.
+            Err(_): {}
+        }
+    }
+
+    fn hear(&self, place usize) void {
+        const descriptor = self.clients[place].descriptor
+        const came = linux.ReadSome(descriptor, 16_384) else error {
+            if !linux.NothingYet(error) {
+                self.close(place)
+            }
+            return
+        }
+        if LengthOf(came) == 0 {
+            if !self.clients[place].asked {
+                self.close(place)
+                return
+            }
+            // It may have closed only its half.
+            self.clients[place].ended = true
+            if self.clients[place].filled == 0 {
+                self.unwatch(descriptor)
+            }
+            return
+        }
+        if self.clients[place].asked return
+        self.clients[place].input += texts.Lossy(came)
+        self.read(place)
+    }
+
+    fn read(&self, place usize) void {
+        const input = text.Copy(self.clients[place].input)
+        if !text.Contains(input, "\r\n\r\n") {
+            if text.ByteLen(input) > maxWebHead {
+                self.refuse(place, 431)
+            }
+            return
+        }
+        const line = texts.Fields(texts.Cut(input, "\r\n").Before)
+        if line.Len() != 3 || !text.StartsWith(line.At(2), "HTTP/1.") {
+            self.refuse(place, 400)
+            return
+        }
+        const target = texts.Cut(line.At(1), "?")
+        const path = webDecoded(target.Before, false) else {
+            self.refuse(place, 400)
+            return
+        }
+        self.clients[place].asked = true
+        self.clients[place].input = ""
+        self.waiting.Push(WebRequest {
+            ID = self.clients[place].id
+            Method = text.Copy(line.At(0))
+            Path = path
+            Query = text.Copy(target.After)
+        })
+    }
+
+    fn refuse(&self, place usize, status i32) void {
+        self.clients[place].asked = true
+        const id = self.clients[place].id
+        self.Answer(id, ErrorReply(status, statusWords(status)))
+    }
+
+    fn flush(&self, place usize) void {
+        if self.clients[place].push() {
+            self.close(place)
+            return
+        }
+        const descriptor = self.clients[place].descriptor
+        const token = self.clients[place].id
+        self.poller.WatchWritable(descriptor, token, true) else {
+            self.close(place)
+            return
+        }
+    }
+
+    fn expire(&self) void {
+        const now = milliseconds()
+        var index = self.clients.Len()
+        while index > 0 {
+            index -= 1
+            const thinking = self.clients[index].asked &&
+                self.clients[index].filled == 0
+            if thinking {
+                if self.clients[index].ended {
+                    self.close(index)
+                }
+                continue
+            }
+            if now > self.clients[index].deadline {
+                self.close(index)
+            }
+        }
+    }
+}
+
+// Serves the clients of a socket that already listens.
+fn NewWebServer(listener i32) Result<own WebServer, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    nonblocking(listener)
+    watched(poller, listener, webListener)?
+    .Ok(own WebServer {
+        poller
+        listener
+        clients = array.New<own webClient>()
+        waiting = array.New<WebRequest>()
+        last = 0
+    })
+}

@@ -1,0 +1,158 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+
+// Names the loader file the firmware starts on an architecture.
+fn LoaderFileName(arch String) String {
+    if arch == "aarch64" return "BOOTAA64.EFI"
+    "BOOTX64.EFI"
+}
+
+// Returns where the firmware looks for the loader, beside the slots.
+fn LoaderBootPath(dirs StageDirs) String {
+    parentOf(dirs.ESP) + "/BOOT/" + LoaderFileName(machineArch())
+}
+
+fn loaderMarker() String {
+    "ATOM-LOADER-VERSION="
+}
+
+fn byteOf(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else {
+        return 256
+    }
+    value
+}
+
+// Finds a text in bytes and returns where it starts.
+fn findBytes(data bytes.Bytes, wanted String) Option<u64> {
+    const size = data.Len() else {
+        return .None
+    }
+    const length = text.ByteLen(wanted)
+    if length == 0 || size < length return .None
+    const first = ByteAt(wanted, 0)
+    var index u64 = 0
+    while index + length <= size {
+        if byteOf(data, index) == first {
+            var matched u64 = 1
+            while matched < length &&
+                byteOf(data, index + matched) == ByteAt(wanted, matched) {
+                matched += 1
+            }
+            if matched == length return .Some(index)
+        }
+        index += 1
+    }
+    .None
+}
+
+// Reads the version a loader image declares with its marker, which ends at
+// a semicolon. An image without a readable marker counts as version one.
+fn LoaderVersionOf(image bytes.Bytes) i64 {
+    const found = findBytes(image, loaderMarker())
+    match found {
+        None: 1
+        Some(position): {
+            const start = position + text.ByteLen(loaderMarker())
+            var digits = ""
+            var index u64 = 0
+            while index <= 16 {
+                const code = byteOf(image, start + index)
+                if code == 59 {
+                    if index == 0 return 1
+                    const version = parse.I64(digits) else {
+                        return 1
+                    }
+                    if version < 1 return 1
+                    return version
+                }
+                if code < 48 || code > 57 return 1
+                digits += Slice("0123456789", code - 48, code - 47)
+                index += 1
+            }
+            1
+        }
+    }
+}
+
+// Returns the version of the loader the firmware starts, or zero when there
+// is none.
+fn InstalledLoaderVersion(dirs StageDirs) i64 {
+    const image = fs.ReadBytesSync(LoaderBootPath(dirs), 67108864) else {
+        return 0
+    }
+    LoaderVersionOf(image)
+}
+
+// Puts a loader image where the firmware starts it, keeping the one it
+// replaces beside the slots.
+fn installLoaderImage(dirs StageDirs, image String) Result<void, String> {
+    const boot = LoaderBootPath(dirs)
+    if PathExists(boot) {
+        copyFileSync(boot, dirs.ESP + "/loader-prev.efi") else reason {
+            return .Err("loader: keep previous: " + reason)
+        }
+    }
+    fs.CreateDirectory(parentOf(boot)) else {
+        return .Err("mkdir " + parentOf(boot) + ": input/output error")
+    }
+    copyFileSync(image, boot) else reason {
+        return .Err("loader: install: " + reason)
+    }
+    linux.Sync()
+    .Ok
+}
+
+// Installs the loader a recovery image carries, after checking it against
+// the signing certificate kept on the ESP and that certificate against the
+// root key.
+fn RepairLoader(
+    dirs StageDirs,
+    image bytes.Bytes,
+    signature bytes.Bytes,
+    rootKey bytes.Bytes,
+    now u64
+) Result<String, String> {
+    if dirs.ESP == "" return .Err("loader: no ESP configured")
+    const certPath = dirs.ESP + "/signing-cert.json"
+    const certificate = fs.ReadBytesSync(certPath, 1048576) else {
+        return .Err(
+            "loader: signing cert: open " + certPath +
+            ": no such file or directory"
+        )
+    }
+    const certSignature = fs.ReadBytesSync(certPath + ".sig", 4096) else {
+        return .Err(
+            "loader: signing cert signature: open " + certPath +
+            ".sig: no such file or directory"
+        )
+    }
+    const signing = VerifyCert(
+        certificate,
+        certSignature,
+        rootKey,
+        now
+    ) else reason {
+        return .Err("loader: " + reason)
+    }
+    if !VerifySigned(signing.Key, image, signature) {
+        return .Err("loader: signature invalid, refusing")
+    }
+    const staged = dirs.ESP + "/.loader-repair"
+    removeQuietly(staged)
+    linux.WriteWhole(staged, image) else {
+        return .Err("write " + staged + ": input/output error")
+    }
+    const installed = installLoaderImage(dirs, staged)
+    removeQuietly(staged)
+    installed else reason {
+        return .Err(reason)
+    }
+    .Ok("loader: version " + format.I64(LoaderVersionOf(image)) + " installed")
+}

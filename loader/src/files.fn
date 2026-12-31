@@ -1,0 +1,180 @@
+package loader
+
+const directory String = "\\EFI\\atom\\"
+
+fn noFile() *file {
+    // SAFETY: the null address is only carried, never read.
+    unsafe {
+        return null<*file>()
+    }
+}
+
+// Opens a file of the loader's directory. The name comes in two parts, such
+// as an image and the ending of its signature.
+fn opened(root *file, name String, ending String, mode u64) *file {
+    var path [128]u16 = [0; 128]
+    const start = widen(&path, 0, directory)
+    const middle = widen(&path, start, name)
+    discard widen(&path, middle, ending)
+    var found = noFile()
+    // SAFETY: the path ends with a zero and lives through the call.
+    unsafe {
+        const open = (*root).open
+        const place = addressOf(path[0])
+        const target = pointerCast<**void>(addressOf(found))
+        if !success(open(root, target, place, mode, 0)) {
+            return null<*file>()
+        }
+    }
+    found
+}
+
+fn close(handle *file) void {
+    // SAFETY: the file is open and is not used after this call.
+    unsafe {
+        const finish = (*handle).close
+        discard finish(handle)
+    }
+}
+
+// Reads into memory until it is full or the file ends, and returns how much
+// was read, or nothing after an error.
+fn readInto(handle *file, target region) Option<usize> {
+    var total usize = 0
+    while total < target.size {
+        const rest = after(target, total)
+        var count = rest.size
+        // SAFETY: count is the room left at this place.
+        unsafe {
+            const read = (*handle).read
+            if !success(read(handle, addressOf(count), rest.base)) {
+                return .None
+            }
+        }
+        if count == 0 return .Some(total)
+        total += count
+    }
+    .Some(total)
+}
+
+fn fileSize(handle *file) Option<usize> {
+    var size u64 = 0
+    // SAFETY: the file is open and the firmware writes one number.
+    unsafe {
+        const move = (*handle).setPosition
+        const tell = (*handle).getPosition
+        if !success(move(handle, 0xFFFFFFFFFFFFFFFF)) return .None
+        if !success(tell(handle, addressOf(size))) return .None
+        if !success(move(handle, 0)) return .None
+    }
+    .Some(sizeFrom(size))
+}
+
+fn nothingLoaded() loaded {
+    loaded { data = emptyRegion() pages = 0 }
+}
+
+// Reads a whole file. Memory without pages means that there is none.
+fn readFile(m machine, root *file, name String, ending String) loaded {
+    const handle = opened(root, name, ending, 1)
+    if isNull(handle) return nothingLoaded()
+    const memory = readOpen(m, handle)
+    close(handle)
+    memory
+}
+
+fn readOpen(m machine, handle *file) loaded {
+    const size = fileSize(handle) else {
+        return nothingLoaded()
+    }
+    const memory = takePages(m, size)
+    if memory.pages == 0 return memory
+    const count = readInto(handle, memory.data) else {
+        release(m, memory)
+        return nothingLoaded()
+    }
+    loaded { data = part(memory.data, 0, count) pages = memory.pages }
+}
+
+fn exists(root *file, name String, ending String) bool {
+    const handle = opened(root, name, ending, 1)
+    if isNull(handle) return false
+    close(handle)
+    true
+}
+
+// Writes from the start of an open file and brings it to the disk.
+fn writeOpen(handle *file, content region) void {
+    var count = content.size
+    // SAFETY: the file is open and the firmware reads count bytes.
+    unsafe {
+        const move = (*handle).setPosition
+        const write = (*handle).write
+        const flush = (*handle).flush
+        discard move(handle, 0)
+        discard write(handle, addressOf(count), content.base)
+        discard flush(handle)
+    }
+}
+
+// Writes a file, which is created when missing.
+fn writeFile(root *file, name String, content region) void {
+    const handle = opened(root, name, "", 0x8000000000000003)
+    if isNull(handle) return
+    writeOpen(handle, content)
+    close(handle)
+}
+
+fn removeFile(root *file, name String) void {
+    const handle = opened(root, name, "", 3)
+    if isNull(handle) return
+    // SAFETY: deleting also closes the file.
+    unsafe {
+        const erase = (*handle).delete
+        discard erase(handle)
+    }
+}
+
+// Opens the volume a handle offers.
+fn volumeOf(m machine, handle *void) *file {
+    const system = offered(m, handle, fileSystemKind())
+    if isNull(system) return noFile()
+    var root = noFile()
+    // SAFETY: the interface is live and the firmware writes one address.
+    unsafe {
+        const source = pointerCast<*fileSystem>(system)
+        const open = (*source).openVolume
+        const target = pointerCast<**void>(addressOf(root))
+        if !success(open(source, target)) return null<*file>()
+    }
+    root
+}
+
+fn deviceOf(m machine) *void {
+    const image = offered(m, m.image, loadedImageKind())
+    if isNull(image) return noHandle()
+    var device = noHandle()
+    // SAFETY: the interface describes this running image.
+    unsafe {
+        device = (*pointerCast<*loadedImage>(image)).device
+    }
+    device
+}
+
+// Opens the partition the loader came from. A loader started by another one
+// comes from memory, and looks for the partition with the boot state.
+fn openRoot(m machine) *file {
+    const device = deviceOf(m)
+    if !isNull(device) return volumeOf(m, device)
+    const list = handlesOf(m, fileSystemKind())
+    var index usize = 0
+    while index < list.count {
+        const volume = volumeOf(m, handleAt(list, index))
+        if !isNull(volume) {
+            if exists(volume, "boot-state", "") return volume
+            close(volume)
+        }
+        index += 1
+    }
+    noFile()
+}

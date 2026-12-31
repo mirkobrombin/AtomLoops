@@ -1,0 +1,350 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+const lockedSlot u64 = 1_152_921_504_606_846_976
+
+const onePriority u64 = 281_474_976_710_656
+
+fn blankOf(size u64) own bytes.Bytes {
+    var out = wordsUpTo(size)
+    const piece = zeros(4096)
+    var left = size
+    while left > 0 {
+        if left >= 4096 {
+            out.put(piece)
+            left -= 4096
+            continue
+        }
+        out.put(zeros(left))
+        left = 0
+    }
+    out.done()
+}
+
+// Lists four partitions, two of them the boot slots of a phone.
+fn slotEntries(first u64, second u64) own bytes.Bytes {
+    var out = blankOf(16_384)
+    const names = wordsOf("xbl_a|boot_a|boot_b|userdata")
+    var place u64 = 0
+    for index in 0..names.Len() {
+        const name = names.At(index)
+        const start = place * 128
+        out = withWord(out, start, 1, 1)
+        out = withWord(out, start + 32, 8, place * 10 + 100)
+        out = withWord(out, start + 40, 8, place * 10 + 109)
+        const size = text.ByteLen(name)
+        for unit in 0..size {
+            const letter = texts.ByteAt(name, unit)
+            out = withWord(out, start + 56 + unit * 2, 2, letter)
+        }
+        place += 1
+    }
+    withWord(withWord(out, 176, 8, first), 304, 8, second)
+}
+
+fn slotHeader(
+    entries bytes.Bytes,
+    itself u64,
+    other u64,
+    table u64
+) own bytes.Bytes {
+    var out = withWord(blankOf(512), 0, 8, 6_075_990_659_671_082_565)
+    out = withWord(out, 8, 4, 65_536)
+    out = withWord(out, 12, 4, 92)
+    out = withWord(out, 24, 8, itself)
+    out = withWord(out, 32, 8, other)
+    out = withWord(out, 72, 8, table)
+    out = withWord(out, 80, 4, 128)
+    out = withWord(out, 84, 4, 128)
+    out = withWord(out, 88, 4, checksumOf(entries))
+    const checked = out.Slice(0, 92) else {
+        panic("no header")
+    }
+    withWord(out, 16, 4, checksumOf(checked))
+}
+
+// Makes a disk of 1 MiB with the boot attributes given.
+fn phoneDisk(path String, first u64, second u64) void {
+    const entries = slotEntries(first, second)
+    var out = wordsUpTo(1_048_576)
+    out.put(blankOf(512))
+    out.put(slotHeader(entries, 1, 2047, 2))
+    out.put(entries)
+    out.put(blankOf(1_014_272))
+    out.put(entries)
+    out.put(slotHeader(entries, 2047, 1, 2015))
+    putBytes(path, out.done())
+}
+
+fn diskIn(first u64, second u64) String {
+    const path = JoinPath(scratchDirectory(), "disk")
+    phoneDisk(path, first, second)
+    path
+}
+
+// Returns the attributes of a partition in one of the two tables.
+fn attributesOf(path String, name String, place u64) u64 {
+    const table = readTable(path, 512, place) else reason {
+        panic(reason)
+    }
+    const index = table.find(name) else {
+        panic("no such partition")
+    }
+    table.attributes(index)
+}
+
+fn changedBy(result Result<bool, String>) String {
+    match result {
+        Ok(changed): if changed { "changed" } else { "left alone" }
+        Err(reason): reason + ""
+    }
+}
+
+fn sumOf(path String) String {
+    HexSum(readWhole(path))
+}
+
+fn readWhole(path String) own bytes.Bytes {
+    const data = ReadFile(path) else reason {
+        panic(reason)
+    }
+    data
+}
+
+test "the active slot is marked in both tables" {
+    const kept = lockedSlot + 3 * onePriority
+    const path = diskIn(
+        kept + slotActive + slotUnbootable,
+        lockedSlot + onePriority
+    )
+    expect(changedBy(MarkSuccessful(path, 512)) == "changed")
+    const want = kept | slotActive | slotSuccessful | slotRetries
+    expect(attributesOf(path, "boot_a", 1) == want)
+    expect(attributesOf(path, "boot_a", 2047) == want)
+    expect(attributesOf(path, "boot_b", 1) == lockedSlot + onePriority)
+    expect(changedBy(MarkSuccessful(path, 512)) == "left alone")
+}
+
+test "a disk without an active slot is not written" {
+    const path = diskIn(0, 0)
+    const before = sumOf(path)
+    expect(changedBy(MarkSuccessful(path, 512)) == "no boot slot is active")
+    expect(sumOf(path) == before)
+}
+
+test "a damaged partition table is not written" {
+    const path = diskIn(slotActive, 0)
+    putBytes(path, withWord(readWhole(path), 1072, 1, 1))
+    expect(
+        changedBy(MarkSuccessful(path, 512)) ==
+        "GPT entry table checksum mismatch"
+    )
+}
+
+test "the disk with the slots is found and marked" {
+    const it = emptyBench()
+    it.board("qcom,sm8250")
+    const system = it.path("block")
+    const devices = it.path("dev")
+    makeAll(devices)
+    put(system + "/loop0/loop0p1/uevent", "A=1\nPARTNAME=boot_a\n", 420)
+    put(system + "/sda/sda2/uevent", "A=1\nPARTNAME=userdata\n", 420)
+    put(system + "/sde/sde1/uevent", "A=1\nPARTNAME=boot_a\n", 420)
+    put(system + "/sde/queue/logical_block_size", "512\n", 420)
+    phoneDisk(devices + "/sde", 0, slotActive)
+    const said = MarkBootedSlot(it.machine, system, devices)
+    expect(saidOf(said) == "marked the active boot slot on sde successful")
+    expect(saidOf(MarkBootedSlot(it.machine, system, devices)) == "")
+    it.board("raspberrypi,4-model-b")
+    expect(saidOf(MarkBootedSlot(it.machine, "/none", devices)) == "")
+}
+
+// Makes the devinfo partition of a Pixel, with the flags of its slots.
+fn pixelData(path String, minor u64, first u64, second u64) void {
+    var out = newWords()
+    for index in 0..8192 {
+        const byte = u64.From(index) else 0
+        out.u8(byte * 7 % 256)
+    }
+    var data = withWord(out.done(), 0, 4, 1_230_390_596)
+    data = withWord(withWord(data, 4, 2, 3), 6, 2, minor)
+    data = withWord(data, 48, 4, 3 + first * 256)
+    data = withWord(data, 52, 4, 3 + second * 256)
+    putBytes(path, data)
+}
+
+test "only the flag of the booted slot changes" {
+    const path = JoinPath(scratchDirectory(), "sdd5")
+    pixelData(path, 15, 4, 0)
+    const before = readWhole(path)
+    expect(changedBy(MarkDevinfoSuccessful(path, 0)) == "changed")
+    expect(sumOf(path) == HexSum(withWord(before, 49, 1, 6)))
+    expect(changedBy(MarkDevinfoSuccessful(path, 0)) == "left alone")
+}
+
+test "an unknown devinfo layout is not written" {
+    const path = JoinPath(scratchDirectory(), "sdd5")
+    pixelData(path, 14, 4, 0)
+    const before = sumOf(path)
+    expect(
+        changedBy(MarkDevinfoSuccessful(path, 0)) ==
+        "devinfo layout 3.14 is not the verified 3.15"
+    )
+    expect(sumOf(path) == before)
+}
+
+test "the devinfo partition and the booted slot are found" {
+    const root = scratchDirectory()
+    const system = root + "/sys"
+    const devices = root + "/dev"
+    put(system + "/sda/sda1/uevent", "MAJOR=8\nPARTNAME=userdata\n", 420)
+    put(system + "/sdd/sdd5/uevent", "MAJOR=8\nPARTNAME=devinfo\n", 420)
+    put(devices + "/sdd", "", 384)
+    pixelData(devices + "/sdd5", 15, 0, 4)
+    const config = root + "/bootconfig"
+    put(
+        config,
+        "androidboot.hardware = \"cheetah\"\n" +
+        "androidboot.slot_suffix = \"_b\"\n",
+        420
+    )
+    const said = markDevinfoSlot(system, devices, config)
+    expect(saidOf(said) == "marked boot slot b successful in sdd5")
+    const data = readWhole(devices + "/sdd5")
+    expect(wordAt(data, 53, 1) == 6)
+    expect(wordAt(data, 49, 1) == 0)
+    put(config, "androidboot.hardware = \"cheetah\"\n", 420)
+    expect(
+        refusalOf(markDevinfoSlot(system, devices, config)) ==
+        "the bootloader passed no androidboot.slot_suffix"
+    )
+}
+
+const mountLines = """
+    1 0 0:1 / / rw - rootfs rootfs rw
+    22 1 253:0 / / ro,relatime shared:1 - erofs /dev/mapper/vroot ro
+    23 22 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw
+    24 22 0:20 / /proc rw - proc proc rw
+    25 22 259:3 / /var rw,relatime shared:3 - f2fs /dev/nvme0n1p3 rw
+    26 22 0:30 / /etc rw - overlay overlay rw,lowerdir=/e,workdir=/v/etc-work
+    27 26 259:3 /r /etc/resolv.conf rw - f2fs /dev/nvme0n1p3 rw
+    28 22 259:3 /home /home rw - f2fs /dev/nvme0n1p3 rw
+    29 25 0:40 / /var/lib/with\\040space rw - tmpfs tmpfs rw
+    """
+
+fn pointsUnder(table mountTable, parent i64) String {
+    var out = ""
+    for entry in table.children(parent) {
+        out += entry.point + " "
+    }
+    out
+}
+
+test "the mounts of the root are told apart" {
+    const path = JoinPath(scratchDirectory(), "mountinfo")
+    put(path, mountLines, 420)
+    const table = readMounts(path) else reason {
+        panic(reason)
+    }
+    const root = table.top("/", 0 - 1) else {
+        panic("no root")
+    }
+    expect(root.id == 22)
+    expect(root.kind == "erofs")
+    expect(root.shared)
+    expect(root.device == "253:0")
+    expect(pointsUnder(table, 22) == "/dev /proc /var /etc /home ")
+    const etc = table.top("/etc", 22) else {
+        panic("no /etc")
+    }
+    expect(etc.option("workdir") == "/v/etc-work")
+    expect(pointsUnder(table, etc.id) == "/etc/resolv.conf ")
+    expect(table.top("/var/lib/with space", 25).IsSome())
+    expect(table.top("/var/lib/with space", 22).IsNone())
+}
+
+test "the command that extends the TPM has the bytes it needs" {
+    var digest = newWords()
+    for index in 0..32 {
+        const byte = u64.From(index) else 0
+        digest.u8(byte)
+    }
+    const data = digest.done()
+    const head = "80020000004100000182" + "0000000f0000000940000009" +
+        "0000000000" + "00000001000b"
+    expect(
+        texts.Hex(extendCommand(15, data)) == head + texts.Hex(data)
+    )
+}
+
+fn offerTo(version String) LiveOffer {
+    LiveOffer {
+        Eligible = true
+        Class = "reload"
+        From = "v1"
+        To = text.Copy(version)
+        Reason = ""
+    }
+}
+
+test "the measure of a live update tells the roots apart" {
+    const first = HexSum(LiveMeasurement(offerTo("v2"), "h1", "h2"))
+    expect(first != HexSum(LiveMeasurement(offerTo("v2"), "h1", "h3")))
+    expect(first != HexSum(LiveMeasurement(offerTo("v3"), "h1", "h2")))
+}
+
+fn repairBench() bench {
+    const it = emptyBench()
+    var record = NewDeployment("dev-1", "v1", testNow)
+    record.Deploy("v2")
+    expect(!record.DecrementBootAttempt())
+    expect(!record.RecordGoodBoot(true, testNow))
+    makeAll(ParentOf(it.wal))
+    saved(record, it.wal)
+    it
+}
+
+fn repairAnswer(it bench, method String, path String) WebReply {
+    const api = RecoveryAPI {
+        WAL = text.Copy(it.wal)
+        History = it.path("history.jsonl")
+        Dirs = it.dirs.Clone()
+    }
+    api.Answer(WebRequest {
+        ID = 1
+        Method = text.Copy(method)
+        Path = text.Copy(path)
+        Query = ""
+    })
+}
+
+test "the repair service tells the state and goes back" {
+    const it = repairBench()
+    const told = repairAnswer(it, "GET", "/status")
+    expect(told.Status == 200)
+    expect(text.Contains(told.Body, "\"current\":\"v2\""))
+    expect(text.Contains(told.Body, "\"last_known_good\":\"v1\""))
+    expect(repairAnswer(it, "GET", "/rollback").Status == 404)
+    expect(it.record().RootFS.Current == "v2")
+    expect(repairAnswer(it, "POST", "/rollback").Status == 200)
+    expect(it.record().RootFS.Current == "v1")
+    expect(!it.record().HasPending())
+}
+
+test "the repair service tells the history" {
+    const it = repairBench()
+    expect(texts.TrimSpace(repairAnswer(it, "GET", "/history").Body) == "[]")
+    AppendEvent(it.path("history.jsonl"), "stage", "v2", 100) else reason {
+        panic(reason)
+    }
+    const told = repairAnswer(it, "GET", "/history")
+    expect(text.Contains(told.Body, "\"action\":\"stage\""))
+}
+
+test "a directory reaches the disk" {
+    expect(failureOf(SyncDirectory(scratchDirectory())) == "")
+    expect(failureOf(SyncDirectory("/none")) != "")
+}

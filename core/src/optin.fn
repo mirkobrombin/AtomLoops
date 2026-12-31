@@ -1,0 +1,228 @@
+package atomcore
+
+import gofiles
+import gojson
+import std.array
+import std.text
+import texts
+
+// Lists the optional bundles the user asked for.
+fn OptedIn(path String) texts.List {
+    var out = texts.NewList()
+    const lines = texts.Lines(TextOrNothing(path))
+    for index in 0..lines.Len() {
+        const name = texts.TrimSpace(lines.At(index))
+        if name != "" && !out.Contains(name) {
+            out.Append(text.Copy(name))
+        }
+    }
+    out
+}
+
+fn fileName(name String) bool {
+    name != "" && !text.Contains(name, "/") && !text.Contains(name, "\n")
+}
+
+// Adds an optional bundle to those asked for, or takes it out.
+fn SetOptIn(path String, name String, on bool) Result<void, String> {
+    if !fileName(name) {
+        return .Err("opt-in: invalid bundle name " + texts.Quoted(name))
+    }
+    var names = OptedIn(path).Without(name)
+    if on {
+        names.Append(text.Copy(name))
+    }
+    MakeDirectories(ParentOf(path))?
+    const listed = texts.Join(names.Sorted(), "\n")
+    const temporary = path + ".new"
+    writeText(temporary, listed + "\n" if listed != "" else "")?
+    renamePath(temporary, path)
+}
+
+// Removes a firmware bundle from the record and from the disk.
+fn RemoveFirmwareBundle(
+    wal String,
+    dirs StageDirs,
+    name String
+) Result<void, String> {
+    if !fileName(name) || name == "." || name == ".." {
+        return .Err(
+            "remove firmware: invalid bundle name " + texts.Quoted(name)
+        )
+    }
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    record.Firmware.Remove(name)
+    SaveDeployment(record, wal)?
+    if dirs.Firmware != "" {
+        removeTree(JoinPath(dirs.Firmware, name))?
+        commitDirectory(dirs.Firmware)?
+    }
+    commitDirectory(ParentOf(wal))
+}
+
+// An optional bundle a release offers to this computer.
+struct OptInOffer {
+    // Names the bundle.
+    Name String
+    // Holds the version on offer.
+    Version i64
+    // Tells that the user asked for it.
+    Chosen bool
+    // Holds the version in use, or 0.
+    InstalledVersion i64
+    // Tells that a version waits for the next start.
+    Pending bool
+    // Tells that it works with the running kernel.
+    FitsKernel bool
+}
+
+// Lists the optional bundles of a release that fit some graphics chips.
+fn optInOffers(
+    manifest Manifest,
+    record Deployment,
+    chips texts.List,
+    kernel String,
+    asked texts.List
+) array.Array<OptInOffer> {
+    var out = array.New<OptInOffer>()
+    for bundle in manifest.Bundles() {
+        if !bundle.OptIn || !bundle.MatchesHardware(chips, "") continue
+        const state = record.Firmware.Named(bundle.Name)
+        out.Push(OptInOffer {
+            Name = text.Copy(bundle.Name)
+            Version = bundle.Version
+            Chosen = asked.Contains(bundle.Name)
+            InstalledVersion = state.CurrentVersion
+            Pending = state.PendingVersion != 0
+            FitsKernel = bundle.MatchesHardware(chips, kernel)
+        })
+    }
+    out
+}
+
+// Writes the offers as a JSON list.
+fn WriteOffers(&writer gojson.Writer, offers array.Array<OptInOffer>) void {
+    writer.OpenList()
+    for offer in offers {
+        writer.Open()
+        WriteWord(&writer, "name", offer.Name)
+        WriteNumber(&writer, "version", offer.Version)
+        WriteFlag(&writer, "chosen", offer.Chosen)
+        WriteNumber(&writer, "installed_version", offer.InstalledVersion)
+        WriteFlag(&writer, "pending", offer.Pending)
+        WriteFlag(&writer, "fits_kernel", offer.FitsKernel)
+        writer.Close()
+    }
+    writer.CloseList()
+}
+
+fn bundleNamed(
+    manifest Manifest,
+    name String
+) Option<FirmwareBundleSpec> {
+    var found Option<FirmwareBundleSpec> = .None
+    for bundle in manifest.Bundles() {
+        if bundle.Name == name {
+            found = .Some(bundle.Clone())
+        }
+    }
+    found
+}
+
+methods Stager {
+    // Lists the optional firmware bundles the feed offers to this computer.
+    fn OptInOffers(
+        &self,
+        errand Errand,
+        &watch Watch
+    ) Result<array.Array<OptInOffer>, String> {
+        const signed = self.offered(errand, "atomd-offers-", &watch)?
+        const record = LoadDeployment(errand.WAL)?
+        const machine = errand.Machine.Clone()
+        .Ok(optInOffers(
+                signed.Manifest,
+                record,
+                machine.GPUChips(),
+                machine.RunningKernel(),
+                OptedIn(machine.OptIn)
+            ))
+    }
+
+    fn offered(
+        &self,
+        errand Errand,
+        prefix String,
+        &watch Watch
+    ) Result<SignedRelease, String> {
+        const work = gofiles.MakeTemporaryDirectory(
+            temporaryParent(),
+            prefix
+        )?
+        const signed = self.Fetcher.signedRelease(
+            errand,
+            work,
+            errand.Machine.Arch,
+            &watch
+        )
+        forgetTree(work)
+        signed
+    }
+
+    // Installs one firmware bundle on its own, for the next start.
+    fn StageFirmwareBundle(
+        &self,
+        errand Errand,
+        name String,
+        &watch Watch
+    ) Result<String, String> {
+        if errand.Dirs.Firmware == "" {
+            return .Err("stage firmware: no firmware dir configured")
+        }
+        const quoted = texts.Quoted(name)
+        const signed = self.offered(errand, "atomd-fw-", &watch)?
+        const bundle = bundleNamed(signed.Manifest, name) else {
+            return .Err(
+                "stage firmware: the update feed offers no bundle " + quoted
+            )
+        }
+        const machine = errand.Machine.Clone()
+        const kernel = machine.RunningKernel()
+        if !bundle.MatchesHardware(machine.GPUChips(), kernel) {
+            return .Err(
+                f"stage firmware: bundle ${quoted} does not fit this " +
+                "computer or its running kernel; update the system first"
+            )
+        }
+        const loaded = LoadDeployment(errand.WAL)?
+        var record = loaded
+        const known = record.Firmware.Has(name)
+        const floor = record.Firmware.Named(name).MinVersion
+        if known && bundle.Version <= floor {
+            return .Err(
+                f"stage firmware: bundle ${quoted} v${bundle.Version} is " +
+                "already installed"
+            )
+        }
+        self.stageBundle(errand, signed.Proof, bundle, &watch)?
+        const taken = record.DeployFirmware(
+            bundle.Name,
+            bundle.Version,
+            bundle.VerityHash
+        )
+        if !taken {
+            return .Err(
+                f"stage firmware: bundle ${quoted} v${bundle.Version} is " +
+                "below its anti-rollback floor"
+            )
+        }
+        SaveDeployment(record, errand.WAL)?
+        commitDirectory(errand.Dirs.Firmware)?
+        commitDirectory(ParentOf(errand.WAL))?
+        ActivateFirmwareSlot(JoinPath(errand.Dirs.Firmware, bundle.Name))?
+        .Ok(
+            f"staged firmware ${bundle.Name} v${bundle.Version}; restart " +
+            "to use it"
+        )
+    }
+}

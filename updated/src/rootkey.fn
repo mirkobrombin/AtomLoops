@@ -1,0 +1,21 @@
+package main
+
+import std.bytes
+import texts
+
+// The release root key, in hexadecimal digits. This one is for
+// development: whoever ships the program puts its own here before the
+// build.
+const rootKeyDigits =
+    "23fe50e62c0c91bb3cbfc68590e258efb2d57f497cf4c24dcad4845e9ecf8d94"
+
+fn rootKey() own bytes.Bytes {
+    keyOf(rootKeyDigits)
+}
+
+fn keyOf(digits String) own bytes.Bytes {
+    const key = texts.FromHex(digits) else reason {
+        panic("the release root key cannot be read: " + reason)
+    }
+    key
+}

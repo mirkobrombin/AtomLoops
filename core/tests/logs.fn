@@ -1,0 +1,592 @@
+package atomcore
+
+import crypto
+import foundation.worker
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+const testInit u64 = 4
+
+const testShell u64 = 11
+
+const testSession u64 = 22
+
+fn testDictionary() LogDictionary {
+    var out = NewLogDictionary()
+    const words = "# test system\n4 sinit init\n11 shell session user\n" +
+        "22 session session user\n"
+    out.Read(words) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn readerKey() own crypto.X25519Key {
+    const key = NewLogKey() else reason {
+        panic(reason)
+    }
+    key
+}
+
+fn ringFile(blocks u64) String {
+    const path = JoinPath(scratchDirectory(), "ring")
+    CreateLogRing(path, blocks) else reason {
+        panic(reason)
+    }
+    path
+}
+
+fn ringAt(path String) LogRing {
+    const ring = OpenLogRing(path) else reason {
+        panic(reason)
+    }
+    ring
+}
+
+fn scanned(ring LogRing) LogEntries {
+    const entries = ring.Scan() else reason {
+        panic(reason)
+    }
+    entries
+}
+
+fn appended(
+    ring LogRing,
+    key crypto.X25519Key,
+    boot u64,
+    counter u64,
+    payload bytes.Bytes
+) void {
+    const made = ring.Append(key.Public, boot, counter, payload) else reason {
+        panic(reason)
+    }
+    discard made
+}
+
+fn opened(key crypto.X25519Key, data bytes.Bytes) LogPayload {
+    const plain = OpenLogBlock(key, data) else reason {
+        panic(reason)
+    }
+    const payload = DecodeLogPayload(plain) else reason {
+        panic(reason)
+    }
+    payload
+}
+
+fn notOpened(result Result<own bytes.Bytes, String>) String {
+    match result {
+        Ok(_): ""
+        Err(reason): reason + ""
+    }
+}
+
+fn recordOf(component u64, code u64, delta u64, values String) LogRecord {
+    var out = NewLogRecord(component, code)
+    out.Delta = delta
+    const words = texts.Fields(values)
+    for index in 0..words.Len() {
+        const value = texts.ParseUnsigned(words.At(index), 10, 64) else 0
+        out.Values[out.Count] = value
+        out.Count += 1
+    }
+    out
+}
+
+fn breaks(found array.Array<LogBreak>) String {
+    var out = ""
+    for one in found {
+        out += f"${one.Sequence} "
+    }
+    out
+}
+
+test "a payload comes back as it was written" {
+    var payload = NewLogPayload(1_762_272_000_123)
+    payload.Records.Push(recordOf(LogLoader, 32, 0, "2 1"))
+    payload.Records.Push(recordOf(LogKernelEarly, 35, 4200, "172 512"))
+    payload.Records.Push(recordOf(testInit, LogReady, 1, ""))
+    var data = newLogWords()
+    data.put(payload.Encode())
+    data.word(0, 4)
+    const got = DecodeLogPayload(data.done()) else reason {
+        panic(reason)
+    }
+    expect(got.Base == payload.Base)
+    expect(got.Records.Len() == 3)
+    expect(HexSum(got.Encode()) == HexSum(payload.Encode()))
+    expect(got.Records[1].Delta == 4200)
+    expect(got.Records[1].Values[1] == 512)
+    const panicked = recordOf(LogKernelEarly, LogKernelPanic, 30, "172")
+    expect(LengthOf(EncodeLogRecord(panicked)) <= 8)
+}
+
+test "a record may carry words" {
+    var payload = NewLogPayload(0)
+    var record = recordOf(LogKernelEarly, LogBlob, 0, f"${LogKernelPanic}")
+    record.Blob = bytes.FromText("panic: Going nowhere without my init!")
+    payload.Records.Push($record)
+    const got = DecodeLogPayload(payload.Encode()) else reason {
+        panic(reason)
+    }
+    expect(got.Records[0].Values[0] == LogKernelPanic)
+    expect(
+        texts.Lossy(got.Records[0].Blob) ==
+        "panic: Going nowhere without my init!"
+    )
+}
+
+test "only the key of the reader opens a block" {
+    const key = readerKey()
+    const header = LogHeader {
+        Ring = text.Repeat("ab", 16)
+        Sequence = 7
+        Boot = 3
+        Counter = 41
+        Previous = ""
+    }
+    const words = bytes.FromText("payload")
+    const block = SealLogBlock(key.Public, header, words) else reason {
+        panic(reason)
+    }
+    expect(LengthOf(block) == LogBlockSize)
+    const plain = OpenLogBlock(key, block) else reason {
+        panic(reason)
+    }
+    expect(texts.Lossy(plain) == "payload")
+    const told = ParseLogHeader(block) else reason {
+        panic(reason)
+    }
+    expect(told.Ring == header.Ring)
+    expect(told.Sequence == 7)
+    expect(told.Boot == 3)
+    expect(told.Counter == 41)
+    expect(notOpened(OpenLogBlock(readerKey(), block)) == LogNotOpened)
+    // Every byte that is not empty space is proven.
+    for index in 1..16 {
+        const turn = u64.From(index) else 0
+        const at = turn * 8
+        const old = wordAt(block, at, 1)
+        const changed = withWord(block, at, 1, (old + 1) % 256)
+        expect(notOpened(OpenLogBlock(key, changed)) != "")
+    }
+    const large = zeros(MaxLogPayload + 1)
+    expect(
+        notOpened(SealLogBlock(key.Public, header, large)) == LogTooLarge
+    )
+}
+
+test "what leaves the ring goes to the archive" {
+    const key = readerKey()
+    const path = ringFile(4)
+    const cold = LogArchive {
+        Directory = JoinPath(ParentOf(path), "cold")
+        Limit = 0
+    }
+    var ring = ringAt(path)
+    ring.Archive = LogArchive {
+        Directory = text.Copy(cold.Directory)
+        Limit = 0
+    }
+    for boot in 1..6 {
+        const number = u64.From(boot) else 0
+        for turn in 0..2 {
+            discard turn
+            var payload = NewLogPayload(0)
+            payload.Records.Push(recordOf(testInit, LogStart, 0, f"${number}"))
+            appended(ring, key, number, number, payload.Encode())
+        }
+    }
+    const hot = scanned(ring)
+    expect(hot.All.Len() == 4)
+    expect(hot.All[0].Header.Sequence == 7)
+    expect(hot.All[3].Header.Sequence == 10)
+    expect(breaks(hot.Verify()) == "")
+    expect(hot.NextBoot() == 6)
+    const kept = cold.Read() else reason {
+        panic(reason)
+    }
+    var all = kept
+    for entry in hot.All {
+        all.All.Push(entry.Clone())
+    }
+    expect(all.All.Len() == 10)
+    expect(breaks(all.Verify()) == "")
+    for entry in all.All {
+        const payload = opened(key, entry.Raw)
+        expect(payload.Records[0].Values[0] == entry.Header.Boot)
+    }
+}
+
+fn overwrite(path String, block u64, data bytes.Bytes) void {
+    linux.WriteRange(path, block * LogBlockSize, data) else {
+        panic("not written")
+    }
+}
+
+test "a replaced and an erased block are noticed" {
+    const key = readerKey()
+    const path = ringFile(8)
+    const ring = ringAt(path)
+    for turn in 0..3 {
+        discard turn
+        appended(ring, key, 1, 0, zeros(1))
+    }
+    const header = LogHeader {
+        Ring = text.Copy(ring.ID)
+        Sequence = 2
+        Boot = 1
+        Counter = 0
+        Previous = ""
+    }
+    const forged = SealLogBlock(key.Public, header, zeros(1)) else reason {
+        panic(reason)
+    }
+    overwrite(path, 1, forged)
+    expect(breaks(scanned(ring).Verify()) != "")
+    overwrite(path, 1, EmptyLogBlock(ring.ID, 1))
+    const left = scanned(ring)
+    expect(breaks(left.Verify()) == "")
+    expect(breaks(ring.Check(left)) == "2 ")
+}
+
+test "a block of another ring is not taken" {
+    const key = readerKey()
+    const first = ringAt(ringFile(4))
+    const path = ringFile(4)
+    const second = ringAt(path)
+    appended(first, key, 1, 0, zeros(1))
+    const entries = scanned(first)
+    overwrite(path, 0, entries.All[0].Raw)
+    expect(scanned(second).All.IsEmpty())
+}
+
+test "older boots move to an archive with a limit" {
+    const key = readerKey()
+    const path = ringFile(16)
+    const ring = ringAt(path)
+    for boot in 1..7 {
+        const number = u64.From(boot) else 0
+        appended(ring, key, number, 0, zeros(1))
+    }
+    const entries = scanned(ring)
+    const cold = LogArchive {
+        Directory = JoinPath(ParentOf(path), "cold")
+        Limit = 3 * LogBlockSize
+    }
+    for turn in 0..2 {
+        discard turn
+        cold.Migrate(entries, 2) else reason {
+            panic(reason)
+        }
+    }
+    const kept = cold.Read() else reason {
+        panic(reason)
+    }
+    expect(kept.All.Len() == 3)
+    expect(kept.All[0].Header.Boot == 2)
+    expect(kept.All[2].Header.Boot == 4)
+}
+
+test "a ring that may only be read is read" {
+    const key = readerKey()
+    const path = ringFile(4)
+    appended(ringAt(path), key, 1, 0, NewLogPayload(1).Encode())
+    linux.ChangeMode(path, 292) else {
+        panic("mode not changed")
+    }
+    const ring = ReadLogRing(path) else reason {
+        panic(reason)
+    }
+    const entries = scanned(ring)
+    expect(entries.All.Len() == 1)
+    expect(entries.All[0].Header.Boot == 1)
+}
+
+test "boots that were erased show in the counter" {
+    const key = readerKey()
+    const ring = ringAt(ringFile(8))
+    appended(ring, key, 1, 1, zeros(1))
+    appended(ring, key, 2, 2, zeros(1))
+    appended(ring, key, 3, 5, zeros(1))
+    const entries = scanned(ring)
+    expect(breaks(entries.Verify()) == "3 ")
+    expect(entries.RolledBack(6))
+    expect(!entries.RolledBack(5))
+}
+
+test "components and events have names" {
+    const names = testDictionary()
+    expect(names.Number("kernel-early") == LogKernelEarly)
+    expect(names.Component(LogKernelEarly) == "kernel-early")
+    const code = names.Code(LogKernelEarly, "init-exit")
+    expect(code != 0)
+    expect(names.Event(LogKernelEarly, code) == "init-exit")
+    expect(names.Event(LogLoader, LogFail) == "fail")
+    expect(names.Number("shell") == testShell)
+    expect(names.OpenToUsers(testShell))
+    expect(names.Family(testShell) == "session")
+    expect(names.Component(77) == "component-77")
+    expect(names.Event(77, LogLocal) == "code-32")
+    const failed = names.Code(testInit, "unit-fail")
+    expect(failed != 0)
+    expect(names.Critical(testInit, failed))
+    expect(!names.Critical(testInit, LogReady))
+}
+
+test "a system cannot rename a component of Atom Loops" {
+    var names = testDictionary()
+    expect(
+        failureOf(names.Read("6 something ota\n")) ==
+        "sealedlog: dictionary line 1: component 6 is atomd"
+    )
+    expect(
+        failureOf(names.Read("40 x nofamily\n")) ==
+        "sealedlog: dictionary line 1: unknown family \"nofamily\""
+    )
+}
+
+test "people log only as the components open to them" {
+    const names = testDictionary()
+    expect(names.Allowed(0, LogKernelEarly))
+    expect(names.Allowed(999, LogUpdated))
+    expect(!names.Allowed(1001, LogKernelEarly))
+    expect(names.Allowed(1001, testSession))
+}
+
+test "the map of a ring comes back whole or not at all" {
+    var map = LogMap {
+        Ring = "01020300000000000000000000000000"
+        Partition = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        Blocks = 4
+        Extents = array.New<LogExtent>()
+    }
+    map.Extents.Push(LogExtent { Offset = 1_048_576 Length = 8192 })
+    map.Extents.Push(LogExtent { Offset = 9_437_184 Length = 8192 })
+    const got = ParseLogMap(map.Encode()) else reason {
+        panic(reason)
+    }
+    expect(got.Encode() == map.Encode())
+    map.Blocks = 5
+    match ParseLogMap(map.Encode()) {
+        Ok(_): panic("a short map was taken")
+        Err(_): {}
+    }
+}
+
+fn variablesIn(directory String) FirmwareVariables {
+    FirmwareVariables { Directory = text.Copy(directory) }
+}
+
+test "what the kernel left in the firmware is read and removed" {
+    const place = variablesIn(scratchDirectory())
+    var data = newLogWords()
+    data.word(7, 4)
+    data.byte(0)
+    data.put(unhex("0320010001032302c80100ac01", 13))
+    place.Write(LogEarlyVariable, data.done()) else reason {
+        panic(reason)
+    }
+    const left = place.Read(LogEarlyVariable) else reason {
+        panic(reason)
+    }
+    const early = ParseEarlyLog(left) else reason {
+        panic(reason)
+    }
+    expect(early.Boot == 7)
+    expect(early.Payload.Records.Len() == 2)
+    const last = early.Payload.Records[1].Clone()
+    expect(last.Code == 35)
+    expect(last.Delta == 200)
+    expect(last.Values[0] == 0)
+    expect(last.Values[1] == 172)
+    expect(failureOf(place.Delete(LogEarlyVariable)) == "")
+    expect(notOpened(place.Read(LogEarlyVariable)) != "")
+}
+
+test "the last words of a kernel are read" {
+    const words = "panic: Going nowhere without my init!"
+    var data = newLogWords()
+    data.word(9, 4)
+    data.byte(0)
+    data.put(unhex("032401058101031f01002425", 12))
+    data.put(bytes.FromText(words))
+    const early = ParseEarlyLog(data.done()) else reason {
+        panic(reason)
+    }
+    expect(early.Boot == 9)
+    expect(early.Payload.Records.Len() == 2)
+    const last = early.Payload.Records[1].Clone()
+    expect(last.Code == LogBlob)
+    expect(last.Values[0] == LogKernelPanic)
+    expect(texts.Lossy(last.Blob) == words)
+    expect(NewLogDictionary().Critical(last.Component, last.Code))
+}
+
+fn gathering(path String, boot u64, reader bytes.Bytes) Collector {
+    var out = NewCollector(ringAt(path), testDictionary(), boot)
+    out.SetReader(reader) else reason {
+        panic(reason)
+    }
+    out
+}
+
+test "many records fill more than one block" {
+    const key = readerKey()
+    const path = ringFile(32)
+    var collector = gathering(path, 1, key.Public)
+    for index in 0..2000 {
+        const value = u64.From(index) else 0
+        const record = LogRecordOf(testShell, LogReady, value)
+        collector.Add($record, 1_000) else reason {
+            panic(reason)
+        }
+    }
+    collector.Flush() else reason {
+        panic(reason)
+    }
+    const entries = scanned(ringAt(path))
+    var total usize = 0
+    for entry in entries.All {
+        total += opened(key, entry.Raw).Records.Len()
+    }
+    expect(total == 2000)
+    expect(entries.All.Len() >= 2)
+}
+
+test "what comes before there is a reader waits for it" {
+    const key = readerKey()
+    const path = ringFile(8)
+    var collector = NewCollector(ringAt(path), testDictionary(), 4)
+    collector.Add(NewLogRecord(testInit, LogFail), 1) else reason {
+        panic(reason)
+    }
+    expect(scanned(ringAt(path)).All.IsEmpty())
+    collector.SetReader(key.Public) else reason {
+        panic(reason)
+    }
+    const entries = scanned(ringAt(path))
+    expect(entries.All.Len() == 1)
+    const payload = opened(key, entries.All[0].Raw)
+    expect(payload.Records[0].Code == LogFail)
+}
+
+struct noClaims implements ClaimListener {
+    fn Adopt(&self, user u32, public bytes.Bytes) bool {
+        discard user
+        discard public
+        false
+    }
+}
+
+// Runs a collector until something is written to `stop`.
+task runCollector(
+    $path String,
+    $public own bytes.Bytes,
+    pause i64,
+    stop i32
+) void {
+    var collector = gathering(path, 9, public)
+    var claims = noClaims {}
+    const socket = path + ".socket"
+    collector.Serve(socket, stop, pause, &claims) else reason {
+        panic(reason)
+    }
+    put(path + ".ended", "", 420)
+}
+
+// A collector that runs on a thread of its own.
+struct gatherer {
+    path String
+    stop i32
+    pool own worker.Pool
+
+    fn send(self, record LogRecord) void {
+        EmitLog(self.path + ".socket", record) else reason {
+            panic(reason)
+        }
+    }
+
+    // Waits until the ring holds a number of blocks.
+    fn entries(self, count usize) LogEntries {
+        const ring = ringAt(self.path)
+        for turn in 0..300 {
+            discard turn
+            const found = scanned(ring)
+            if found.All.Len() >= count return found
+            linux.Pause(10)
+        }
+        panic("the blocks did not come")
+    }
+
+    fn end(self) void {
+        linux.WriteAll(self.stop, bytes.FromText("s")) else {
+            panic("not told to stop")
+        }
+        arrived(self.path + ".ended")
+    }
+}
+
+fn arrived(path String) void {
+    for turn in 0..300 {
+        discard turn
+        if Present(path) return
+        linux.Pause(10)
+    }
+    panic(path + " did not come")
+}
+
+fn collectorAt(
+    path String,
+    public bytes.Bytes,
+    pause i64
+) own gatherer {
+    const ends = linux.Pipe() else {
+        panic("no pipe")
+    }
+    const pool = worker.NewPool(1)
+    const place = text.Copy(path)
+    const reader = CopyOf(public)
+    pool.Start(spawn runCollector($place, $reader, pause, ends.Reader))
+    arrived(path + ".socket")
+    linux.Pause(50)
+    own gatherer { path = text.Copy(path) stop = ends.Writer pool }
+}
+
+test "an urgent record reaches the disk at once" {
+    const key = readerKey()
+    const it = collectorAt(ringFile(32), key.Public, 3_600_000)
+    it.send(LogRecordOf(testShell, LogReady, 3))
+    it.send(recordOf(LogKernelEarly, 35, 0, "172 512"))
+    const entries = it.entries(1)
+    expect(entries.All.Len() == 1)
+    expect(entries.All[0].Header.Boot == 9)
+    const payload = opened(key, entries.All[0].Raw)
+    expect(payload.Records.Len() == 2)
+    expect(payload.Records[0].Component == testShell)
+    const last = payload.Records[1].Clone()
+    if linux.User() >= 1000 {
+        // A person cannot log as the kernel.
+        expect(last.Component == LogCollector)
+        expect(last.Code == LogDenied)
+        expect(last.Values[1] == LogKernelEarly)
+    } else {
+        expect(last.Values[0] == 172)
+    }
+    it.end()
+}
+
+test "a record waits only for the pause" {
+    const key = readerKey()
+    const it = collectorAt(ringFile(32), key.Public, 200)
+    for turn in 1..3 {
+        linux.Pause(300)
+        it.send(LogRecordOf(testShell, LogReady, 1))
+        const count usize = 1 if turn == 1 else 2
+        expect(it.entries(count).All.Len() == count)
+    }
+    it.end()
+    expect(scanned(ringAt(it.path)).All.Len() == 2)
+}

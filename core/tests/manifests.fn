@@ -1,0 +1,131 @@
+package atomcore
+
+import std.bytes
+import std.text
+
+fn acceptedFor(words String, arch String) bool {
+    match ParseManifest(bytes.FromText(words), arch) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+const leastManifest String =
+    "{\"version\":\"v2\",\"rootfs_url\":\"x\",\"rootfs_hash\":\"aa\"," +
+    "\"kernelcache_url\":\"y\",\"kernelcache_hash\":\"bb\""
+
+test "a manifest is read and checked" {
+    const words = "{\"version\":\"v2\",\"min_version\":\"v1\"," +
+        "\"product_name\":\"Example OS Horizon\",\"product_version\":\"26\"," +
+        "\"product_build\":\"26A010\",\"rootfs_url\":\"http://x/r\"," +
+        "\"rootfs_hash\":\"aa\",\"kernelcache_url\":\"http://x/k\"," +
+        "\"kernelcache_hash\":\"bb\"}"
+    const release = ParseManifest(bytes.FromText(words), "x86_64") else reason {
+        panic(reason)
+    }
+    expect(release.Version == "v2")
+    expect(release.RootFSURL == "http://x/r")
+    expect(release.ProductName == "Example OS Horizon")
+    expect(release.ProductVersion == "26")
+    expect(release.ProductBuild == "26A010")
+    expect(!acceptedFor("{\"rootfs_url\":\"x\",\"rootfs_hash\":\"aa\"," +
+            "\"kernelcache_url\":\"y\",\"kernelcache_hash\":\"bb\"}", "x86_64"))
+    expect(!acceptedFor("{\"version\":\"v2\",\"kernelcache_url\":\"y\"," +
+            "\"kernelcache_hash\":\"bb\"}", "x86_64"))
+    expect(!acceptedFor("{\"version\":\"v2\",\"rootfs_url\":\"x\"," +
+            "\"rootfs_hash\":\"aa\"}", "x86_64"))
+    expect(!acceptedFor("not json", "x86_64"))
+}
+
+fn productAccepted(field String) bool {
+    acceptedFor(leastManifest + "," + field + "}", "x86_64")
+}
+
+test "the names of a product are plain text" {
+    expect(productAccepted("\"product_name\":\"Example OS Horizon\""))
+    expect(!productAccepted("\"product_name\":\" Example OS Horizon\""))
+    expect(!productAccepted("\"product_version\":\"26\\npreview\""))
+    const long = text.Repeat("x", 129)
+    expect(!productAccepted("\"product_build\":\"" + long + "\""))
+    expect(!productAccepted("\"product_build\":26010"))
+    expect(!productAccepted("\"product_version\":null"))
+    expect(!productAccepted("\"PRODUCT_NAME\":null"))
+    expect(!productAccepted("\"product_name\":\"OS \\u202eHorizon\""))
+    expect(!productAccepted("\"product_build\":\"26A0\\u200b10\""))
+    expect(!productAccepted("\"product_name\":\"OS\\u2028Horizon\""))
+    expect(!productAccepted("\"product_name\":\"OS\\u2029Horizon\""))
+}
+
+test "a manifest that is not UTF-8 is refused" {
+    var words = newLogWords()
+    words.put(bytes.FromText(leastManifest + ",\"product_name\":\""))
+    words.byte(255)
+    words.put(bytes.FromText("\"}"))
+    match ParseManifest(words.done(), "x86_64") {
+        Ok(_): panic("accepted")
+        Err(_): {}
+    }
+}
+
+test "a manifest for another architecture is refused" {
+    const arm = leastManifest + ",\"arch\":\"aarch64\"}"
+    match ParseManifest(bytes.FromText(arm), "x86_64") {
+        Ok(_): panic("accepted")
+        Err(reason): expect(text.Contains(reason, "built for"))
+    }
+    expect(acceptedFor(leastManifest + ",\"arch\":\"x86_64\"}", "x86_64"))
+    expect(acceptedFor(leastManifest + "}", "x86_64"))
+    expect(!acceptedFor(leastManifest + "}", "aarch64"))
+    expect(acceptedFor(arm, "aarch64"))
+}
+
+test "the boot loader has the name of its architecture" {
+    expect(LoaderFileName("aarch64") == "BOOTAA64.EFI")
+    expect(LoaderFileName("x86_64") == "BOOTX64.EFI")
+    const it = emptyBench()
+    const path = loaderPath(it.machine, it.dirs)
+    expect(text.EndsWith(path, "/EFI/BOOT/BOOTX64.EFI"))
+}
+
+test "a file is checked against its hash" {
+    const path = JoinPath(scratchDirectory(), "artifact")
+    const words = "atom loops rootfs image contents"
+    put(path, words, 420)
+    const good = hashOfWords(words)
+    expect(failureOf(VerifySHA256(path, good)) == "")
+    const other = hashOfWords("other")
+    expect(failureOf(VerifySHA256(path, other)) != "")
+    expect(failureOf(VerifySHA256(path, "xyz")) != "")
+    expect(failureOf(VerifySHA256(path + "nope", good)) != "")
+}
+
+test "the names of releases compare with and without their mark" {
+    expect(sameRelease("v9002", "9002"))
+    expect(sameRelease("v9002", "v9002"))
+    expect(sameRelease("9002", "9002"))
+    expect(!sameRelease("v9002", "v9001"))
+    expect(!sameRelease("v9002", "vv9002"))
+}
+
+fn numberIn(version String) i64 {
+    const number = ReleaseNumber(version) else -1
+    number
+}
+
+test "a release name ends with its number" {
+    expect(numberIn("v1") == 1)
+    expect(numberIn("v43") == 43)
+    expect(numberIn("2026.07") == 7)
+    expect(numberIn("stable-3") == 3)
+    expect(numberIn("latest") == -1)
+    expect(numberIn("") == -1)
+    expect(numberIn("v") == -1)
+    expect(OlderRelease("v2", "v5"))
+    expect(!OlderRelease("v6", "v5"))
+    expect(!OlderRelease("x", "y"))
+    expect(Newer("v2", "v1"))
+    expect(Newer("v10", "v9"))
+    expect(!Newer("v1", "v2"))
+    expect(!Newer("v2", "v2"))
+    expect(!Newer("stable", "stable"))
+}

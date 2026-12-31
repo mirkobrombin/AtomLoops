@@ -1,0 +1,10 @@
+format foundation.lock/v1
+root bootkit 0.1.0
+target linux
+package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
+package linux 0.2.21 sha256:1f4ed9bc27ee03a3fe6b619148c4583ab5f3bcd9b47a2c003fc79cf567e3185d registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
+edge bootkit ed25519
+edge bootkit linux
+edge bootkit texts
+edge linux texts

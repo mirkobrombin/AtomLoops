@@ -1,0 +1,233 @@
+package atomcore
+
+import gojson
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Holds the hooks a system runs around a live swap, read from whichever
+// root runs when a phase starts. Each program gets the phase as its only
+// argument:
+//
+//     switched    the new root is in place; restart what the update touched
+//     health      check that the system works; a failure takes the swap back
+//     rolledback  the root before is back; undo what `switched` did
+//     committed   the swap is final
+const LiveHooks = "/usr/lib/atomloops/live.d"
+
+// Says how a staged release takes over without a restart.
+struct LiveSettings {
+    // Names the record of the installed releases.
+    WAL String
+    // Names where the images are.
+    Dirs StageDirs
+    // Holds the root key.
+    Root own bytes.Bytes
+    // Names the register of the TPM the swap is measured into, or 0.
+    Register i32
+    // Names the directory with the hooks.
+    Hooks String
+    // Names the empty directory the swap happens in.
+    Anchor String
+}
+
+// Tells what came of a live swap.
+struct LiveOutcome {
+    // Holds the offer.
+    Offer LiveOffer
+    // Says what was recorded.
+    Message String
+    // Tells that the root before is back.
+    RolledBack bool
+    // Tells that the TPM knows of the swap.
+    Measured bool
+    // Says why the swap failed, or nothing.
+    Failure String
+
+    // Writes the outcome as a JSON object, with the words for a failure
+    // when there are any.
+    fn Write(self, &writer gojson.Writer, failure String) void {
+        writer.Open()
+        writer.Key("offer")
+        self.Offer.Write(&writer)
+        WriteSomeWord(&writer, "message", self.Message)
+        if self.RolledBack {
+            WriteFlag(&writer, "rolled_back", true)
+        }
+        if self.Measured {
+            WriteFlag(&writer, "measured", true)
+        }
+        WriteSomeWord(&writer, "error", failure)
+        writer.Close()
+    }
+}
+
+fn liveVariables(
+    offer LiveOffer,
+    oldRoot String,
+    phase String
+) texts.List {
+    var out = texts.NewList()
+    out.Append("ATOM_APPLY_CLASS=" + offer.Class)
+    out.Append("ATOM_FROM=" + offer.From)
+    out.Append("ATOM_TO=" + offer.To)
+    out.Append("ATOM_OLD_ROOT=" + oldRoot)
+    out.Append("ATOM_LIVE_PHASE=" + phase)
+    out
+}
+
+// Reports a failure that changes nothing any more.
+fn noted(prefix String, result Result<void, String>) void {
+    match result {
+        Ok: {}
+        Err(reason): {
+            Note(prefix + reason)
+        }
+    }
+}
+
+struct liveSwap {
+    machine Machine
+    settings LiveSettings
+    candidate LiveCandidate
+    swap Swap
+    identity String
+
+    fn hooks(self, phase String) Result<void, String> {
+        const variables = liveVariables(
+            self.candidate.Offer,
+            self.swap.OldRoot(),
+            phase
+        )
+        const directory = text.Copy(self.settings.Hooks)
+        RunHooks("live", directory, phase, variables, HookTimeout())
+    }
+
+    fn restoreIdentity(self) void {
+        const path = text.Copy(self.machine.LiveIdentity)
+        if self.identity == "" {
+            forget(path)
+            return
+        }
+        writeText(path, self.identity) else {
+            // The next start writes it anew.
+            return
+        }
+    }
+
+    // Runs the hooks and records the swap.
+    fn settle(
+        self,
+        store CounterStore,
+        now i64
+    ) Result<String, String> {
+        self.hooks("switched")?
+        self.hooks("health")?
+        const offer = text.Copy(self.candidate.Offer.To)
+        self.machine.WriteLiveIdentity(offer, self.candidate.RootHash)?
+        CommitLive(
+            self.machine,
+            self.settings.WAL,
+            self.settings.Dirs,
+            store,
+            now
+        )
+    }
+
+    // Goes back to the root before; returns the words for the failure.
+    fn takeBack(&self, cause String, &out LiveOutcome) void {
+        self.restoreIdentity()
+        self.swap.Rollback() else reason {
+            out.Failure = f"${cause}\nrolling back: ${reason}"
+            return
+        }
+        out.RolledBack = true
+        out.Failure = text.Copy(cause)
+        Emit(LogAtomd, LogLiveRollback)
+        noted("live: ", self.hooks("rolledback"))
+        Note("live: back on " + self.candidate.Offer.From)
+    }
+
+    fn measure(self, &out LiveOutcome) void {
+        const register = self.settings.Register
+        if register <= 0 return
+        const digest = LiveMeasurement(
+            self.candidate.Offer,
+            self.candidate.FromHash,
+            self.candidate.RootHash
+        )
+        ExtendTPM(self.machine, register, digest) else reason {
+            Note(f"live: measuring the swap into PCR ${register}: ${reason}")
+            return
+        }
+        out.Measured = true
+    }
+}
+
+fn copyOffer(offer LiveOffer) LiveOffer {
+    LiveOffer {
+        Class = text.Copy(offer.Class)
+        From = text.Copy(offer.From)
+        To = text.Copy(offer.To)
+        Eligible = offer.Eligible
+        Reason = text.Copy(offer.Reason)
+    }
+}
+
+// Puts the staged release in place of the running one when it allows that,
+// runs the hooks of the system, and records the swap as a good start. Any
+// failure before the record goes back to the root before.
+fn ApplyLive(
+    machine Machine,
+    $settings LiveSettings,
+    store CounterStore,
+    now i64
+) Result<LiveOutcome, String> {
+    const candidate = FindLiveCandidate(
+        machine,
+        settings.WAL,
+        settings.Dirs,
+        settings.Root,
+        now
+    )?
+    var out = LiveOutcome {
+        Offer = copyOffer(candidate.Offer)
+        Message = ""
+        RolledBack = false
+        Measured = false
+        Failure = ""
+    }
+    if !candidate.Offer.Eligible {
+        out.Failure = "not applicable live: " + candidate.Offer.Reason
+        return .Ok(out)
+    }
+    var plan = NewSwapPlan(
+        candidate.Image,
+        candidate.HashTree,
+        candidate.RootHash
+    )
+    plan.Anchor = text.Copy(settings.Anchor)
+    const swap = SwitchRoot($plan) else reason {
+        out.Failure = reason
+        return .Ok(out)
+    }
+    Note("live: switched to " + candidate.Offer.To)
+    var change = liveSwap {
+        machine = machine.Clone()
+        settings
+        candidate
+        swap
+        identity = TextOrNothing(machine.LiveIdentity)
+    }
+    const words = change.settle(store, now) else reason {
+        change.takeBack(reason, &out)
+        return .Ok(out)
+    }
+    out.Message = words
+    noted("", change.swap.Commit())
+    Emit(LogAtomd, LogLiveApplied)
+    change.measure(&out)
+    noted("live: ", change.hooks("committed"))
+    .Ok(out)
+}

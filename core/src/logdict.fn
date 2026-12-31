@@ -1,0 +1,326 @@
+package atomcore
+
+import std.array
+import std.format
+import std.text
+import texts
+
+// Names the boot loader as a writer of the log.
+const LogLoader u64 = 1
+
+// Names the Linux kernel.
+const LogKernel u64 = 2
+
+// Names a kernel that cannot reach the disk yet.
+const LogKernelEarly u64 = 3
+
+// Names the first program of a boot.
+const LogInit u64 = 5
+
+// Names atomd.
+const LogAtomd u64 = 6
+
+// Names updated.
+const LogUpdated u64 = 7
+
+// Names the collector itself.
+const LogCollector u64 = 21
+
+// Says that a component started.
+const LogStart u64 = 1
+
+// Says that it is ready.
+const LogReady u64 = 2
+
+// Says that it stopped.
+const LogStop u64 = 3
+
+// Says that it failed.
+const LogFail u64 = 4
+
+// Says that it crashed.
+const LogCrash u64 = 5
+
+// Says that it took too long.
+const LogTimeout u64 = 7
+
+// Says that something was refused.
+const LogDenied u64 = 8
+
+// Says that something is not as it should be.
+const LogWarn u64 = 9
+
+// Marks the one record that carries bytes instead of numbers.
+const LogBlob u64 = 31
+
+// Begins the events each component gives its own meaning.
+const LogLocal u64 = 32
+
+// Says that the kernel stopped.
+const LogKernelPanic u64 = 36
+
+// Says that an update waits for the next start.
+const LogUpdateStaged u64 = 32
+
+// Says that an update proved itself.
+const LogUpdatePromoted u64 = 33
+
+// Says that the system went back to the release before.
+const LogUpdateRollback u64 = 34
+
+// Says that a start was good.
+const LogUpdateHealthy u64 = 35
+
+// Says that a download failed.
+const LogDownloadFail u64 = 36
+
+// Says that a signature or a hash was wrong.
+const LogVerifyFail u64 = 37
+
+// Says that the updater restarts the computer.
+const LogUpdateReboot u64 = 38
+
+// Says that an update took over without a restart.
+const LogLiveApplied u64 = 39
+
+// Says that one had to be taken back.
+const LogLiveRollback u64 = 40
+
+// Tells where a system names its own components.
+const LogDictionaryPath = "/usr/share/sealedlog/components"
+
+// Returns the events every component shares, separated by commas. The
+// place of a name is its code.
+fn sharedEvents() texts.List {
+    texts.Split(",start,ready,stop,fail,crash,restart,timeout,denied,warn", 44)
+}
+
+// Returns the events of a family, the first one with the code 32.
+fn familyEvents(family String) texts.List {
+    const names = match family {
+        "loader": "boot-start slot-chosen trial signature-bad " +
+            "rollback-refused slot-missing chainload chainload-fail " +
+            "fallback halted recovery chooser measured unlock-armed"
+        "kernel": "stage root-mounted init-started init-exit panic oops " +
+            "watchdog suspend resume thermal tpm-launch driver-fail"
+        "init": "target unit-fail unit-restart shutdown"
+        "ota": "staged promoted rollback healthy download-fail " +
+            "verify-fail reboot live-applied live-rollback"
+        "session": "login login-fail logout lock app-crash first-frame " +
+            "disk-error battery-critical"
+        "boot": "diagnosis data-check data-repair"
+        _: ""
+    }
+    texts.Fields(names)
+}
+
+// Returns the events of a family that have to reach the disk at once.
+fn urgentEvents(family String) texts.List {
+    const names = match family {
+        "kernel": "panic oops watchdog init-exit driver-fail"
+        "ota": "rollback reboot verify-fail"
+        "session": "login-fail app-crash disk-error battery-critical"
+        "init": "unit-fail shutdown"
+        _: ""
+    }
+    texts.Fields(names)
+}
+
+fn eventName(events texts.List, place u64) Option<String> {
+    const index = i32.From(place) else {
+        return .None
+    }
+    if index >= events.Len() || events.Is(index, "") return .None
+    .Some(text.Copy(events.At(index)))
+}
+
+struct logComponent {
+    number u64
+    name String
+    family String
+    user bool
+    builtin bool
+}
+
+// The names of the components and events of the log. Records carry numbers;
+// the dictionary turns them into words.
+struct LogDictionary {
+    entries array.Array<logComponent>
+
+    // Returns the place of a component, or the end of the list.
+    fn find(self, number u64) usize {
+        const count = self.entries.Len()
+        for index in 0..count {
+            if self.entries[index].number == number return index
+        }
+        count
+    }
+
+    // Adds the components a system declares, one on each line:
+    //
+    //     NUMBER NAME FAMILY [user]
+    //
+    // The family is loader, kernel, init, ota, session, boot or `-`. A
+    // component marked `user` may be logged by the users of the desktop.
+    // Lines that begin with `#` are skipped. The components of Atom Loops
+    // keep their names.
+    fn Read(&self, content String) Result<void, String> {
+        const lines = texts.Split(content, 10)
+        for index in 0..lines.Len() {
+            const fields = texts.Fields(lines.At(index))
+            if fields.Len() == 0 || text.StartsWith(fields.At(0), "#") {
+                continue
+            }
+            self.add(fields) else reason {
+                return .Err(
+                    f"sealedlog: dictionary line ${index + 1}: ${reason}"
+                )
+            }
+        }
+        .Ok
+    }
+
+    fn add(&self, fields texts.List) Result<void, String> {
+        const count = fields.Len()
+        const marked = count == 4 && fields.Is(3, "user")
+        if count != 3 && !marked {
+            return .Err("want NUMBER NAME FAMILY [user]")
+        }
+        const number = texts.ParseUnsigned(fields.At(0), 10, 8) else 0
+        if number == 0 return .Err("bad component number")
+        const families = texts.Fields("- loader kernel init ota session boot")
+        if !families.Contains(fields.At(2)) {
+            return .Err("unknown family " + texts.Quoted(fields.At(2)))
+        }
+        const at = self.find(number)
+        const entry = logComponent {
+            number
+            name = text.Copy(fields.At(1))
+            family = text.Copy(fields.At(2))
+            user = marked
+            builtin = false
+        }
+        if at == self.entries.Len() {
+            self.entries.Push($entry)
+            return .Ok
+        }
+        if !self.entries[at].builtin {
+            self.entries[at] = entry
+            return .Ok
+        }
+        if self.entries[at].name == entry.name return .Ok
+        .Err(f"component ${number} is ${self.entries[at].name}")
+    }
+
+    // Returns the name of a component.
+    fn Component(self, number u64) String {
+        for entry in self.entries {
+            if entry.number == number return text.Copy(entry.name)
+        }
+        f"component-${number}"
+    }
+
+    // Returns the number of a component, or 0 when nobody declared it.
+    fn Number(self, name String) u64 {
+        for entry in self.entries {
+            if entry.name == name return entry.number
+        }
+        0
+    }
+
+    // Returns the family of events a component speaks.
+    fn Family(self, number u64) String {
+        for entry in self.entries {
+            if entry.number == number return text.Copy(entry.family)
+        }
+        "-"
+    }
+
+    // Reports whether the users of the desktop may log as a component.
+    fn OpenToUsers(self, number u64) bool {
+        for entry in self.entries {
+            if entry.number == number return entry.user
+        }
+        false
+    }
+
+    // Returns the name of an event as a component writes it.
+    fn Event(self, component u64, code u64) String {
+        if code == LogBlob return "blob"
+        const shared = code < LogLocal
+        const events = if shared {
+            sharedEvents()
+        } else {
+            familyEvents(self.Family(component))
+        }
+        const place = code if shared else code - LogLocal
+        if const name = eventName(events, place) return name
+        f"code-${code}"
+    }
+
+    // Returns the code of an event of a component, or 0 when it has none
+    // of that name.
+    fn Code(self, component u64, name String) u64 {
+        if name == "" return 0
+        const shared = sharedEvents().Find(name)
+        if shared > 0 {
+            const code = u64.From(shared) else 0
+            return code
+        }
+        const events = familyEvents(self.Family(component))
+        const local = u64.From(events.Find(name)) else {
+            return 0
+        }
+        LogLocal + local
+    }
+
+    // Reports whether a record has to reach the disk at once.
+    fn Critical(self, component u64, code u64) bool {
+        match code {
+            LogFail | LogCrash | LogTimeout | LogDenied | LogBlob: true
+            _: {
+                const urgent = urgentEvents(self.Family(component))
+                code >= LogLocal && urgent.Contains(self.Event(component, code))
+            }
+        }
+    }
+
+    // Tells whether a user may log as a component: the system as any, a
+    // person only as those the dictionary opens to them.
+    fn Allowed(self, user u32, component u64) bool {
+        user < 1000 || self.OpenToUsers(component)
+    }
+}
+
+// Returns a dictionary with the components of Atom Loops.
+fn NewLogDictionary() LogDictionary {
+    var out = LogDictionary { entries = array.New<logComponent>() }
+    const known = texts.Split(
+        "1 loader loader,2 kernel-linux kernel,3 kernel-early kernel," +
+        "5 atom-init boot,6 atomd ota,7 updated ota,21 sealedlogd -",
+        44
+    )
+    for index in 0..known.Len() {
+        const fields = texts.Fields(known.At(index))
+        const number = texts.ParseUnsigned(fields.At(0), 10, 8) else 0
+        out.entries.Push(logComponent {
+            number
+            name = text.Copy(fields.At(1))
+            family = text.Copy(fields.At(2))
+            user = false
+            builtin = true
+        })
+    }
+    out
+}
+
+// Returns the dictionary of the running system. A line it cannot read is
+// reported, and the ones before it stay.
+fn SystemLogDictionary() LogDictionary {
+    var out = NewLogDictionary()
+    out.Read(TextOrNothing(LogDictionaryPath)) else reason {
+        Note("sealedlogd: " + reason)
+        return out
+    }
+    out
+}

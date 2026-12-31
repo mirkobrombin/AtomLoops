@@ -1,0 +1,297 @@
+package atomcore
+
+import std.bytes
+import std.text
+
+// Makes the least a loader for a machine type may be.
+fn loaderFor(machine u64, version i64) own bytes.Bytes {
+    var out = newLogWords()
+    out.put(bytes.FromText("MZ"))
+    out.put(zeros(58))
+    out.word(64, 4)
+    out.put(bytes.FromText("PE\0\0"))
+    out.word(machine, 2)
+    out.put(zeros(18))
+    const words = f"fake loader body ${loaderMark}${version}; tail"
+    out.put(bytes.FromText(words))
+    out.done()
+}
+
+fn pcLoader(version i64) own bytes.Bytes {
+    loaderFor(34_404, version)
+}
+
+fn armLoaderImage(version i64) own bytes.Bytes {
+    loaderFor(43_620, version)
+}
+
+// Makes a computer with this loader installed.
+fn loaderBench(installed String) bench {
+    const it = benchRunning("v1")
+    put(loaderPath(it.machine, it.dirs), installed, 420)
+    it
+}
+
+fn installedLoader(it bench) String {
+    contentAt(loaderPath(it.machine, it.dirs))
+}
+
+fn putBytes(path String, data bytes.Bytes) void {
+    writePlain(path, data) else reason {
+        panic(reason)
+    }
+}
+
+fn loaderFeed(version i64, image bytes.Bytes) own feed {
+    var from = openFeed()
+    const signature = sealedBy(from.signer, image)
+    from.offerLoader(version, image, signature)
+    from.publish()
+    from
+}
+
+fn loaderStaged(
+    it bench,
+    from feed,
+    retry bool
+) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.StageLoader(it.errand(from), retry, &watch)
+}
+
+fn written(data bytes.Bytes) String {
+    const path = JoinPath(scratchDirectory(), "image")
+    putBytes(path, data)
+    path
+}
+
+test "a loader names its version and its machine" {
+    const old = written(bytes.FromText("old loader without marker"))
+    expect(LoaderVersionOf(old) == 1)
+    expect(LoaderVersionOf(written(pcLoader(7))) == 7)
+    expect(LoaderArchOf(written(pcLoader(2))) == "x86_64")
+    expect(LoaderArchOf(written(armLoaderImage(2))) == "aarch64")
+    expect(LoaderArchOf(written(bytes.FromText("MZ not a pe"))) == "")
+}
+
+test "a new loader is tried once and then installed" {
+    const image = pcLoader(2)
+    const from = loaderFeed(2, image)
+    const it = loaderBench("MZ old loader")
+    const said = saidOf(loaderStaged(it, from, false))
+    expect(text.Contains(said, "staged"))
+    const slot = it.esp("kernelcache-next.efi")
+    expect(matchesHash(slot, HexSum(image)))
+    const state = it.state()
+    expect(state.Target == "next")
+    expect(state.Trial)
+    expect(state.Attempts == 1)
+    const before = ReadLoaderStatus(it.machine, it.dirs)
+    expect(before.Installed == 1)
+    expect(before.Candidate == 2)
+    put(it.esp(loaderRan), "version=2\n", 420)
+    expect(text.Contains(saidOf(it.confirm()), "installed"))
+    const boot = loaderPath(it.machine, it.dirs)
+    expect(matchesHash(boot, HexSum(image)))
+    expect(contentAt(it.esp(loaderPrevious)) == "MZ old loader")
+    const after = ReadLoaderStatus(it.machine, it.dirs)
+    expect(after.Installed == 2)
+    expect(after.Candidate == 0)
+    expect(after.Failed == 0)
+    expect(Missing(slot))
+    expect(it.state().Target == "active")
+}
+
+test "a loader that did not start is not installed" {
+    const from = loaderFeed(2, pcLoader(2))
+    const it = loaderBench("MZ old loader")
+    discard saidOf(loaderStaged(it, from, false))
+    expect(text.Contains(saidOf(it.confirm()), "did not start"))
+    expect(installedLoader(it) == "MZ old loader")
+    const status = ReadLoaderStatus(it.machine, it.dirs)
+    expect(status.Failed == 2)
+    expect(status.Candidate == 0)
+    discard refusalOf(loaderStaged(it, from, false))
+    discard saidOf(loaderStaged(it, from, true))
+}
+
+test "a loader that vanished before the boot may be staged again" {
+    const from = loaderFeed(2, pcLoader(2))
+    const it = loaderBench("MZ old loader")
+    discard saidOf(loaderStaged(it, from, false))
+    erase(it.esp("kernelcache-next.efi"))
+    expect(text.Contains(saidOf(it.confirm()), "staged again"))
+    const status = ReadLoaderStatus(it.machine, it.dirs)
+    expect(status.Failed == 0)
+    expect(status.Candidate == 0)
+    discard saidOf(loaderStaged(it, from, false))
+}
+
+test "a loader waits for an update of the system" {
+    const from = loaderFeed(2, pcLoader(2))
+    const it = loaderBench("MZ old")
+    var record = it.record()
+    record.Deploy("v9")
+    saved(record, it.wal)
+    discard refusalOf(loaderStaged(it, from, false))
+}
+
+test "a loader of another version, key or machine is refused" {
+    const it = loaderBench("MZ old")
+    discard refusalOf(loaderStaged(it, loaderFeed(3, pcLoader(2)), false))
+    var from = openFeed()
+    from.offerLoader(2, pcLoader(2), zeros(64))
+    from.publish()
+    discard refusalOf(loaderStaged(it, from, false))
+    const slot = it.esp("kernelcache-next.efi")
+    expect(Missing(slot))
+    const foreign = loaderFeed(2, armLoaderImage(2))
+    const reason = refusalOf(loaderStaged(it, foreign, false))
+    expect(text.Contains(reason, "built for"))
+    expect(Missing(slot))
+}
+
+test "the loader in use is not staged again" {
+    const image = pcLoader(2)
+    const it = loaderBench("")
+    putBytes(loaderPath(it.machine, it.dirs), image)
+    const said = saidOf(loaderStaged(it, loaderFeed(2, image), false))
+    expect(text.Contains(said, "already installed"))
+}
+
+test "a broken loader is repaired only with a signed one" {
+    const image = pcLoader(2)
+    const from = loaderFeed(2, image)
+    const it = loaderBench("MZ broken")
+    const cert = certFor(from.signer, "2099-01-01T00:00:00Z")
+    put(it.esp("signing-cert.json"), cert, 420)
+    const vouched = signedBy(from.root, cert)
+    putBytes(it.esp("signing-cert.json.sig"), vouched)
+    discard refusalOf(repaired(it, from, image, zeros(64)))
+    discard saidOf(repaired(it, from, image, sealedBy(from.signer, image)))
+    const boot = loaderPath(it.machine, it.dirs)
+    expect(matchesHash(boot, HexSum(image)))
+}
+
+fn repaired(
+    it bench,
+    from feed,
+    image bytes.Bytes,
+    signature bytes.Bytes
+) Result<String, String> {
+    RepairLoader(
+        it.machine,
+        it.dirs,
+        image,
+        signature,
+        from.root.Public,
+        testNow
+    )
+}
+
+test "an update of the system takes the place of a loader on trial" {
+    const from = openedFeed()
+    const it = installedBench()
+    put(it.esp(loaderCandidate), "version=2\nsha256=x\n", 420)
+    discard saidOf(it.stage(from))
+    expect(Missing(it.esp(loaderCandidate)))
+}
+
+fn slotIn(info BootInfo, name String) String {
+    for slot in info.Slots {
+        if slot.Slot == name return text.Copy(slot.Content)
+    }
+    "<none>"
+}
+
+test "the slots say what is in them" {
+    const it = loaderBench("MZ old")
+    put(it.esp("kernelcache-active.efi"), "not a pe", 420)
+    putBytes(it.esp("kernelcache-next.efi"), pcLoader(2))
+    put(it.esp(loaderCandidate), "version=2\n", 420)
+    it.arm("next", true, 1)
+    const info = ReadBootInfo(it.dirs)
+    expect(info.Target == "next")
+    expect(info.Trial)
+    expect(slotIn(info, "active") == "present")
+    expect(slotIn(info, "next") == "loader 2")
+    expect(slotIn(info, "recovery") == "<none>")
+}
+
+fn recoveryBench() bench {
+    const it = loaderBench("MZ loader")
+    put(it.esp(recoveryImage), "MZ old recovery", 420)
+    put(it.esp(recoveryImage + ".sig"), "old sig", 420)
+    it
+}
+
+const freshRecovery String = "MZ new recovery image"
+
+fn recoveryFeed() own feed {
+    var from = openFeed()
+    const signature = signedBy(from.signer, freshRecovery)
+    from.offerRecovery(3, freshRecovery, signature)
+    from.publish()
+    from
+}
+
+fn recoveryStaged(it bench, from feed) Result<String, String> {
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.StageRecovery(it.errand(from), &watch)
+}
+
+test "a new recovery system is installed at once" {
+    const from = recoveryFeed()
+    const it = recoveryBench()
+    const said = saidOf(recoveryStaged(it, from))
+    expect(text.Contains(said, "version 3 installed"))
+    expect(contentAt(it.esp(recoveryImage)) == freshRecovery)
+    expect(Missing(it.esp(recoveryNext)))
+    expect(Missing(it.esp(recoveryPrevious)))
+    expect(Missing(it.esp(recoveryPrevious + ".sig")))
+    expect(it.record().Recovery.Version == "3")
+    const again = saidOf(recoveryStaged(it, from))
+    expect(again == "recovery: already current")
+}
+
+test "a recovery system waits for the loader on trial" {
+    const from = recoveryFeed()
+    const it = recoveryBench()
+    const slot = it.esp("kernelcache-next.efi")
+    putBytes(slot, pcLoader(2))
+    put(it.esp(loaderCandidate), "version=2\nsha256=x\n", 420)
+    discard refusalOf(recoveryStaged(it, from))
+    expect(matchesHash(slot, HexSum(pcLoader(2))))
+    expect(contentAt(it.esp(recoveryImage)) == "MZ old recovery")
+}
+
+test "a recovery system with a bad signature is refused" {
+    var from = openFeed()
+    from.offerRecovery(3, "MZ tampered recovery", zeros(64))
+    from.publish()
+    const it = recoveryBench()
+    discard refusalOf(recoveryStaged(it, from))
+    expect(contentAt(it.esp(recoveryImage)) == "MZ old recovery")
+    expect(Missing(it.esp(recoveryNext)))
+}
+
+test "a newer recovery system stays" {
+    const from = recoveryFeed()
+    const it = recoveryBench()
+    var record = it.record()
+    record.Recovery.Version = "4"
+    saved(record, it.wal)
+    const said = saidOf(recoveryStaged(it, from))
+    expect(text.Contains(said, "keeping it"))
+    expect(contentAt(it.esp(recoveryImage)) == "MZ old recovery")
+}
+
+test "an interrupted change of the recovery system is undone" {
+    const it = benchRunning("v1")
+    put(it.esp(recoveryPrevious), "MZ old recovery", 420)
+    put(it.esp(recoveryPrevious + ".sig"), "old sig", 420)
+    expect(saidOf(RepairRecoverySlot(it.dirs)) != "")
+    expect(contentAt(it.esp(recoveryImage)) == "MZ old recovery")
+}

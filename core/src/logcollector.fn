@@ -1,0 +1,299 @@
+package atomcore
+
+import crypto
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+
+// Limits the blocks kept in memory while nobody can read the log.
+const MaxHeldBlocks usize = 64
+
+// Hears that a person of the desktop offers their key as the reader.
+contract ClaimListener {
+    // Keeps the public key of a user; false refuses it.
+    fn Adopt(&self, user u32, public bytes.Bytes) bool
+}
+
+// Gathers the records of a boot and seals them into the ring, one block at
+// a time. A block is written when it is full, when a record is urgent,
+// after a while, and at the end: a power cut loses that while of routine
+// events, and never a failure.
+struct Collector {
+    // Keeps the blocks.
+    Ring LogRing
+    // Turns numbers into names, and says what is urgent.
+    Dictionary LogDictionary
+    // Holds the public key of the reader, or nothing yet.
+    Reader own bytes.Bytes
+    // Holds the number of the boot.
+    Boot u64
+    // Holds the counter of the TPM at this boot, or 0.
+    Counter u64
+    pending LogPayload
+    size u64
+    last u64
+    held array.Array<own bytes.Bytes>
+
+    // Tells whether somebody can read the log.
+    fn HasReader(self) bool {
+        LengthOf(self.Reader) == 32
+    }
+
+    // Tells whether records wait to be written.
+    fn Waiting(self) bool {
+        self.pending.Records.Len() > 0
+    }
+
+    // Takes the key of the reader, and seals what was held so far.
+    fn SetReader(&self, public bytes.Bytes) Result<void, String> {
+        self.Reader = CopyOf(public)
+        while self.held.Len() > 0 {
+            const first = self.held.Remove(0)
+            self.store(self.Boot, first)?
+        }
+        self.Flush()
+    }
+
+    fn store(self, boot u64, payload bytes.Bytes) Result<void, String> {
+        discard self.Ring.Append(self.Reader, boot, self.Counter, payload)?
+        .Ok
+    }
+
+    // Adds a record that happened at a moment, in milliseconds since 1970.
+    fn Add(&self, $record LogRecord, now u64) Result<void, String> {
+        var entry = record
+        if !self.Waiting() {
+            self.begin(now)
+        }
+        entry.Delta = now - self.last if now > self.last else 0
+        var count = LengthOf(EncodeLogRecord(entry))
+        if count > MaxLogPayload - self.size {
+            if !self.Waiting() return .Err(LogTooLarge)
+            self.Flush()?
+            self.begin(now)
+            entry.Delta = 0
+            count = LengthOf(EncodeLogRecord(entry))
+            if count > MaxLogPayload - self.size return .Err(LogTooLarge)
+        }
+        const urgent = self.Dictionary.Critical(entry.Component, entry.Code)
+        self.pending.Records.Push($entry)
+        self.size += count
+        self.last = now
+        if urgent return self.Flush()
+        .Ok
+    }
+
+    fn begin(&self, now u64) void {
+        self.pending = NewLogPayload(now)
+        self.size = LengthOf(self.pending.Encode())
+        self.last = now
+    }
+
+    // Writes the records that wait, if there are any.
+    fn Flush(&self) Result<void, String> {
+        if !self.Waiting() return .Ok
+        const payload = self.pending.Encode()
+        if !self.HasReader() {
+            self.hold($payload)
+            self.begin(0)
+            return .Ok
+        }
+        self.store(self.Boot, payload)?
+        self.begin(0)
+        .Ok
+    }
+
+    fn hold(&self, $payload own bytes.Bytes) void {
+        if self.held.Len() < MaxHeldBlocks {
+            self.held.Push($payload)
+        }
+    }
+
+    // Writes a payload with moments of its own, such as what a kernel left
+    // in the firmware, as one block of a boot.
+    fn Seal(&self, boot u64, payload LogPayload) Result<void, String> {
+        const data = payload.Encode()
+        if self.HasReader() return self.store(boot, data)
+        if self.held.Len() >= MaxHeldBlocks return .Err(LogTooLarge)
+        self.held.Push($data)
+        .Ok
+    }
+
+    // Adds a record, and goes on when that fails: there is nobody to tell.
+    fn Say(&self, $record LogRecord) void {
+        match self.Add($record, wallMilliseconds()) {
+            Ok: {}
+            // The log itself is what cannot be written.
+            Err(_): {}
+        }
+    }
+
+    fn denied(&self, user u32, component u64) void {
+        var record = LogRecordOf(LogCollector, LogDenied, u64.From(user))
+        record.Count = 2
+        record.Values[1] = component
+        self.Say($record)
+    }
+
+    fn claim(
+        &self,
+        user u32,
+        public bytes.Bytes,
+        &listener ClaimListener
+    ) void {
+        if self.HasReader() || user < 1000 {
+            self.denied(user, 0)
+            return
+        }
+        if !listener.Adopt(user, public) return
+        self.SetReader(public) else {
+            return
+        }
+        self.Say(LogRecordOf(LogCollector, LogReady, u64.From(user)))
+    }
+
+    // Takes one datagram: records, or the key of a reader.
+    fn take(
+        &self,
+        user u32,
+        data bytes.Bytes,
+        &listener ClaimListener
+    ) void {
+        if LengthOf(data) == 34 && littleAt(data, 0, 2) == 17_407 {
+            const public = data.Slice(2, 34) else {
+                return
+            }
+            self.claim(user, public, &listener)
+            return
+        }
+        var reader = logReaderOf(data)
+        const records = reader.records() else {
+            return
+        }
+        for record in records {
+            if self.Dictionary.Allowed(user, record.Component) {
+                self.Say(record.Clone())
+            } else {
+                self.denied(user, record.Component)
+            }
+        }
+    }
+
+    fn receive(&self, socket i32, &listener ClaimListener) void {
+        const came = linux.ReceiveDatagram(socket, MaxLogPayload) else {
+            return
+        }
+        if !came.Sender.Known return
+        self.take(came.Sender.User, came.Data, &listener)
+    }
+
+    // Takes records on a socket until `stop` has something to read. Each
+    // datagram holds one or more records; the moment they come counts, not
+    // the one they carry. What waits is written after `pause`
+    // milliseconds, counted from the first record.
+    fn Serve(
+        &self,
+        path String,
+        stop i32,
+        pause i64,
+        &listener ClaimListener
+    ) Result<void, String> {
+        const socket = logSocket(path)?
+        const waiter = linux.NewPoller() else error {
+            return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+        }
+        watched(waiter, socket.descriptor, 1)?
+        watched(waiter, stop, 2)?
+        var due i64 = -1
+        if self.Waiting() {
+            due = milliseconds() + pause
+        }
+        while true {
+            const left = due - milliseconds()
+            const limit = left if left > 0 else 0
+            const ready = waiter.Wait(limit if due >= 0 else -1) else {
+                continue
+            }
+            if ready.Token == 2 && !ready.TimedOut break
+            if ready.TimedOut {
+                due = -1
+                self.write()
+                continue
+            }
+            self.receive(socket.descriptor, &listener)
+            if !self.Waiting() {
+                due = -1
+            } else if due < 0 {
+                due = milliseconds() + pause
+            }
+        }
+        self.Flush()
+    }
+
+    fn write(&self) void {
+        match self.Flush() {
+            Ok: {}
+            // The records stay, and the next ones try again.
+            Err(_): {}
+        }
+    }
+}
+
+fn watched(
+    waiter linux.Poller,
+    descriptor i32,
+    token u64
+) Result<void, String> {
+    waiter.Watch(descriptor, token) else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    .Ok
+}
+
+// Binds the socket of the collector, open to every user.
+fn logSocket(path String) Result<own openFile, String> {
+    MakeDirectories(ParentOf(path))?
+    forget(path)
+    const descriptor = linux.BindLocal(path) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(f"listen unixgram ${path}: bind: ${words}")
+    }
+    const socket = own openFile { descriptor }
+    linux.ChangeMode(path, 438) else error {
+        return .Err(gofiles.PathFailure("chmod", path, error))
+    }
+    linux.WantSenders(descriptor) else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    .Ok(socket)
+}
+
+// Counts the milliseconds since 1970.
+fn wallMilliseconds() u64 {
+    linux.ClockMicroseconds() / 1000
+}
+
+// Makes a collector without records.
+fn NewCollector($ring LogRing, $dictionary LogDictionary, boot u64) Collector {
+    Collector {
+        Ring = ring
+        Dictionary = dictionary
+        Reader = bytes.FromText("")
+        Boot = boot
+        Counter = 0
+        pending = NewLogPayload(0)
+        size = 0
+        last = 0
+        held = array.New<own bytes.Bytes>()
+    }
+}
+
+// Makes a new key for the reader of a log.
+fn NewLogKey() Result<own crypto.X25519Key, String> {
+    const key = crypto.NewX25519Key() else error {
+        return .Err(logCryptoFailure(error))
+    }
+    .Ok(key)
+}

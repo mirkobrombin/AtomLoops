@@ -1,0 +1,47 @@
+format foundation.lock/v1
+root atombuild 1.0.0
+target linux
+package atomcore 1.0.0 sha256:7b64cb8d5da81582aed55a295f2500b8ae4f2c35f1f6ed67a8feb4080e687438 path ../core
+package bitops 0.1.2 sha256:aa03eaace72b3231ef5a5db6c35fe5a1bb31cf0ab056a30993aed044ca605188 registry foundation
+package bootkit 0.1.0 sha256:66b5aeb60c1da0deb450ae0637eea54e3cd40e590b10a9412c12b35079fc1b50 path ../boot
+package crypto 0.1.7 sha256:7d2eb4e6dbaa831af3ba64a87f5b05b9579e86afdb9a61bf9f56cbdf45ce7607 registry foundation
+package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
+package flags 0.1.0 sha256:dc5caa461a424752301eba68285ed3f178807d76bd03533aaef511b236ee6c75 registry foundation
+package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854ea620362630 registry foundation
+package gofiles 0.1.3 sha256:ef3fd058f1b6b1bb710e8caf260c857ff53e68900a666602bbdf1e2a6214d483 registry foundation
+package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
+package linux 0.2.21 sha256:1f4ed9bc27ee03a3fe6b619148c4583ab5f3bcd9b47a2c003fc79cf567e3185d registry foundation
+package octets 0.1.5 sha256:e4846da215d3abcac6be82613f2a97f2bbb91a00f7f258f76017457e9f6ad2c5 registry foundation
+package sha2 0.1.1 sha256:d83b1e97e6c1daedde2f3790f982e46ab019f9ff9267298a57e29feae23cf426 registry foundation
+package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
+edge atombuild atomcore
+edge atombuild flate
+edge atombuild gofiles
+edge atombuild gojson
+edge atombuild linux
+edge atombuild texts
+edge atomcore bootkit
+edge atomcore crypto
+edge atomcore flags
+edge atomcore flate
+edge atomcore gofiles
+edge atomcore gojson
+edge atomcore linux
+edge atomcore sha2
+edge atomcore sysfiles
+edge atomcore texts
+edge bootkit ed25519
+edge bootkit linux
+edge bootkit texts
+edge crypto texts
+edge flags texts
+edge flate texts
+edge gofiles linux
+edge gofiles texts
+edge gojson texts
+edge linux texts
+edge sha2 bitops
+edge sha2 octets
+edge sysfiles linux
+edge sysfiles texts

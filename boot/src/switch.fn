@@ -1,0 +1,156 @@
+package bootkit
+
+import linux
+import std.fs
+import std.text
+import texts
+
+fn mountListed(mounts String, target String) bool {
+    var position u64 = 0
+    const size = text.ByteLen(mounts)
+    while position < size {
+        var end = position
+        while end < size && ByteAt(mounts, end) != 10 {
+            end += 1
+        }
+        const fields = texts.Fields(Slice(mounts, position, end))
+        if fields.Len() >= 2 && fields.Is(1, target) return true
+        position = end + 1
+    }
+    false
+}
+
+// Returns which of /dev, /proc, /sys and /run are mounted, in the order they
+// are moved into the new root.
+fn carriedMounts(mounts String) texts.List {
+    var out = texts.NewList()
+    if mountListed(mounts, "/dev") {
+        out.Append("/dev")
+    }
+    if mountListed(mounts, "/proc") {
+        out.Append("/proc")
+    }
+    if mountListed(mounts, "/sys") {
+        out.Append("/sys")
+    }
+    if mountListed(mounts, "/run") {
+        out.Append("/run")
+    }
+    out
+}
+
+// Lists the names in a directory; an unreadable one is empty.
+fn ChildNames(directory String) texts.List {
+    var names = texts.NewList()
+    const opened = fs.OpenDir(directory) else {
+        return names
+    }
+    var reader = opened
+    var more = true
+    while more {
+        const next = reader.Next() else {
+            return names
+        }
+        match next {
+            None: {
+                more = false
+            }
+            Some(name): names.Append(text.Copy(name))
+        }
+    }
+    names
+}
+
+fn joined(directory String, name String) String {
+    if directory == "/" return "/" + name
+    directory + "/" + name
+}
+
+// Deletes everything under a directory that lives on the given file system,
+// leaving other mounts alone.
+fn removeContents(directory String, device u64) void {
+    const names = ChildNames(directory)
+    var index = 0
+    while index < names.Len() {
+        const path = joined(directory, names.At(index))
+        index += 1
+        const status = linux.LinkStatus(path) else {
+            continue
+        }
+        if status.Device != device continue
+        if status.IsDirectory() {
+            removeContents(path, device)
+            // It may not be there, which is as good.
+            discard fs.RemoveEmptyDirectory(path)
+            continue
+        }
+        removeQuietly(path)
+    }
+}
+
+// Returns the mounts of this process, one a line.
+fn MountTable() String {
+    const mounts = fs.ReadTextSync("/proc/mounts", 1048576) else {
+        return ""
+    }
+    mounts
+}
+
+fn initramfsMagic(magic u64) bool {
+    magic == 2240043254 || magic == 16914836
+}
+
+// Builds the argument vector `Execute` takes: every entry followed by a NUL
+// byte.
+fn argumentVector(program String, arguments [String]) String {
+    var vector = program + "\0"
+    for argument in arguments {
+        vector += argument
+        vector += "\0"
+    }
+    vector
+}
+
+// Frees the initramfs, moves /dev, /proc, /sys and /run into the new root,
+// makes it the root and runs init there with the given argument vector. It
+// only returns when that fails.
+fn SwitchRoot(init String, vector String) String {
+    const current = linux.Status("/") else error {
+        return linux.Describe(error)
+    }
+    const target = linux.Status(NewRoot()) else error {
+        return linux.Describe(error)
+    }
+    if current.Device == target.Device {
+        return NewRoot() + " is not a separate mount"
+    }
+    const magic = linux.FilesystemMagic("/") else error {
+        return linux.Describe(error)
+    }
+    if !initramfsMagic(magic) return "the current root is not an initramfs"
+    const carried = carriedMounts(MountTable())
+    var index = 0
+    while index < carried.Len() {
+        const mount = carried.At(index)
+        const moved = Move(mount, NewRoot() + mount)
+        match moved {
+            Ok: {}
+            Err(reason): Unmount(mount)
+        }
+        index += 1
+    }
+    linux.ChangeDirectory(NewRoot()) else error {
+        return linux.Describe(error)
+    }
+    removeContents("/", current.Device)
+    linux.Mount(".", "/", "", linux.MoveMount(), "") else error {
+        return linux.Describe(error)
+    }
+    linux.ChangeRoot(".") else error {
+        return linux.Describe(error)
+    }
+    linux.ChangeDirectory("/") else error {
+        return linux.Describe(error)
+    }
+    linux.Describe(linux.Execute(init, vector))
+}

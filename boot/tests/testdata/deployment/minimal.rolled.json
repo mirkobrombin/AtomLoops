@@ -1,0 +1,48 @@
+{
+  "rootfs": {
+    "current": "v400",
+    "pending": "",
+    "rollback": "",
+    "boot_attempts": 0,
+    "max_attempts": 0,
+    "last_known_good": "",
+    "last_known_good_at": ""
+  },
+  "kernelcache": {
+    "current_version": 400,
+    "pending_version": 0,
+    "state": "stable",
+    "stable_boots": 0,
+    "stable_threshold": 0,
+    "format": ""
+  },
+  "firmware": {
+    "bundles": null
+  },
+  "recovery": {
+    "version": "",
+    "path": "",
+    "last_updated": ""
+  },
+  "security": {
+    "level": 0,
+    "dm_verity": false,
+    "secure_boot": false,
+    "ima": false,
+    "signing_cert": "",
+    "remote_attestation": false
+  },
+  "anti_rollback": {
+    "hardware": "",
+    "counter_value": 0,
+    "last_updated": ""
+  },
+  "orphan_homes": null,
+  "recovery_entry": "",
+  "meta": {
+    "schema_version": 0,
+    "device_id": "",
+    "channel": "",
+    "last_update_check": ""
+  }
+}

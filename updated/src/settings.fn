@@ -1,0 +1,227 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+// The record of the installed releases is beside the images it describes.
+// The program that confirms a boot and the one that starts the system read
+// the same file.
+const defaultRecord = "/boot/rootfs/deployment.json"
+
+const defaultImages = "/boot/rootfs"
+
+const defaultKernels = "/boot/efi/EFI/atom"
+
+const defaultFirmware = "/boot/firmware"
+
+const defaultStageLock = "/run/updated-stage.lock"
+
+const defaultState = "/run/updated/status.json"
+
+const defaultHistory = "/var/lib/updated/history.json"
+
+const defaultSeen = "/var/lib/updated/seen.json"
+
+// How the program was started. A copy goes to every job.
+struct settings {
+    machine atomcore.Machine
+    // Holds the digits of the key every release is checked with.
+    root String
+    feed String
+    socket String
+    current String
+    state String
+    record String
+    dirs atomcore.StageDirs
+    stageLock String
+    history String
+    register i32
+    channels channels
+    policy String
+    seen String
+    loaderAuto String
+    downloadOff String
+    sharing sharing
+
+    fn Clone(self) settings {
+        settings {
+            machine = self.machine.Clone()
+            root = text.Copy(self.root)
+            feed = text.Copy(self.feed)
+            socket = text.Copy(self.socket)
+            current = text.Copy(self.current)
+            state = text.Copy(self.state)
+            record = text.Copy(self.record)
+            dirs = self.dirs.Clone()
+            stageLock = text.Copy(self.stageLock)
+            history = text.Copy(self.history)
+            register = self.register
+            channels = self.channels.Clone()
+            policy = text.Copy(self.policy)
+            seen = text.Copy(self.seen)
+            loaderAuto = text.Copy(self.loaderAuto)
+            downloadOff = text.Copy(self.downloadOff)
+            sharing = self.sharing.Clone()
+        }
+    }
+
+    // Returns the address of the feed that is followed.
+    fn feedAddress(self) String {
+        const chosen = self.channels.feed()
+        if chosen != "" return chosen
+        text.Copy(self.feed)
+    }
+
+    // Returns the address of the release description in that feed.
+    fn manifest(self) String {
+        withoutSlash(self.feedAddress()) + "/manifest.json"
+    }
+
+    // Returns the version that is installed.
+    fn installed(self) String {
+        if self.current != "" return text.Copy(self.current)
+        installedVersion(self.record)
+    }
+
+    fn errand(self) atomcore.Errand {
+        atomcore.NewErrand(
+            self.machine,
+            self.record,
+            self.dirs,
+            self.manifest(),
+            keyOf(self.root),
+            atomcore.UnixNow()
+        )
+    }
+}
+
+fn withoutSlash(address String) String {
+    var end = text.ByteLen(address)
+    while end > 0 && texts.ByteAt(address, end - 1) == 47 {
+        end -= 1
+    }
+    texts.Slice(address, 0, end)
+}
+
+fn noSettings() settings {
+    settings {
+        machine = atomcore.ThisMachine()
+        root = rootKeyDigits
+        feed = ""
+        socket = ""
+        current = ""
+        state = ""
+        record = defaultRecord
+        dirs = atomcore.NoSlots()
+        stageLock = ""
+        history = ""
+        register = 0
+        channels = noChannels()
+        policy = ""
+        seen = ""
+        loaderAuto = ""
+        downloadOff = ""
+        sharing = noSharing()
+    }
+}
+
+fn addRecord(&command atomcore.CommandLine) void {
+    command.Text("wal", defaultRecord, "deployment WAL path")
+}
+
+fn addFeed(&command atomcore.CommandLine) void {
+    command.Text("feed", "", "update feed base URL")
+    command.Text(
+        "current",
+        "",
+        "installed version (default: read deployment)"
+    )
+    command.Text(
+        "channels",
+        "",
+        "selectable feeds as name=url,name=url; the first is the default"
+    )
+    command.Text(
+        "channel-file",
+        "",
+        "file holding the selected channel name"
+    )
+}
+
+fn addSlots(&command atomcore.CommandLine, verb String) void {
+    command.Text("rootfs-dir", defaultImages, f"rootfs slot ${verb}dir")
+    command.Text("esp-dir", defaultKernels, f"ESP kernelcache ${verb}dir")
+}
+
+fn addFirmwareSlot(&command atomcore.CommandLine, value String) void {
+    command.Text(
+        "firmware-dir",
+        value,
+        "firmware add-on track staging dir"
+    )
+}
+
+fn addLock(&command atomcore.CommandLine) void {
+    command.Text(
+        "stage-lock",
+        defaultStageLock,
+        "cross-process update staging lock"
+    )
+}
+
+fn addHold(&command atomcore.CommandLine) void {
+    command.Text(
+        "policy",
+        "",
+        "managed policy file (JSON object of strings) holding " +
+        "updates.defer-days and updates.window"
+    )
+    command.Text(
+        "seen",
+        defaultSeen,
+        "when each release was first offered, for deferral"
+    )
+}
+
+// Takes the channels, unless a feed was named on the command line itself.
+fn chosenChannels(command atomcore.CommandLine) Result<channels, String> {
+    if command.Given("feed") return .Ok(noChannels())
+    parseChannels(
+        command.Flags.Text("channels"),
+        command.Flags.Text("channel-file")
+    )
+}
+
+fn feedSettings(command atomcore.CommandLine) Option<settings> {
+    var out = noSettings()
+    out.feed = command.Flags.Text("feed")
+    out.current = command.Flags.Text("current")
+    out.record = command.Flags.Text("wal")
+    const list = chosenChannels(command) else reason {
+        atomcore.Note("updated: " + reason)
+        return .None
+    }
+    out.channels = list
+    if out.feedAddress() == "" {
+        atomcore.Note(
+            "updated: no update feed configured: pass --feed or --channels"
+        )
+        return .None
+    }
+    .Some(out)
+}
+
+fn slotsOf(command atomcore.CommandLine) atomcore.StageDirs {
+    atomcore.StageDirs {
+        Rootfs = command.Flags.Text("rootfs-dir")
+        ESP = command.Flags.Text("esp-dir")
+        Firmware = ""
+    }
+}
+
+fn wholeSlotsOf(command atomcore.CommandLine) atomcore.StageDirs {
+    var dirs = slotsOf(command)
+    dirs.Firmware = command.Flags.Text("firmware-dir")
+    dirs
+}

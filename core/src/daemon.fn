@@ -1,0 +1,302 @@
+package atomcore
+
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+// Writes a line on the error output, where the journal takes it.
+fn Note(line String) void {
+    const words = bytes.FromText(line + "\n")
+    linux.WriteAll(2, words) else {
+        // There is nowhere left to say it.
+        return
+    }
+}
+
+// Makes the record of a device that boots its first release.
+fn InitDeployment(
+    wal String,
+    device String,
+    version String,
+    now i64
+) Result<String, String> {
+    SaveDeployment(NewDeployment(device, version, now), wal)?
+    .Ok(f"initialized WAL ${wal}: current=${version} device=${device}")
+}
+
+fn healthChecks(directory String) Result<texts.List, String> {
+    var out = texts.NewList()
+    if !exists(directory)? return .Ok(out)
+    const names = sysfiles.Children(directory).Sorted()
+    for index in 0..names.Len() {
+        const path = JoinPath(directory, names.At(index))
+        const status = linux.LinkStatus(path) else {
+            continue
+        }
+        if status.IsDirectory() || !status.IsExecutable() continue
+        out.Append($path)
+    }
+    .Ok(out)
+}
+
+methods Machine {
+    // Runs every program of a directory in name order; each has to end
+    // well, in time. Checks are optional: without the directory, or with
+    // nothing in it to run, the system counts as healthy, or every update
+    // of a system without checks would go back.
+    fn RunHealthChecks(self, directory String) Result<void, String> {
+        const checks = healthChecks(directory)?
+        for index in 0..checks.Len() {
+            const path = checks.At(index)
+            const name = sysfiles.Base(path)
+            var tool = linux.NewTool(path, path + "\0")
+            tool.Environment = linux.Environment()
+            tool.Timeout = self.HealthTimeout
+            const end = linux.RunTool(tool) else error {
+                const number = linux.ErrorNumber(error)
+                return .Err(
+                    f"${name}: fork/exec ${path}: " + linux.ErrorText(number)
+                )
+            }
+            if !end.Succeeded() return .Err(name + ": " + endWords(end))
+        }
+        .Ok
+    }
+}
+
+// A crash between the record and the counter leaves the counter behind:
+// any later start brings it up again.
+fn catchUp(store CounterStore, record Deployment) void {
+    if record.AntiRollback.CounterValue <= 0 return
+    const floor = u64.From(record.AntiRollback.CounterValue) else {
+        return
+    }
+    const current = store.Read() else {
+        return
+    }
+    if current >= floor return
+    match store.Advance(floor) {
+        Ok: {}
+        // The next start tries again.
+        Err(_): {}
+    }
+}
+
+fn outcomeOf($result Result<String, String>) ProbeReport {
+    match result {
+        Ok(line): ProbeReport { Text = line Failure = "" }
+        Err(reason): ProbeReport { Text = "" Failure = reason }
+    }
+}
+
+fn settleStable(
+    machine Machine,
+    record Deployment,
+    store CounterStore,
+    dirs StageDirs
+) Result<String, String> {
+    catchUp(store, record)
+    const loader = outcomeOf(HandleLoaderCandidate(machine, dirs))
+    match RepairRecoverySlot(dirs) {
+        Ok(line): {
+            if line != "" {
+                Note("atomd: " + line)
+            }
+        }
+        Err(reason): Note("atomd: " + reason)
+    }
+    writeBootStateOf(record, dirs) else reason {
+        return .Err("stable boot-state reconciliation failed: " + reason)
+    }
+    linux.Sync()
+    CleanupNextSlots(dirs)
+    linux.Sync()
+    if loader.Failure != "" return .Err(text.Copy(loader.Failure))
+    if loader.Text != "" return .Ok("stable: " + loader.Text)
+    .Ok("stable: no candidate in flight, nothing to confirm")
+}
+
+// Takes the attempts left from the boot state of the loader, which spent
+// them. Reports whether the boot state said anything of use.
+fn reconcileAttempts(&record Deployment, dirs StageDirs) bool {
+    if dirs.ESP == "" return false
+    const state = ReadBootState(bootStatePath(dirs)) else {
+        return false
+    }
+    if state.Target == "active" {
+        record.RootFS.BootAttempts = 0
+        return true
+    }
+    const spent = state.Target == "next" && state.Trial &&
+        state.Attempts <= record.RootFS.BootAttempts
+    if spent {
+        record.RootFS.BootAttempts = state.Attempts
+    }
+    spent
+}
+
+fn recordFallback(
+    &record Deployment,
+    running RunningRoot,
+    wal String,
+    dirs StageDirs
+) Result<String, String> {
+    const candidate = text.Copy(record.RootFS.Pending)
+    record.Kernelcache.StableBoots = 0
+    const reconciled = reconcileAttempts(&record, dirs)
+    var exhausted = record.RootFS.BootAttempts <= 0
+    if !reconciled {
+        exhausted = record.DecrementBootAttempt()
+    }
+    if exhausted {
+        record.Rollback()
+    }
+    writeBootStateOf(record, dirs) else reason {
+        return .Err(
+            f"candidate ${candidate} fallback boot-state commit failed: " +
+            reason
+        )
+    }
+    linux.Sync()
+    SaveDeployment(record, wal)?
+    if exhausted {
+        CleanupNextSlots(dirs)
+        linux.Sync()
+    }
+    .Ok(
+        f"candidate ${candidate} did NOT boot (booted identity version=" +
+        f"${running.Version} hash=${running.VerityHash}, pending " +
+        f"version=${record.RootFS.Pending} " +
+        f"hash=${record.RootFS.PendingHash}); failed attempt recorded " +
+        f"(exhausted=${exhausted})"
+    )
+}
+
+fn recordTrial(
+    record Deployment,
+    wal String,
+    dirs StageDirs
+) Result<String, String> {
+    const candidate = text.Copy(record.RootFS.Pending)
+    writeBootStateOf(record, dirs) else reason {
+        return .Err(
+            f"candidate ${candidate} trial boot-state commit failed: " + reason
+        )
+    }
+    linux.Sync()
+    SaveDeployment(record, wal)?
+    .Ok(
+        f"good boot recorded for candidate ${candidate} " +
+        f"(${record.Kernelcache.StableBoots}/" +
+        f"${record.Kernelcache.StableThreshold} stable)"
+    )
+}
+
+// Confirms the start of the system, once it is up. With a candidate in
+// flight it runs the health checks and counts a good start, and enough of
+// them make the candidate the installed release. A candidate that fails
+// them while it runs is given up at once; one that did not even start
+// loses an attempt.
+fn BootSuccess(
+    machine Machine,
+    wal String,
+    health String,
+    store CounterStore,
+    dirs StageDirs,
+    now i64
+) Result<String, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    if !record.HasPending() return settleStable(machine, record, store, dirs)
+    machine.RunHealthChecks(health) else reason {
+        if !machine.runsCandidate(record) {
+            return .Err(
+                "health gate failed, candidate left unconfirmed: " + reason
+            )
+        }
+        abandonCandidate(&record, wal, dirs, reason)?
+        return .Ok("")
+    }
+    if !machine.runsCandidate(record) {
+        return recordFallback(&record, machine.Booted(), wal, dirs)
+    }
+    const candidate = text.Copy(record.RootFS.Pending)
+    if !record.RecordGoodBoot(true, now) return recordTrial(record, wal, dirs)
+    commitPromotion(record, wal, dirs, "candidate " + candidate)?
+    armCounter(store, record, candidate)?
+    .Ok(
+        f"candidate ${candidate} promoted to last_known_good " +
+        f"(anti-rollback counter ${record.AntiRollback.CounterValue})"
+    )
+}
+
+// Marks a version as the candidate, in the record alone.
+fn DeployVersion(wal String, version String) Result<String, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    record.Deploy(version)
+    SaveDeployment(record, wal)?
+    .Ok(
+        f"staged candidate ${version} " +
+        f"(boot_attempts=${record.RootFS.BootAttempts}); " +
+        "reboot to try it"
+    )
+}
+
+// Gives up any candidate and goes back to the last good release.
+fn RollbackDeployment(wal String, dirs StageDirs) Result<String, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    record.Rollback()
+    writeBootStateOf(record, dirs) else reason {
+        return .Err("rollback boot-state commit failed: " + reason)
+    }
+    SaveDeployment(record, wal)?
+    .Ok("rolled back to " + record.RootFS.Current)
+}
+
+fn pendingLine(record Deployment) String {
+    const kernel = f"${record.Kernelcache.StableBoots}/" +
+        f"${record.Kernelcache.StableThreshold}"
+    if !record.HasPending() return f"none (${record.Kernelcache.State})"
+    f"${record.RootFS.Pending} (boot_attempts " +
+        f"${record.RootFS.BootAttempts}/${record.RootFS.MaxAttempts}, " +
+        f"stable ${kernel})"
+}
+
+fn firmwareLines(record Deployment) String {
+    if record.Firmware.Len() == 0 return "\nfirmware:        none"
+    var out = ""
+    for index in 0..record.Firmware.Len() {
+        const bundle = record.Firmware.At(index)
+        out += f"\nfirmware[${bundle.Name}]:    " +
+            f"current v${bundle.CurrentVersion}"
+        if !record.HasPendingFirmware(bundle.Name) {
+            out += " (no candidate)"
+            continue
+        }
+        out += f", pending v${bundle.PendingVersion} (probes " +
+            f"${bundle.ProbeConfirms}/${bundle.StableThreshold})"
+    }
+    out
+}
+
+// Describes the record for a person to read.
+fn DeploymentStatus(wal String) Result<String, String> {
+    const record = LoadDeployment(wal)?
+    const root = text.Copy(record.RootFS.LastKnownGood)
+    .Ok(
+        f"current:         ${record.RootFS.Current} " +
+        f"(kc ${record.Kernelcache.CurrentVersion})\n" +
+        f"pending:         ${pendingLine(record)}\n" +
+        f"rollback:        ${record.RootFS.Rollback}\n" +
+        f"last_known_good: ${root} (${record.RootFS.LastKnownGoodAt})\n" +
+        f"recovery:        ${record.Recovery.Version}\n" +
+        f"security level:  L${record.Security.Level}\n" +
+        f"anti-rollback:   ${record.AntiRollback.Hardware} " +
+        f"counter=${record.AntiRollback.CounterValue}" +
+        firmwareLines(record)
+    )
+}

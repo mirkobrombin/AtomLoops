@@ -1,0 +1,319 @@
+package atomcore
+
+import flate
+import gofiles
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+// Bits of the attributes of a boot partition, as Qualcomm's bootloader
+// reads them.
+const slotActive u64 = 1_125_899_906_842_624
+const slotRetries u64 = 15_762_598_695_796_736
+const slotSuccessful u64 = 18_014_398_509_481_984
+const slotUnbootable u64 = 36_028_797_018_963_968
+
+fn wordAt(data bytes.Bytes, offset u64, size u64) u64 {
+    var value u64 = 0
+    var index = size
+    while index > 0 {
+        index -= 1
+        const byte = data.At(offset + index) else 0
+        value = value * 256 + byte
+    }
+    value
+}
+
+// Returns the bytes with a little-endian number written at a place.
+fn withWord(
+    data bytes.Bytes,
+    offset u64,
+    size u64,
+    value u64
+) own bytes.Bytes {
+    const builder = bytes.NewBuilder(LengthOf(data)) else {
+        panic("out of memory")
+    }
+    var out = builder
+    out.Write(data) else {
+        panic("out of memory")
+    }
+    var left = value
+    for index in 0..size {
+        out.SetByte(offset + index, left % 256) else {
+            panic("a number does not fit in its place")
+        }
+        left = left / 256
+    }
+    const changed = out.Finish() else {
+        panic("out of memory")
+    }
+    changed
+}
+
+fn checksumOf(data bytes.Bytes) u64 {
+    u64.From(flate.Crc32(data))
+}
+
+fn readPart(
+    path String,
+    offset u64,
+    size u64
+) Result<own bytes.Bytes, String> {
+    const data = linux.ReadRange(path, offset, size) else error {
+        return .Err(gofiles.PathFailure("read", path, error))
+    }
+    if LengthOf(data) == size return .Ok(data)
+    .Err("EOF")
+}
+
+fn writePart(
+    path String,
+    offset u64,
+    data bytes.Bytes
+) Result<void, String> {
+    linux.WriteRange(path, offset, data) else error {
+        return .Err(gofiles.PathFailure("write", path, error))
+    }
+    .Ok
+}
+
+// One of the two partition tables of a disk.
+struct partitionTable {
+    sector u64
+    header own bytes.Bytes
+    entries own bytes.Bytes
+    place u64
+    count u64
+    width u64
+
+    fn find(self, name String) Option<u64> {
+        for index in 0..self.count {
+            if self.nameOf(index) == name return .Some(index)
+        }
+        .None
+    }
+
+    // Reads a UTF-16 name; the ones looked for are plain letters.
+    fn nameOf(self, index u64) String {
+        const start = index * self.width + 56
+        const builder = bytes.NewBuilder(36) else {
+            return ""
+        }
+        var out = builder
+        for unit in 0..36 {
+            const place = u64.From(unit) else 0
+            const value = wordAt(self.entries, start + place * 2, 2)
+            if value == 0 break
+            out.WriteByte(value if value < 128 else 63) else {
+                return ""
+            }
+        }
+        const data = out.Finish() else {
+            return ""
+        }
+        texts.Lossy(data)
+    }
+
+    fn attributes(self, index u64) u64 {
+        wordAt(self.entries, index * self.width + 48, 8)
+    }
+
+    fn mark(&self, index u64, value u64) void {
+        const place = index * self.width + 48
+        self.entries = withWord(self.entries, place, 8, value)
+    }
+
+    // Writes the table with its checksums made anew.
+    fn write(&self, path String) Result<void, String> {
+        const sum = checksumOf(self.entries)
+        const size = wordAt(self.header, 12, 4)
+        const listed = withWord(self.header, 88, 4, sum)
+        const blank = withWord(listed, 16, 4, 0)
+        const checked = blank.Slice(0, size) else {
+            return .Err("GPT header cannot be read")
+        }
+        self.header = withWord(blank, 16, 4, checksumOf(checked))
+        writePart(path, self.place * self.sector, self.entries)?
+        const itself = wordAt(self.header, 24, 8)
+        writePart(path, itself * self.sector, self.header)
+    }
+}
+
+fn readTable(
+    path String,
+    sector u64,
+    place u64
+) Result<own partitionTable, String> {
+    const header = readPart(path, place * sector, sector)?
+    if wordAt(header, 0, 8) != 6_075_990_659_671_082_565 {
+        return .Err("no GPT header")
+    }
+    const size = wordAt(header, 12, 4)
+    if size < 92 || size > sector {
+        return .Err(f"GPT header size ${size}")
+    }
+    const blank = withWord(header, 16, 4, 0)
+    const checked = blank.Slice(0, size) else {
+        return .Err("GPT header cannot be read")
+    }
+    if checksumOf(checked) != wordAt(header, 16, 4) {
+        return .Err("GPT header checksum mismatch")
+    }
+    const count = wordAt(header, 80, 4)
+    const width = wordAt(header, 84, 4)
+    const sensible = count > 0 && count <= 1024 && width >= 128
+    if !sensible || width > 1024 {
+        return .Err("GPT entry table out of range")
+    }
+    const start = wordAt(header, 72, 8)
+    const entries = readPart(path, start * sector, count * width)?
+    if checksumOf(entries) != wordAt(header, 88, 4) {
+        return .Err("GPT entry table checksum mismatch")
+    }
+    .Ok(own partitionTable {
+        sector
+        header
+        entries
+        place = start
+        count
+        width
+    })
+}
+
+// The active boot slot of a disk, or nothing on a disk without slots.
+struct activeSlot {
+    name String
+    index u64
+}
+
+fn findActive(
+    table partitionTable
+) Result<Option<activeSlot>, String> {
+    const first = table.find("boot_a") else {
+        return .Ok(.None)
+    }
+    const second = table.find("boot_b") else {
+        return .Ok(.None)
+    }
+    const a = table.attributes(first) & slotActive
+    const b = table.attributes(second) & slotActive
+    if a != 0 && b != 0 return .Err("both boot slots are active")
+    if a != 0 return .Ok(.Some(activeSlot { name = "boot_a" index = first }))
+    if b != 0 return .Ok(.Some(activeSlot { name = "boot_b" index = second }))
+    .Err("no boot slot is active")
+}
+
+// Marks the active boot slot of a disk as successful, clears the flag that
+// says it cannot boot and restores its retries, in both partition tables.
+// The backup goes first, so that a power cut leaves one good table. Returns
+// whether anything changed.
+fn MarkSuccessful(path String, sector u64) Result<bool, String> {
+    const first = readTable(path, sector, 1)?
+    var primary = first
+    const second = readTable(
+        path,
+        sector,
+        wordAt(primary.header, 32, 8)
+    ) else reason {
+        return .Err("backup GPT: " + reason)
+    }
+    var backup = second
+    const slot = findActive(primary)? else {
+        return .Ok(false)
+    }
+    const old = primary.attributes(slot.index)
+    var want = old | slotSuccessful | slotRetries
+    if (want & slotUnbootable) != 0 {
+        want -= slotUnbootable
+    }
+    if old == want return .Ok(false)
+    const other = backup.find(slot.name) else {
+        return .Err("backup GPT has no " + slot.name)
+    }
+    primary.mark(slot.index, want)
+    backup.mark(other, want)
+    backup.write(path)?
+    primary.write(path)?
+    .Ok(true)
+}
+
+fn isPartition(directory String, name String) bool {
+    const about = TextOrNothing(JoinPath(directory, "uevent"))
+    text.Contains(about, "\nPARTNAME=" + name + "\n")
+}
+
+fn hasPartition(disk String, name String) bool {
+    const entries = sysfiles.Children(disk)
+    for index in 0..entries.Len() {
+        if isPartition(JoinPath(disk, entries.At(index)), name) return true
+    }
+    false
+}
+
+fn virtualDisk(name String) bool {
+    text.StartsWith(name, "loop") || text.StartsWith(name, "ram") ||
+        text.StartsWith(name, "dm-") || text.StartsWith(name, "zram")
+}
+
+fn sectorOf(disk String) u64 {
+    const path = JoinPath(disk, "queue/logical_block_size")
+    const size = texts.ParseUnsigned(
+        texts.TrimSpace(TextOrNothing(path)),
+        10,
+        64
+    ) else 0
+    size if size > 0 else 512
+}
+
+fn markDisk(
+    sysBlock String,
+    devices String,
+    name String
+) Result<String, String> {
+    const path = JoinPath(devices, name)
+    const sector = sectorOf(JoinPath(sysBlock, name))
+    const changed = MarkSuccessful(path, sector) else reason {
+        return .Err(name + ": " + reason)
+    }
+    linux.SyncPath(path) else error {
+        return .Err(name + ": " + gofiles.PathFailure("sync", path, error))
+    }
+    if !changed return .Ok("")
+    .Ok(f"marked the active boot slot on ${name} successful")
+}
+
+// Finds the disk with the A/B boot partitions and marks its active slot
+// successful. A machine without them is left alone. Returns what was done,
+// or nothing.
+fn MarkBootedSlot(
+    machine Machine,
+    sysBlock String,
+    devices String
+) Result<String, String> {
+    const board = TextOrNothing(machine.DeviceTree)
+    // DEVICE-FIX(gs201): the Pixel bootloader keeps its A/B retry state in
+    // the devinfo partition and abandons a slot no booted system marks
+    // successful
+    if text.Contains(board, "google,gs201") {
+        return markDevinfoSlot(sysBlock, devices, "/proc/bootconfig")
+    }
+    // DEVICE-FIX(msm): Qualcomm's bootloader counts down a retry budget in
+    // the boot partitions' GPT attributes and refuses the slot once it runs
+    // out unless the booted system marks it successful
+    if !text.Contains(board, "qcom,") return .Ok("")
+    const listed = linux.Status(sysBlock) else error {
+        return .Err(gofiles.PathFailure("open", sysBlock, error))
+    }
+    discard listed
+    const disks = sysfiles.Children(sysBlock)
+    for index in 0..disks.Len() {
+        const name = disks.At(index)
+        if virtualDisk(name) continue
+        if !hasPartition(JoinPath(sysBlock, name), "boot_a") continue
+        return markDisk(sysBlock, devices, name)
+    }
+    .Ok("")
+}

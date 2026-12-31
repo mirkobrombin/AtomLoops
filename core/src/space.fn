@@ -1,0 +1,88 @@
+package atomcore
+
+import linux
+import std.format
+import std.text
+import sysfiles
+import texts
+
+// Begins the error of an update that does not fit.
+fn NoSpace() String {
+    "not enough free space"
+}
+
+fn freeBytes(fixed i64, directory String) Option<i64> {
+    if fixed >= 0 return .Some(fixed)
+    const space = linux.SpaceOf(directory) else {
+        return .None
+    }
+    const free = i64.From(space.Free) else {
+        return .Some(9223372036854775807)
+    }
+    .Some(free)
+}
+
+// Refuses a download that cannot fit, before any of it is fetched. What an
+// earlier attempt left behind counts as already stored.
+fn ensureSpace(
+    machine Machine,
+    destination String,
+    size i64
+) Result<void, String> {
+    ensureSpaceWith(machine.FreeBytes, destination, size)
+}
+
+fn ensureSpaceWith(
+    fixed i64,
+    destination String,
+    size i64
+) Result<void, String> {
+    var need = size
+    match fileSize(destination + ".tmp") {
+        Some(stored): {
+            const kept = i64.From(stored) else {
+                return .Ok
+            }
+            need -= kept
+        }
+        None: {}
+    }
+    if need <= 0 return .Ok
+    const directory = ParentOf(destination)
+    const free = match freeBytes(fixed, directory) {
+        Some(found): found
+        None: {
+            return .Ok
+        }
+    }
+    if free >= need return .Ok
+    .Err(
+        NoSpace() + " on " + directory + " for " +
+        sysfiles.Base(destination) + ": needs " + humanSize(need) +
+        ", " + humanSize(free) + " free"
+    )
+}
+
+// Writes a size with one decimal, rounded to the nearest, ties to even.
+fn humanSize(size i64) String {
+    if size < 1024 return format.I64(size) + " B"
+    var divisor i64 = 1024
+    var unit u64 = 0
+    while size / divisor >= 1024 {
+        divisor = divisor * 1024
+        unit += 1
+    }
+    var whole = size / divisor
+    const scaled = (size % divisor) * 10
+    var tenths = scaled / divisor
+    const rest = (scaled % divisor) * 2
+    if rest > divisor || (rest == divisor && tenths % 2 == 1) {
+        tenths += 1
+    }
+    if tenths == 10 {
+        whole += 1
+        tenths = 0
+    }
+    format.I64(whole) + "." + format.I64(tenths) + " " +
+        texts.Slice("KMGTPE", unit, unit + 1) + "B"
+}

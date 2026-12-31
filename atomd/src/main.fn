@@ -1,0 +1,236 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+const version = "dev"
+
+fn usage() i32 {
+    atomcore.Note(
+        "usage: atomd <init|run|recover|stage|boot-success|" +
+        "firmware-confirm|status|deploy|rollback|version> [flags]"
+    )
+    2
+}
+
+fn initRecord(arguments texts.List) i32 {
+    var command = commandNamed("init")
+    command.Text("device-id", "unknown", "device id to record")
+    if const status = command.Read(arguments) return status
+    const release = onlyArgument(command) else {
+        atomcore.Note(
+            "atomd init: needs exactly one <version> (flags before it)"
+        )
+        return 2
+    }
+    report(atomcore.InitDeployment(
+            command.Flags.Text("wal"),
+            command.Flags.Text("device-id"),
+            release,
+            atomcore.UnixNow()
+        ))
+}
+
+fn recover(arguments texts.List) i32 {
+    var command = commandNamed("recover")
+    command.Text("addr", ":7654", "recovery HTTP listen address")
+    command.Text("audit", defaultHistory, "update-history log for /history")
+    addSlots(
+        &command,
+        "rootfs slot dir (for rollback boot-state)",
+        "ESP slot dir (for rollback boot-state)"
+    )
+    if const status = command.Read(arguments) return status
+    const place = command.Flags.Text("addr")
+    atomcore.Say("atomd: recovery API on " + place)
+    const api = atomcore.RecoveryAPI {
+        WAL = command.Flags.Text("wal")
+        History = command.Flags.Text("audit")
+        Dirs = slotsOf(command)
+    }
+    match api.Serve(place) {
+        Ok: 0
+        Err(reason): {
+            atomcore.Note("atomd: " + reason)
+            1
+        }
+    }
+}
+
+fn stage(arguments texts.List) i32 {
+    var command = commandNamed("stage")
+    command.Text("manifest", "", "signed manifest URL to fetch")
+    command.Text(
+        "pubkey",
+        defaultRoot,
+        "root public key file (32 raw bytes)"
+    )
+    command.Text(
+        "revocation",
+        "",
+        "root-signed revocation list URL (empty to skip)"
+    )
+    addSlots(&command, stagedImages, stagedKernels)
+    command.Text("firmware-dir", defaultFirmware, stagedFirmware)
+    if const status = command.Read(arguments) return status
+    if command.Flags.Text("manifest") == "" {
+        atomcore.Note("atomd stage: --manifest URL required")
+        return 2
+    }
+    const root = atomcore.ReadFile(command.Flags.Text("pubkey")) else reason {
+        atomcore.Note("atomd stage: read pubkey: " + reason)
+        return 1
+    }
+    const machine = atomcore.ThisMachine()
+    var errand = atomcore.NewErrand(
+        machine,
+        command.Flags.Text("wal"),
+        slotsOf(command),
+        command.Flags.Text("manifest"),
+        root,
+        atomcore.UnixNow()
+    )
+    errand.Revocation = command.Flags.Text("revocation")
+    var stager = atomcore.NewStager(machine)
+    var watch = atomcore.Unwatched { Idle = true }
+    report(stager.Stage(errand, &watch))
+}
+
+fn showStatus(arguments texts.List) i32 {
+    var command = commandNamed("status")
+    if const status = command.Read(arguments) return status
+    report(atomcore.DeploymentStatus(command.Flags.Text("wal")))
+}
+
+fn deploy(arguments texts.List) i32 {
+    var command = commandNamed("deploy")
+    if const status = command.Read(arguments) return status
+    const release = onlyArgument(command) else {
+        atomcore.Note("atomd deploy: needs exactly one <version>")
+        return 2
+    }
+    report(atomcore.DeployVersion(command.Flags.Text("wal"), release))
+}
+
+fn rollback(arguments texts.List) i32 {
+    var command = commandNamed("rollback")
+    addSlots(
+        &command,
+        "rootfs slot dir (for boot-state)",
+        "ESP slot dir (for boot-state)"
+    )
+    if const status = command.Read(arguments) return status
+    report(atomcore.RollbackDeployment(
+            command.Flags.Text("wal"),
+            slotsOf(command)
+        ))
+}
+
+fn firmwareCommand() atomcore.CommandLine {
+    var command = commandNamed("firmware-confirm")
+    command.Text(
+        "firmware-dir",
+        defaultFirmware,
+        "firmware slot dir (holds per-bundle subdirs)"
+    )
+    command.Text(
+        "bundle",
+        "",
+        "firmware bundle name to confirm; empty applies to every pending " +
+        "bundle"
+    )
+    addMarker(&command, "firmware-confirm is a no-op")
+    command.Switch(
+        "probe-ok",
+        "true if the device-probe bound the candidate firmware clean; false " +
+        "rolls it back"
+    )
+    command.Switch(
+        "probe-mounts",
+        "settle every bundle from whether its verified erofs is mounted " +
+        "this boot"
+    )
+    command.Text(
+        "mounts",
+        "/proc/mounts",
+        "mount table read by --probe-mounts"
+    )
+    command.Text(
+        "mount-prefix",
+        atomcore.FirmwareMountPrefix,
+        "mount point of a bundle, followed by its name"
+    )
+    command
+}
+
+fn probeMounts(command atomcore.CommandLine) i32 {
+    const found = atomcore.FirmwareProbeConfirm(
+        command.Flags.Text("wal"),
+        slotsOf(command),
+        command.Flags.Text("mounts"),
+        command.Flags.Text("mount-prefix"),
+        atomcore.UnixNow()
+    ) else reason {
+        return report(.Err(reason))
+    }
+    if found.Failure != "" return report(.Err(text.Copy(found.Failure)))
+    report(.Ok(text.Copy(found.Text)))
+}
+
+fn confirmFirmware(arguments texts.List) i32 {
+    var command = firmwareCommand()
+    if const status = command.Read(arguments) return status
+    const marker = command.Flags.Text("installed-marker")
+    if !isInstalled(marker) {
+        liveSystem(marker, "firmware-confirm is a no-op")
+        return 0
+    }
+    if command.Flags.On("probe-mounts") return probeMounts(command)
+    const wal = command.Flags.Text("wal")
+    const bundle = command.Flags.Text("bundle")
+    const works = command.Flags.On("probe-ok")
+    const now = atomcore.UnixNow()
+    const dirs = slotsOf(command)
+    if bundle == "" {
+        return report(
+            atomcore.FirmwareBootConfirmAll(wal, dirs, works, now)
+        )
+    }
+    report(atomcore.FirmwareBootConfirm(wal, dirs, bundle, works, now))
+}
+
+fn run(name String, arguments texts.List) i32 {
+    match name {
+        "init": initRecord(arguments)
+        "run": runDaemon(arguments)
+        "recover": recover(arguments)
+        "stage": stage(arguments)
+        "boot-success": bootSuccess(arguments)
+        "recovery": runRecovery(arguments)
+        "loader": runLoader(arguments)
+        "status": showStatus(arguments)
+        "deploy": deploy(arguments)
+        "rollback": rollback(arguments)
+        "firmware-confirm": confirmFirmware(arguments)
+        "version" | "--version" | "-v": {
+            atomcore.Say("atomd " + version)
+            0
+        }
+        _: usage()
+    }
+}
+
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() == 0 return usage()
+    const name = text.Copy(words.At(0))
+    const machine = atomcore.ThisMachine()
+    const places = atomcore.SystemPlaces()
+    const given = places.For("atomd", name, machine.Arch) else reason {
+        atomcore.Note("atomd: defaults: " + reason)
+        return 1
+    }
+    if given.Skip return 0
+    run(name, atomcore.WithDefaults(given.Arguments, wordsAfter(words)))
+}

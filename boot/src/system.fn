@@ -1,0 +1,500 @@
+package bootkit
+
+import linux
+import std.fs
+import std.io
+import std.parse
+import std.text
+import texts
+
+// Writes one line of init diagnostics to standard error.
+fn Logf(message String) void {
+    // There is nowhere to report that to.
+    discard io.WriteStderrText("[init] " + message + "\n")
+}
+
+// A block device as sysfs sees it.
+struct Partition {
+    // Names the device.
+    Device String
+    // Names the disk it is on.
+    Disk String
+    // Holds the name in the partition table.
+    PartName String
+    // Holds the label of its file system.
+    Label String
+    // Holds its number in the partition table.
+    PartUUID String
+
+    // Returns a copy.
+    fn Clone(self) Partition {
+        Partition {
+            Device = text.Copy(self.Device)
+            Disk = text.Copy(self.Disk)
+            PartName = text.Copy(self.PartName)
+            Label = text.Copy(self.Label)
+            PartUUID = text.Copy(self.PartUUID)
+        }
+    }
+}
+
+fn noPartition() Partition {
+    Partition { Device = "" Disk = "" PartName = "" Label = "" PartUUID = "" }
+}
+
+struct partitionNode {
+    value Partition
+    next Option<own partitionNode>
+}
+
+// Inserts keeping the list sorted by device path.
+fn partitionInserted(
+    $node Option<own partitionNode>,
+    $value Partition
+) Option<own partitionNode> {
+    match node {
+        None: .Some(own partitionNode { value = value next = .None })
+        Some(found): {
+            if text.Compare(value.Device, found.value.Device) < 0 {
+                return .Some(
+                    own partitionNode { value = value next = .Some(found) }
+                )
+            }
+            const partitionNode { value as kept next } = found
+            .Some(own partitionNode {
+                value = kept
+                next = partitionInserted($next, $value)
+            })
+        }
+    }
+}
+
+fn partitionAppended(
+    $node Option<own partitionNode>,
+    $value Partition
+) Option<own partitionNode> {
+    match node {
+        None: .Some(own partitionNode { value = value next = .None })
+        Some(found): {
+            const partitionNode { value as kept next } = found
+            .Some(own partitionNode {
+                value = kept
+                next = partitionAppended($next, $value)
+            })
+        }
+    }
+}
+
+fn partitionAt(node Option<own partitionNode>, index i32) Partition {
+    match node {
+        None: noPartition()
+        Some(found): {
+            if index == 0 return found.value.Clone()
+            partitionAt(found.next, index - 1)
+        }
+    }
+}
+
+// An ordered list of block devices.
+struct Partitions {
+    head Option<own partitionNode>
+    count i32
+
+    // Counts the devices.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the device at index.
+    fn At(self, index i32) Partition {
+        partitionAt(self.head, index)
+    }
+
+    // Adds a device at the end.
+    fn Append(&self, $value Partition) void {
+        const previous = replace self.head with .None
+        self.head = partitionAppended($previous, $value)
+        self.count += 1
+    }
+
+    // Adds a device at its place in device path order.
+    fn Insert(&self, $value Partition) void {
+        const previous = replace self.head with .None
+        self.head = partitionInserted($previous, $value)
+        self.count += 1
+    }
+}
+
+// Creates an empty list of devices.
+fn NoPartitions() Partitions {
+    Partitions { head = .None count = 0 }
+}
+
+fn readTrimmed(path String, limit u64) Option<String> {
+    const content = fs.ReadTextSync(path, limit) else {
+        return .None
+    }
+    .Some(Trim(content))
+}
+
+// Drops ASCII white space from both ends.
+fn Trim(value String) String {
+    texts.Trim(value)
+}
+
+// Reports whether a path names anything.
+fn PathExists(path String) bool {
+    const found = fs.Exists(path) else {
+        return false
+    }
+    found
+}
+
+fn ueventValue(name String, key String) String {
+    const content = fs.ReadTextSync(
+        "/sys/class/block/" + name + "/uevent",
+        65536
+    ) else {
+        return ""
+    }
+    const prefix = key + "="
+    var position u64 = 0
+    const size = text.ByteLen(content)
+    while position < size {
+        var end = position
+        while end < size && ByteAt(content, end) != 10 {
+            end += 1
+        }
+        const line = Slice(content, position, end)
+        if text.StartsWith(line, prefix) {
+            return Slice(line, text.ByteLen(prefix), text.ByteLen(line))
+        }
+        position = end + 1
+    }
+    ""
+}
+
+fn hasPartitions(disk String) bool {
+    const opened = fs.OpenDir("/sys/class/block/" + disk) else {
+        return false
+    }
+    var reader = opened
+    var found = false
+    var more = true
+    while more && !found {
+        const next = reader.Next() else {
+            return false
+        }
+        match next {
+            None: {
+                more = false
+            }
+            Some(name): {
+                found = text.StartsWith(name, disk)
+            }
+        }
+    }
+    found
+}
+
+// Returns the name of the disk a partition belongs to, or the device itself
+// when it is a whole disk.
+//
+// A partition is a directory inside its disk under /sys/block.
+fn DiskOf(device String) String {
+    const name = baseName(device)
+    if !PathExists("/sys/class/block/" + name + "/partition") return name
+    const disks = ChildNames("/sys/block")
+    var index = 0
+    while index < disks.Len() {
+        const disk = disks.At(index)
+        if PathExists("/sys/block/" + disk + "/" + name) return disk
+        index += 1
+    }
+    name
+}
+
+fn skippedDevice(name String) bool {
+    text.StartsWith(name, "loop") || text.StartsWith(name, "ram") ||
+        text.StartsWith(name, "dm-") || text.StartsWith(name, "zram")
+}
+
+fn lowerASCII(value String) String {
+    var out = ""
+    var index u64 = 0
+    const size = text.ByteLen(value)
+    while index < size {
+        const code = ByteAt(value, index)
+        if code >= 65 && code <= 90 {
+            out += Slice("abcdefghijklmnopqrstuvwxyz", code - 65, code - 64)
+        } else {
+            out += Slice(value, index, index + 1)
+        }
+        index += 1
+    }
+    out
+}
+
+fn describePartition(name String) Option<Partition> {
+    if skippedDevice(name) return .None
+    const whole = !PathExists("/sys/class/block/" + name + "/partition")
+    if whole && hasPartitions(name) return .None
+    .Some(Partition {
+        Device = "/dev/" + name
+        Disk = DiskOf("/dev/" + name)
+        PartName = ueventValue(name, "PARTNAME")
+        Label = ""
+        PartUUID = lowerASCII(ueventValue(name, "PARTUUID"))
+    })
+}
+
+// Lists the partitions of every disk, and whole disks that carry no
+// partition table, sorted by device path.
+fn ListPartitions() Partitions {
+    var out = NoPartitions()
+    const opened = fs.OpenDir("/sys/class/block") else {
+        return out
+    }
+    var reader = opened
+    var more = true
+    while more {
+        const next = reader.Next() else {
+            return out
+        }
+        match next {
+            None: {
+                more = false
+            }
+            Some(name): {
+                const described = describePartition(name)
+                match described {
+                    None: {}
+                    Some(partition): out.Insert($partition)
+                }
+            }
+        }
+    }
+    out
+}
+
+// Puts the partitions of the disk the loader started from first, keeping the
+// order inside each group.
+fn BootDiskFirst(parts Partitions, partUUID String) Partitions {
+    var disk = ""
+    var index = 0
+    while index < parts.Len() && disk == "" {
+        const candidate = parts.At(index)
+        if partUUID != "" && candidate.PartUUID == partUUID {
+            disk = text.Copy(candidate.Disk)
+        }
+        index += 1
+    }
+    var out = NoPartitions()
+    index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        if disk == "" || candidate.Disk == disk {
+            out.Append($candidate)
+        }
+        index += 1
+    }
+    if disk == "" return out
+    index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        if candidate.Disk != disk {
+            out.Append($candidate)
+        }
+        index += 1
+    }
+    out
+}
+
+// Returns the file backing a loop device, or nothing.
+fn LoopBacking(device String) String {
+    const path = "/sys/class/block/" + baseName(device) + "/loop/backing_file"
+    const found = readTrimmed(path, 4096)
+    match found {
+        None: ""
+        Some(value): text.Copy(value)
+    }
+}
+
+// Reports whether a device starts with a verity superblock.
+fn IsVerityHash(device String) bool {
+    const head = linux.ReadRange(device, 0, 8) else {
+        return false
+    }
+    const size = head.Len() else {
+        return false
+    }
+    if size != 8 return false
+    zeroTrimmed(head, 0, 6) == "verity"
+}
+
+// Mounts a file system, creating the mount point first.
+fn MountAt(
+    source String,
+    target String,
+    kind String,
+    flags u64,
+    data String
+) Result<void, String> {
+    createQuietly(target)
+    linux.Mount(source, target, kind, flags, data) else error {
+        return .Err(
+            "mount " + source + " on " + target + ": " + linux.Describe(error)
+        )
+    }
+    .Ok
+}
+
+// Moves a mount to another place.
+fn Move(source String, target String) Result<void, String> {
+    MountAt(source, target, "", linux.MoveMount(), "")
+}
+
+// Makes a directory tree visible at a second place.
+fn Bind(source String, target String) Result<void, String> {
+    MountAt(source, target, "", linux.BindMount(), "")
+}
+
+// Unmounts a path, ignoring a failure.
+fn Unmount(path String) void {
+    // What needs this mount fails later with its own words.
+    discard linux.Unmount(path, 0)
+}
+
+// Returns the type of the file system mounted last at path, or nothing.
+fn MountedFS(path String) String {
+    const content = fs.ReadTextSync("/proc/mounts", 1048576) else {
+        return ""
+    }
+    var kind = ""
+    var position u64 = 0
+    const size = text.ByteLen(content)
+    while position < size {
+        var end = position
+        while end < size && ByteAt(content, end) != 10 {
+            end += 1
+        }
+        const fields = texts.Fields(Slice(content, position, end))
+        if fields.Len() >= 3 && fields.Is(1, path) {
+            kind = text.Copy(fields.At(2))
+        }
+        position = end + 1
+    }
+    kind
+}
+
+// Names the data file system of a device, `f2fs` or `ext4`, or nothing.
+fn FSType(device String) String {
+    const f2fs = linux.ReadRange(device, 1024, 4) else {
+        return ""
+    }
+    const f2fsSize = f2fs.Len() else {
+        return ""
+    }
+    if f2fsSize == 4 && little(f2fs, 0, 4) == 4076150800 return "f2fs"
+    const ext4 = linux.ReadRange(device, 1080, 2) else {
+        return ""
+    }
+    const ext4Size = ext4.Len() else {
+        return ""
+    }
+    if ext4Size == 2 && little(ext4, 0, 2) == 61267 return "ext4"
+    ""
+}
+
+// Links the standard descriptors and the descriptor directory under dev.
+fn LinkStandardDevices(dev String) void {
+    // A device manager may have made it already.
+    discard linux.SymbolicLink("/proc/self/fd", dev + "/fd")
+    // A device manager may have made it already.
+    discard linux.SymbolicLink("/proc/self/fd/0", dev + "/stdin")
+    // A device manager may have made it already.
+    discard linux.SymbolicLink("/proc/self/fd/1", dev + "/stdout")
+    // A device manager may have made it already.
+    discard linux.SymbolicLink("/proc/self/fd/2", dev + "/stderr")
+}
+
+fn mapperControl() void {
+    if PathExists("/dev/mapper/control") return
+    const numbers = readTrimmed("/sys/class/misc/device-mapper/dev", 64)
+    match numbers {
+        None: {}
+        Some(value): {
+            const colon = text.Find(value, ":")
+            match colon {
+                None: {}
+                Some(index): {
+                    const major = parse.U32(Slice(value, 0, index)) else {
+                        return
+                    }
+                    const minor = parse.U32(
+                        Slice(value, index + 1, text.ByteLen(value))
+                    ) else {
+                        return
+                    }
+                    // A device manager may have made it already.
+                    discard linux.MakeCharacterDevice(
+                        "/dev/mapper/control",
+                        384,
+                        major,
+                        minor
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Mounts /proc, /sys, /dev and /run, creates the device-mapper control node
+// and points standard input and output at the console.
+fn MountEarly() void {
+    const quiet = linux.NoSetUser() | linux.NoDevices() | linux.NoExecute()
+    createQuietly("/proc")
+    createQuietly("/sys")
+    createQuietly("/dev")
+    // What needs this mount fails later with its own words.
+    discard linux.Mount("proc", "/proc", "proc", quiet, "")
+    // What needs this mount fails later with its own words.
+    discard linux.Mount("sysfs", "/sys", "sysfs", quiet, "")
+    // What needs this mount fails later with its own words.
+    discard linux.Mount(
+        "devtmpfs",
+        "/dev",
+        "devtmpfs",
+        linux.NoSetUser(),
+        "mode=0755"
+    )
+    LinkStandardDevices("/dev")
+    // A device manager may have made it already.
+    discard linux.StandardStreams("/dev/console")
+    createQuietly("/dev/mapper")
+    createQuietly("/run")
+    if MountedFS("/run") == "" {
+        const flags = linux.NoSetUser() | linux.NoDevices()
+        // What needs this mount fails later with its own words.
+        discard linux.Mount("tmpfs", "/run", "tmpfs", flags, "mode=0755")
+    }
+    mapperControl()
+}
+
+// Removes a file that may not be there.
+fn removeQuietly(path String) void {
+    match fs.RemoveFile(path) {
+        Ok: {}
+        // Whoever needs it gone checks for it.
+        Err(_): {}
+    }
+}
+
+// Makes a directory that may be there already.
+fn createQuietly(path String) void {
+    match fs.CreateDirectory(path) {
+        Ok: {}
+        // Whoever needs it fails on it later.
+        Err(_): {}
+    }
+}

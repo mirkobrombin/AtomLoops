@@ -1,0 +1,201 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.text
+
+// What an NVMe controller reports about its own health.
+struct DiskHealth {
+    // Names the disk.
+    Device String
+    // Holds the warning bits of the disk.
+    CriticalWarning u64
+    // Holds its temperature in kelvin.
+    TemperatureK u64
+    // Holds the percentage of spare blocks that are left.
+    SpareLeft u64
+    // Holds the percentage of its life that is used.
+    PercentUsed u64
+    // Counts the reads that failed for good.
+    MediaErrors u64
+    // Counts the errors the disk wrote down.
+    ErrorLogEntries u64
+    // Counts the losses of power.
+    UnsafeShutdowns u64
+    // Counts the hours it ran.
+    PowerOnHours u64
+    // Tells that the health log could not be read.
+    Unknown bool
+
+    // Reports whether the controller admits a failure.
+    fn Failing(self) bool {
+        self.CriticalWarning != 0 || self.MediaErrors > 0
+    }
+
+    // Returns a copy.
+    fn Clone(self) DiskHealth {
+        DiskHealth {
+            Device = text.Copy(self.Device)
+            CriticalWarning = self.CriticalWarning
+            TemperatureK = self.TemperatureK
+            SpareLeft = self.SpareLeft
+            PercentUsed = self.PercentUsed
+            MediaErrors = self.MediaErrors
+            ErrorLogEntries = self.ErrorLogEntries
+            UnsafeShutdowns = self.UnsafeShutdowns
+            PowerOnHours = self.PowerOnHours
+            Unknown = self.Unknown
+        }
+    }
+
+    // Renders the health on one line of a rescue report.
+    fn Describe(self) String {
+        if self.Unknown return self.Device + ": SMART log unavailable"
+        var celsius = "0"
+        if self.TemperatureK >= 273 {
+            celsius = format.U64(self.TemperatureK - 273)
+        } else {
+            celsius = "-" + format.U64(273 - self.TemperatureK)
+        }
+        self.Device + ": critical_warning=0x" + twoHex(self.CriticalWarning) +
+            " media_errors=" + format.U64(self.MediaErrors) + " error_log=" +
+            format.U64(self.ErrorLogEntries) + " unsafe_shutdowns=" +
+            format.U64(
+            self.UnsafeShutdowns
+        ) + " used=" + format.U64(self.PercentUsed) +
+            "% spare=" + format.U64(self.SpareLeft) + "% temp=" + celsius +
+            "C power_on_hours=" + format.U64(self.PowerOnHours)
+    }
+}
+
+fn twoHex(value u64) String {
+    hexDigitOf((value / 16) % 16) + hexDigitOf(value % 16)
+}
+
+fn unknownHealth(device String) DiskHealth {
+    DiskHealth {
+        Device = text.Copy(device)
+        CriticalWarning = 0
+        TemperatureK = 0
+        SpareLeft = 0
+        PercentUsed = 0
+        MediaErrors = 0
+        ErrorLogEntries = 0
+        UnsafeShutdowns = 0
+        PowerOnHours = 0
+        Unknown = true
+    }
+}
+
+// Decodes the NVMe SMART health log of a controller.
+fn ParseNVMeSMART(device String, log bytes.Bytes) DiskHealth {
+    const size = log.Len() else {
+        return unknownHealth(device)
+    }
+    if size < 512 return unknownHealth(device)
+    DiskHealth {
+        Device = text.Copy(device)
+        CriticalWarning = at(log, 0)
+        TemperatureK = little(log, 1, 2)
+        SpareLeft = at(log, 3)
+        PercentUsed = at(log, 5)
+        MediaErrors = little(log, 160, 8)
+        ErrorLogEntries = little(log, 176, 8)
+        UnsafeShutdowns = little(log, 144, 8)
+        PowerOnHours = little(log, 128, 8)
+        Unknown = false
+    }
+}
+
+struct healthNode {
+    value DiskHealth
+    next Option<own healthNode>
+}
+
+fn healthAppended(
+    $node Option<own healthNode>,
+    $value DiskHealth
+) Option<own healthNode> {
+    match node {
+        None: .Some(own healthNode { value = value next = .None })
+        Some(found): {
+            const healthNode { value as kept next } = found
+            .Some(
+                own healthNode {
+                value = kept
+                next = healthAppended($next, $value)
+            }
+            )
+        }
+    }
+}
+
+fn healthAt(node Option<own healthNode>, index i32) DiskHealth {
+    match node {
+        None: unknownHealth("")
+        Some(found): {
+            if index == 0 return found.value.Clone()
+            healthAt(found.next, index - 1)
+        }
+    }
+}
+
+// The health of every NVMe controller, in device order.
+struct DiskHealths {
+    head Option<own healthNode>
+    count i32
+
+    // Counts the disks.
+    fn Len(self) i32 {
+        self.count
+    }
+
+    // Returns a copy of the one at a place.
+    fn At(self, index i32) DiskHealth {
+        healthAt(self.head, index)
+    }
+
+    // Adds one at the end.
+    fn Append(&self, $value DiskHealth) void {
+        const previous = replace self.head with .None
+        self.head = healthAppended($previous, $value)
+        self.count += 1
+    }
+}
+
+// Creates an empty list of health reports.
+fn NoDiskHealths() DiskHealths {
+    DiskHealths { head = .None count = 0 }
+}
+
+fn controllerName(name String) bool {
+    if !text.StartsWith(name, "nvme") return false
+    const rest = Slice(name, 4, text.ByteLen(name))
+    if rest == "" || text.Contains(rest, "n") return false
+    const first = ByteAt(rest, 0)
+    first >= 48 && first <= 57
+}
+
+// Reads the health of every NVMe controller.
+fn DisksHealth() DiskHealths {
+    var out = NoDiskHealths()
+    const names = ChildNames("/dev").Sorted()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !controllerName(name) continue
+        const log = linux.NVMeHealthLog("/dev/" + name)
+        match log {
+            Ok(data): out.Append(ParseNVMeSMART(name, data))
+            Err(error): out.Append(unknownHealth(name))
+        }
+    }
+    out
+}
+
+// Reports whether a device is a namespace of the given controller.
+fn onController(device String, controller String) bool {
+    text.StartsWith(baseName(device), controller + "n")
+}

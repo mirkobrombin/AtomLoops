@@ -1,0 +1,120 @@
+package bootkit
+
+import std.bytes
+
+fn put(&builder bytes.Builder, value u64, width u64) void {
+    var rest = value
+    var index u64 = 0
+    while index < width {
+        builder.WriteByte(rest & 255) else {
+            panic("cannot build the fixture")
+        }
+        rest = rest >> 8
+        index += 1
+    }
+}
+
+fn pad(&builder bytes.Builder, until u64) void {
+    const written = builder.Len() else {
+        panic("cannot build the fixture")
+    }
+    var length = written
+    while length < until {
+        put(&builder, 0, 1)
+        length += 1
+    }
+}
+
+fn superblock(
+    version u64,
+    hashType u64,
+    algorithm String,
+    dataBlock u64,
+    hashBlock u64,
+    blocks u64,
+    salted bool
+) own bytes.Bytes {
+    const opened = bytes.NewBuilder(512) else {
+        panic("cannot build the fixture")
+    }
+    var builder = opened
+    builder.Write(bytes.FromText("verity")) else {
+        panic("cannot build the fixture")
+    }
+    pad(&builder, 8)
+    put(&builder, version, 4)
+    put(&builder, hashType, 4)
+    pad(&builder, 32)
+    builder.Write(bytes.FromText(algorithm)) else {
+        panic("cannot build the fixture")
+    }
+    pad(&builder, 64)
+    put(&builder, dataBlock, 4)
+    put(&builder, hashBlock, 4)
+    put(&builder, blocks, 8)
+    put(&builder, 2 if salted else 0, 2)
+    pad(&builder, 88)
+    if salted {
+        put(&builder, 170, 1)
+        put(&builder, 187, 1)
+    }
+    pad(&builder, 512)
+    const done = builder.Finish() else {
+        panic("cannot build the fixture")
+    }
+    done
+}
+
+fn refused(data bytes.Bytes) bool {
+    const parsed = ParseVeritySuperblock(data)
+    match parsed {
+        Ok(value): false
+        Err(reason): true
+    }
+}
+
+test "a superblock becomes the kernel table line" {
+    const parsed = ParseVeritySuperblock(
+        superblock(1, 1, "sha256", 4096, 4096, 1000, true)
+    ) else {
+        fail("a valid superblock was refused")
+    }
+    const upper = "16EE0D030537868FA8D19653365F33C2" +
+        "07009A0DF0E74359338945EFC99EC6F5"
+    const table = VerityTable(parsed, "7:0", "7:1", upper)
+    expect(table == "1 7:0 7:1 4096 4096 1000 1 sha256 " + goodHash() + " aabb")
+}
+
+test "an empty salt is written as a dash" {
+    const parsed = ParseVeritySuperblock(
+        superblock(1, 1, "sha256", 4096, 4096, 1, false)
+    ) else {
+        fail("a valid superblock was refused")
+    }
+    const table = VerityTable(parsed, "a", "b", goodHash())
+    expect(table == "1 a b 4096 4096 1 1 sha256 " + goodHash() + " -")
+}
+
+test "invalid superblocks are refused" {
+    expect(refused(bytes.FromText("notverit")))
+    expect(refused(superblock(2, 1, "sha256", 4096, 4096, 1, false)))
+    expect(refused(superblock(1, 0, "sha256", 4096, 4096, 1, false)))
+    expect(refused(superblock(1, 1, "sha1", 4096, 4096, 1, false)))
+    expect(refused(superblock(1, 1, "sha256", 4095, 4096, 1, false)))
+    expect(refused(superblock(1, 1, "sha256", 4096, 4096, 0, false)))
+    expect(refused(bytes.FromText("verity")))
+}
+
+test "the data partition reserves one percent for root, two gigabytes at most" {
+    expect(F2FSOptions(0) == "gc_merge,atgc,nodiscard")
+    expect(
+        F2FSOptions(
+            68719476736
+        ) == "gc_merge,atgc,nodiscard,reserve_root=167772"
+    )
+    expect(
+        F2FSOptions(
+            1099511627776
+        ) == "gc_merge,atgc,nodiscard,reserve_root=524288"
+    )
+}

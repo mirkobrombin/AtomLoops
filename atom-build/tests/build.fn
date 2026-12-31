@@ -1,0 +1,160 @@
+package main
+
+import atomcore
+import std.bytes
+import std.text
+import texts
+
+const plainCommit = "1111111 fix: repair launch"
+const assistedCommit String = "2222222 docs: explain launch\n\n" +
+    "Assisted-by: Codex:gpt-5\n" +
+    "AI-Scope: Drafted the documentation from the issue description."
+
+fn commitsOf(first String, second String) texts.List {
+    var out = texts.NewList()
+    out.Append(text.Copy(first))
+    if second != "" {
+        out.Append(text.Copy(second))
+    }
+    out
+}
+
+fn problems(body String, commits texts.List) String {
+    texts.Join(disclosureProblems(body, commits), "\n")
+}
+
+test "work without an assistant is accepted" {
+    expect(problems("", commitsOf(plainCommit, "")) == "")
+    const none = "AI assistance: none"
+    expect(problems(none, commitsOf(plainCommit, "")) == "")
+    const trivial = "AI assistance: trivial"
+    expect(problems(trivial, commitsOf(plainCommit, "")) == "")
+}
+
+test "a disclosed commit is accepted" {
+    const body = "Text\r\n  ai Assistance: Disclosed \r\n"
+    expect(problems(body, commitsOf(plainCommit, assistedCommit)) == "")
+}
+
+test "disclosed help needs its trailers" {
+    const found = problems(
+        "AI assistance: disclosed",
+        commitsOf(plainCommit, "")
+    )
+    expect(text.Contains(found, "no commit contains"))
+}
+
+test "the pull request has to match its commits" {
+    const found = problems(
+        "AI assistance: none",
+        commitsOf(assistedCommit, "")
+    )
+    expect(text.StartsWith(found, "Set AI assistance to disclosed"))
+}
+
+test "incomplete and old trailers are refused" {
+    const body = "AI assistance: disclosed"
+    const old = "3333333 docs\n\nAssisted-by: Codex:gpt-5\nAI scope: docs"
+    const found = problems(body, commitsOf(old, ""))
+    expect(text.Contains(found, "3333333 must contain valid"))
+    const bare = "3333333 docs\n\nAssisted-by: Codex\nAI-Scope: docs"
+    expect(problems(body, commitsOf(bare, "")) != "")
+    const wide = "3333333 docs\n\nAssisted-by: a: b\nAI-Scope: docs"
+    expect(problems(body, commitsOf(wide, "")) != "")
+    const alone = "3333333 docs\n\nAssisted-by: Codex:gpt-5"
+    expect(problems(body, commitsOf(alone, "")) != "")
+}
+
+test "unknown and repeated declarations are refused" {
+    const odd = problems(
+        "AI assistance: sometimes",
+        commitsOf(plainCommit, "")
+    )
+    expect(text.Contains(odd, "must be none, trivial, or disclosed"))
+    const twice = problems(
+        "AI assistance: none\nAI assistance: disclosed",
+        commitsOf(plainCommit, "")
+    )
+    expect(text.StartsWith(twice, "Keep one"))
+}
+
+test "a commit is read from a line" {
+    const line = "{\"sha\":\"abc\",\"message\":\"one\\ntwo\"}"
+    const found = commitFrom(line) else reason {
+        panic(reason)
+    }
+    expect(found == "abc one\ntwo")
+    match commitFrom("{") {
+        Ok(_): panic("it was read")
+        Err(_): {}
+    }
+}
+
+test "the root hash is found in the report" {
+    const report = "VERITY header\nUUID:   1\nRoot hash:  \tabc123\n"
+    const found = rootHashIn(report) else ""
+    expect(found == "abc123")
+}
+
+test "partitions are named as the kernel names them" {
+    expect(partitionOf("/dev/sda", 1) == "/dev/sda1")
+    expect(partitionOf("/dev/nvme0n1", 3) == "/dev/nvme0n1p3")
+    const table = partitionTable(64, 500)
+    expect(text.Contains(table, "start=65MiB, size=500MiB"))
+    expect(text.Contains(table, "start=565MiB, type="))
+}
+
+test "libraries are read from ldd" {
+    const report = "\tlinux-vdso.so.1 (0x1)\n" +
+        "\tlibc.so.6 => /lib/libc.so.6 (0x2)\n\t/lib64/ld.so (0x3)\n"
+    const found = texts.Join(librariesIn(report), " ")
+    expect(found == "/lib/libc.so.6 /lib64/ld.so")
+}
+
+test "a module is found whatever compresses it" {
+    var paths = texts.NewList()
+    paths.Append("a/kernel/fs/ext4/ext4.ko.xz")
+    paths.Append("a/kernel/lib/crc16.ko.zst")
+    const found = moduleNamed(paths, "crc16.ko") else ""
+    expect(found == "a/kernel/lib/crc16.ko.zst")
+    expect(moduleNamed(paths, "fs/erofs/erofs.ko").IsNone())
+    expect(unpackLine("x.ko.xz") == "xz -d -f x.ko.xz")
+}
+
+test "a root key takes the place of the one in the source" {
+    const digits = "0123456789abcdef0123456789abcdef" +
+        "0123456789abcdef0123456789abcdef"
+    const source = "const key =\n    \"" + mockHash + "\"\n"
+    const found = withKey(source, digits) else ""
+    expect(found == "const key =\n    \"" + digits + "\"\n")
+    expect(withKey("const key = \"12\"", digits).IsNone())
+}
+
+test "an update without a server is staged once" {
+    const parent = atomcore.EnvironmentWord("TMPDIR")
+    const place = (parent if parent != "" else "/tmp") + "/atom-mock"
+    emptyDirectory(place) else reason {
+        panic(reason)
+    }
+    mockUpdate(place) else reason {
+        panic(reason)
+    }
+    const record = atomcore.LoadDeployment(place + "/deployment.json") else {
+        panic("no record")
+    }
+    expect(record.RootFS.Pending == mockVersion)
+    expect(atomcore.Present(place + "/rootfs-next.erofs"))
+}
+
+test "the size of an image is rounded up" {
+    expect(mebibytes(1) == 1 && mebibytes(1048576) == 1)
+    expect(mebibytes(1048577) == 2)
+}
+
+test "the loader is linked for the machine it runs on" {
+    const line = linkLine("aarch64", "efi_main", "a.a", "b.efi")
+    expect(text.Contains(line, "-machine:arm64"))
+    expect(text.Contains(line, "-entry:efi_main -include:efi_main"))
+    expect(text.Contains(line, "-alternatename:memcpy=atom_move"))
+    expect(text.EndsWith(line, "-out:b.efi a.a"))
+}

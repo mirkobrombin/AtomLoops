@@ -1,0 +1,327 @@
+package bootkit
+
+import std.format
+import std.parse
+import std.text
+import texts
+
+// A machine made of lists, standing in for the real disks.
+struct fakeDisk implements Ops {
+    parts Partitions
+    files texts.List
+    erofs texts.List
+    hashes texts.List
+    matchDatas texts.List
+    matchHashes texts.List
+    isoFiles bool
+    attachedDevices texts.List
+    attachedFiles texts.List
+    mapped texts.List
+    unmountFails bool
+    sleeps i32
+    loops i32
+    bootPart String
+    kinds texts.List
+    kindNames texts.List
+    rootDevices texts.List
+    roots texts.List
+    sizeDevices texts.List
+    sizes texts.List
+    everythingMaps bool
+    opens i32
+    guarding bool
+    guardFails bool
+    guardScript texts.List
+    guardCalls i32
+    guardKeep String
+    growing bool
+    grown texts.List
+
+    fn sizeOf(self, devices texts.List, device String) u64 {
+        const index = devices.Find(device)
+        if index < 0 return 0
+        const value = parse.U64(self.sizes.At(index)) else {
+            return 0
+        }
+        value
+    }
+
+    fn backing(self, device String) String {
+        const index = self.attachedDevices.Find(device)
+        if index < 0 return text.Copy(device)
+        self.attachedFiles.At(index)
+    }
+
+    fn matches(self, data String, hash String) bool {
+        var index = 0
+        while index < self.matchDatas.Len() {
+            if self.matchDatas.At(index) == data &&
+                self.matchHashes.At(index) == hash {
+                return true
+            }
+            index += 1
+        }
+        false
+    }
+
+    fn pair(&self, data String, hash String) void {
+        self.matchDatas.Append(text.Copy(data))
+        self.matchHashes.Append(text.Copy(hash))
+    }
+
+    fn Partitions(&self) Partitions {
+        var out = NoPartitions()
+        var index = 0
+        while index < self.parts.Len() {
+            out.Append(self.parts.At(index))
+            index += 1
+        }
+        out
+    }
+
+    fn MountData(&self, device String, directory String) bool {
+        self.files.Contains(device + ":data")
+    }
+
+    fn Unmount(&self, directory String) bool {
+        !self.unmountFails
+    }
+
+    fn Files(&self, directory String, prefix String, suffix String) texts.List {
+        var out = texts.NewList()
+        var index = 0
+        while index < self.files.Len() {
+            const name = self.files.At(index)
+            if text.StartsWith(name, directory + "/") &&
+                text.EndsWith(name, suffix) {
+                out.Append($name)
+            }
+            index += 1
+        }
+        out
+    }
+
+    fn Exists(&self, path String) bool {
+        if self.files.Contains(path) return true
+        self.isoFiles && text.StartsWith(path, "/isomedia/live/")
+    }
+
+    fn AttachLoop(&self, file String) Result<String, String> {
+        self.loops += 1
+        const device = "/dev/loop" + format.I32(self.loops)
+        self.attachedDevices.Append(text.Copy(device))
+        self.attachedFiles.Append(text.Copy(file))
+        .Ok(device)
+    }
+
+    fn DetachLoop(&self, device String) bool {
+        const index = self.attachedDevices.Find(device)
+        if index < 0 return true
+        const file = self.attachedFiles.At(index)
+        self.attachedDevices = self.attachedDevices.Without(device)
+        self.attachedFiles = self.attachedFiles.Without(file)
+        true
+    }
+
+    fn OpenVerity(
+        &self,
+        name String,
+        data String,
+        hash String,
+        rootHash String
+    ) Result<String, String> {
+        self.opens += 1
+        if self.everythingMaps return .Ok("/dev/mapper/" + name + "+ok")
+        if self.mapped.Contains(name) return .Err("busy")
+        self.mapped.Append(text.Copy(name))
+        const signed = self.matches(self.backing(data), self.backing(hash))
+        if signed && rootHash == goodHash() {
+            return .Ok("/dev/mapper/" + name + "+ok")
+        }
+        .Ok("/dev/mapper/" + name)
+    }
+
+    fn CloseVerity(&self, name String) void {
+        self.mapped = self.mapped.Without(name)
+    }
+
+    fn HasEROFS(&self, device String) bool {
+        if text.EndsWith(device, "+ok") return true
+        self.erofs.Contains(self.backing(device))
+    }
+
+    fn IsVerityHash(&self, device String) bool {
+        self.hashes.Contains(device)
+    }
+
+    fn HashRoot(&self, device String) HashInfo {
+        const index = self.rootDevices.Find(device)
+        if index < 0 return HashInfo { Root = "" Bytes = 0 }
+        HashInfo {
+            Root = self.roots.At(index)
+            Bytes = self.sizeOf(self.sizeDevices, device)
+        }
+    }
+
+    fn DevBytes(&self, device String) u64 {
+        self.sizeOf(self.sizeDevices, device)
+    }
+
+    fn MountISO(&self, device String, directory String) bool {
+        self.files.Contains(device + ":iso")
+    }
+
+    fn FSType(&self, device String) String {
+        const index = self.kinds.Find(device)
+        if index < 0 return ""
+        self.kindNames.At(index)
+    }
+
+    fn DiskOf(&self, device String) String {
+        var index = 0
+        while index < self.parts.Len() {
+            const candidate = self.parts.At(index)
+            if candidate.Device == device return text.Copy(candidate.Disk)
+            index += 1
+        }
+        text.Copy(device)
+    }
+
+    fn BootPartUUID(&self) String {
+        text.Copy(self.bootPart)
+    }
+
+    fn Guards(&self) bool {
+        self.guarding
+    }
+
+    fn Guard(&self, keep String) Result<i32, String> {
+        self.guardKeep = text.Copy(keep)
+        if self.guardFails return .Err("sdb stays writable")
+        var index = self.guardCalls
+        if index >= self.guardScript.Len() {
+            index = self.guardScript.Len() - 1
+        }
+        self.guardCalls += 1
+        const seen = parse.I32(self.guardScript.At(index)) else {
+            return .Ok(3)
+        }
+        .Ok(seen)
+    }
+
+    fn Grows(&self) bool {
+        self.growing
+    }
+
+    fn GrowData(&self, device String) Result<void, String> {
+        self.grown.Append(text.Copy(device))
+        .Ok
+    }
+
+    fn Sleep(&self, milliseconds u64) void {
+        self.sleeps += 1
+    }
+}
+
+methods fakeDisk {
+    fn sized(&self, device String, size String) void {
+        self.sizeDevices.Append(text.Copy(device))
+        self.sizes.Append(text.Copy(size))
+    }
+
+    fn rooted(&self, device String, root String) void {
+        self.rootDevices.Append(text.Copy(device))
+        self.roots.Append(text.Copy(root))
+    }
+}
+
+fn newFake() fakeDisk {
+    fakeDisk {
+        parts = NoPartitions()
+        files = texts.NewList()
+        erofs = texts.NewList()
+        hashes = texts.NewList()
+        matchDatas = texts.NewList()
+        matchHashes = texts.NewList()
+        isoFiles = false
+        attachedDevices = texts.NewList()
+        attachedFiles = texts.NewList()
+        mapped = texts.NewList()
+        unmountFails = false
+        sleeps = 0
+        loops = 0
+        bootPart = ""
+        kinds = texts.NewList()
+        kindNames = texts.NewList()
+        rootDevices = texts.NewList()
+        roots = texts.NewList()
+        sizeDevices = texts.NewList()
+        sizes = texts.NewList()
+        everythingMaps = false
+        opens = 0
+        guarding = false
+        guardFails = false
+        guardScript = texts.NewList()
+        guardCalls = 0
+        guardKeep = ""
+        growing = false
+        grown = texts.NewList()
+    }
+}
+
+fn named(device String, disk String, name String) Partition {
+    Partition {
+        Device = text.Copy(device)
+        Disk = text.Copy(disk)
+        PartName = text.Copy(name)
+        Label = ""
+        PartUUID = ""
+    }
+}
+
+fn slotFile(slot String, suffix String) String {
+    "/sysdata/boot/rootfs/rootfs-" + slot + suffix
+}
+
+fn installed() fakeDisk {
+    var fake = newFake()
+    fake.parts.Append(named("/dev/nvme0n1p1", "nvme0n1", ""))
+    fake.parts.Append(named("/dev/nvme0n1p2", "nvme0n1", ""))
+    fake.files.Append("/dev/nvme0n1p2:data")
+    fake.files.Append(slotFile("active", ".erofs"))
+    fake.files.Append(slotFile("active", ".hash"))
+    fake.files.Append(slotFile("next", ".erofs"))
+    fake.files.Append(slotFile("next", ".hash"))
+    fake
+}
+
+fn liveDisks() fakeDisk {
+    var fake = newFake()
+    fake.parts.Append(named("/dev/sda1", "sda", ""))
+    fake.parts.Append(named("/dev/sda2", "sda", "sing-portable-root"))
+    fake.parts.Append(named("/dev/sda3", "sda", "sing-portable-hash"))
+    fake.parts.Append(named("/dev/sdb2", "sdb", ""))
+    fake.parts.Append(named("/dev/sdb3", "sdb", ""))
+    fake.erofs.Append("/dev/sda2")
+    fake.erofs.Append("/dev/sdb2")
+    fake.hashes.Append("/dev/sda3")
+    fake.hashes.Append("/dev/sdb3")
+    fake
+}
+
+fn asking(hash String) Config {
+    Config {
+        RootHash = text.Copy(hash)
+        Live = false
+        Portable = false
+        PortableRoot = ""
+        PortableHash = ""
+        Unlocked = false
+        DataMount = ""
+        ISOMount = ""
+        DataPart = ""
+        Anchor = false
+        Attempts = 0
+        Interval = 0
+    }
+}

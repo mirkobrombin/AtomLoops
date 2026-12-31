@@ -1,0 +1,333 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.format
+import std.parse
+import std.text
+import sysfiles
+import texts
+
+// Where staged artifacts go. The image build owns the paths; the daemon
+// writes the slots inside.
+struct StageDirs {
+    // Holds the system images, such as /boot/rootfs.
+    Rootfs String
+    // Holds the kernel images, such as /boot/efi/EFI/atom.
+    ESP String
+    // Holds the firmware, such as /boot/firmware; empty when there is none.
+    Firmware String
+
+    // Returns a copy.
+    fn Clone(self) StageDirs {
+        StageDirs {
+            Rootfs = text.Copy(self.Rootfs)
+            ESP = text.Copy(self.ESP)
+            Firmware = text.Copy(self.Firmware)
+        }
+    }
+}
+
+// Which kernel image the loader boots. The daemon writes it, the loader
+// reads it and spends the attempts; the lines are plain so that the loader
+// needs no parser for them.
+struct BootState {
+    // Reads `active`, `next` or `recovery`.
+    Target String
+    // Tells that a candidate is being tried.
+    Trial bool
+    // Counts the boots the candidate has left.
+    Attempts i64
+
+    // Writes the state as the loader expects it.
+    fn Marshal(self) String {
+        const trial = "1" if self.Trial else "0"
+        "target=" + self.Target + "\ntrial=" + trial + "\nattempts=" +
+            format.I64(self.Attempts) + "\n"
+    }
+}
+
+fn steadyState(target String) BootState {
+    BootState { Target = text.Copy(target) Trial = false Attempts = 0 }
+}
+
+fn bootStatePath(dirs StageDirs) String {
+    JoinPath(dirs.ESP, "boot-state")
+}
+
+// Writes the boot state so that a power cut leaves the old or the new one:
+// it alone decides which slot boots.
+fn WriteBootState(path String, state BootState) Result<void, String> {
+    MakeDirectories(ParentOf(path)) else reason {
+        return .Err(reason)
+    }
+    ReplaceDurably(path, bytes.FromText(state.Marshal()))
+}
+
+fn numberOrZero(value String) i64 {
+    const number = parse.I64(value) else {
+        return 0
+    }
+    number
+}
+
+// Reads the boot state.
+fn ReadBootState(path String) Result<BootState, String> {
+    const content = ReadText(path) else reason {
+        return .Err(reason)
+    }
+    var out = steadyState("")
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const halves = texts.Cut(texts.TrimSpace(lines.At(index)), "=")
+        index += 1
+        if !halves.Found continue
+        if halves.Before == "target" {
+            out.Target = text.Copy(halves.After)
+        }
+        if halves.Before == "trial" {
+            out.Trial = halves.After == "1"
+        }
+        if halves.Before == "attempts" {
+            out.Attempts = numberOrZero(halves.After)
+        }
+    }
+    .Ok(out)
+}
+
+fn wantedBootState(record Deployment) BootState {
+    // A candidate that spent its attempts with no good slot to go back to
+    // boots the recovery system instead of looping on a dead one.
+    if record.NeedsRecovery() return steadyState("recovery")
+    if !record.HasPending() return steadyState("active")
+    BootState {
+        Target = "next"
+        Trial = true
+        Attempts = record.RootFS.BootAttempts
+    }
+}
+
+// Writes the boot state a deployment record asks for. Without an ESP there
+// is nothing to write.
+fn writeBootStateOf(record Deployment, dirs StageDirs) Result<void, String> {
+    if dirs.ESP == "" return .Ok
+    WriteBootState(bootStatePath(dirs), wantedBootState(record))
+}
+
+// Points the loader at what the deployment record says.
+fn SyncBootState(wal String, dirs StageDirs) Result<void, String> {
+    const record = LoadDeployment(wal) else reason {
+        return .Err(reason)
+    }
+    writeBootStateOf(record, dirs)
+}
+
+// An image and what proves it: promoting one without the other makes a
+// device that does not start.
+struct slotGroup {
+    directory String
+    prefix String
+    suffixes texts.List
+
+    fn at(self, slot String, suffix String) String {
+        JoinPath(self.directory, self.prefix + "-" + slot + suffix)
+    }
+
+    // The kernel images are on FAT, which has no second names for a file.
+    fn copies(self) bool {
+        self.prefix == "kernelcache"
+    }
+
+    fn settled(self, suffix String) bool {
+        const next = self.at("next", suffix)
+        const active = self.at("active", suffix)
+        if self.copies() return sameContent(active, next)
+        linux.SameFile(active, next)
+    }
+}
+
+fn systemSlots(dirs StageDirs) slotGroup {
+    var suffixes = texts.NewList()
+    suffixes.Append(".erofs")
+    suffixes.Append(".hash")
+    slotGroup {
+        directory = text.Copy(dirs.Rootfs)
+        prefix = "rootfs"
+        suffixes = suffixes
+    }
+}
+
+fn kernelSlots(dirs StageDirs) slotGroup {
+    var suffixes = texts.NewList()
+    suffixes.Append(".efi")
+    suffixes.Append(".efi.sig")
+    slotGroup {
+        directory = text.Copy(dirs.ESP)
+        prefix = "kernelcache"
+        suffixes = suffixes
+    }
+}
+
+methods slotGroup {
+    fn staged(self) i32 {
+        var out = 0
+        var index = 0
+        while index < self.suffixes.Len() {
+            if nonEmpty(self.at("next", self.suffixes.At(index))) {
+                out += 1
+            }
+            index += 1
+        }
+        out
+    }
+
+    fn preflight(self) Result<void, String> {
+        if self.directory == "" return .Ok
+        if self.staged() == 0 {
+            return .Err("promote: " + self.prefix + " candidate is missing")
+        }
+        var index = 0
+        while index < self.suffixes.Len() {
+            const suffix = self.suffixes.At(index)
+            const next = self.at("next", suffix)
+            index += 1
+            if !nonEmpty(next) {
+                return .Err(
+                    "promote: " + self.prefix + " partially staged, missing " +
+                    sysfiles.Base(next)
+                )
+            }
+            const orphan = !nonEmpty(self.at("active", suffix)) &&
+                nonEmpty(self.at("prev", suffix))
+            if orphan {
+                return .Err(
+                    "promote: " + self.prefix + suffix + " has no active slot"
+                )
+            }
+        }
+        .Ok
+    }
+
+    fn moving(self) texts.List {
+        var out = texts.NewList()
+        if self.directory == "" return out
+        var index = 0
+        while index < self.suffixes.Len() {
+            const suffix = self.suffixes.At(index)
+            index += 1
+            if !nonEmpty(self.at("next", suffix)) continue
+            if self.settled(suffix) continue
+            out.Append(text.Copy(suffix))
+        }
+        out
+    }
+}
+
+// Moves files between slots. The tests give it a budget of steps, to cut
+// the power after each of them; a negative budget never ends.
+struct promoter {
+    budget i64
+
+    fn step(
+        &self,
+        copies bool,
+        source String,
+        target String
+    ) Result<void, String> {
+        if self.budget == 0 return .Err("i/o timeout")
+        self.budget -= 1
+        if copies return copyFileSync(source, target)
+        linkFileSync(source, target)
+    }
+
+    fn shift(
+        &self,
+        group slotGroup,
+        moving texts.List,
+        from String,
+        to String
+    ) Result<void, String> {
+        var index = 0
+        while index < moving.Len() {
+            const suffix = moving.At(index)
+            const source = group.at(from, suffix)
+            index += 1
+            if from == "active" && !nonEmpty(source) continue
+            const target = group.at(to, suffix)
+            self.step(group.copies(), source, target) else reason {
+                return .Err(
+                    "promote: " + group.prefix + suffix + " " + from +
+                    "->" + to + ": " + reason
+                )
+            }
+        }
+        .Ok
+    }
+
+    fn promote(&self, group slotGroup) Result<bool, String> {
+        const moving = group.moving()
+        const any = moving.Len() > 0
+        if any && group.copies() {
+            markFamilies(group.directory) else reason {
+                return .Err(reason)
+            }
+        }
+        self.shift(group, moving, "active", "prev") else reason {
+            return .Err(reason)
+        }
+        self.shift(group, moving, "next", "active") else reason {
+            return .Err(reason)
+        }
+        .Ok(any)
+    }
+
+    fn run(&self, dirs StageDirs) Result<void, String> {
+        const system = systemSlots(dirs)
+        const kernel = kernelSlots(dirs)
+        system.preflight() else reason {
+            return .Err(reason)
+        }
+        kernel.preflight() else reason {
+            return .Err(reason)
+        }
+        match self.promote(system) {
+            Ok(_): {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        const moved = self.promote(kernel) else reason {
+            return .Err(reason)
+        }
+        if dirs.ESP == "" return .Ok
+        const waiting = nonEmpty(JoinPath(dirs.ESP, familiesPending()))
+        if !moved && !waiting return .Ok
+        self.promoteFamilies(dirs.ESP)
+    }
+}
+
+// Fills the active and previous slots while the loader still points at the
+// next one. The ESP keeps the next pair until the record and the boot state
+// are durable, so a power cut in the middle still boots the verified
+// candidate and tries again.
+fn PromoteSlots(dirs StageDirs) Result<void, String> {
+    var work = promoter { budget = -1 }
+    work.run(dirs)
+}
+
+// Removes the next slots once a promotion is committed. A failure harms
+// nothing: the loader points at the active slot, and the next staging
+// replaces the files.
+fn CleanupNextSlots(dirs StageDirs) void {
+    if dirs.ESP != "" {
+        forget(JoinPath(dirs.ESP, "kernelcache-next.efi"))
+        forget(JoinPath(dirs.ESP, "kernelcache-next.efi.sig"))
+        forgetFamilies(dirs.ESP)
+    }
+    if dirs.Rootfs != "" {
+        forget(JoinPath(dirs.Rootfs, "rootfs-next.erofs"))
+        forget(JoinPath(dirs.Rootfs, "rootfs-next.hash"))
+    }
+}

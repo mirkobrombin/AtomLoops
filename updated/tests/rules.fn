@@ -1,0 +1,337 @@
+package main
+
+import atomcore
+import std.text
+import texts
+
+const channelList = "stable=https://feed/stable,canary=https://feed/canary"
+
+fn channelsFrom(list String, file String) channels {
+    const found = parseChannels(list, file) else reason {
+        panic(reason)
+    }
+    found
+}
+
+fn refused(list String, file String) bool {
+    match parseChannels(list, file) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "a newer version is told by its number" {
+    expect(atomcore.Newer("v2", "v1"))
+    expect(atomcore.Newer("v10", "v9"))
+    expect(!atomcore.Newer("v1", "v2"))
+    expect(!atomcore.Newer("v2", "v2"))
+    expect(!atomcore.Newer("stable", "stable"))
+}
+
+test "channels with a mistake are refused" {
+    const file = scratchDirectory() + "/channel"
+    expect(refused("stable", file))
+    expect(refused("Stable=https://a", file))
+    expect(refused("stable=", file))
+    expect(refused("a=https://a,a=https://b", file))
+    expect(refused("stable=https://a", ""))
+    expect(channelsFrom("", "").list.Len() == 0)
+}
+
+test "the file chooses the channel" {
+    const file = scratchDirectory() + "/sub/channel"
+    var chosen = noSettings()
+    chosen.feed = "https://fixed"
+    chosen.channels = channelsFrom(channelList, file)
+    expect(chosen.channels.current() == "stable")
+    expect(chosen.feedAddress() == "https://feed/stable")
+    done(chosen.channels.choose("canary"))
+    expect(wordsAt(file) == "canary\n")
+    expect(chosen.feedAddress() == "https://feed/canary")
+    expect(failureOf(chosen.channels.choose("beta")) != "")
+    put(file, "beta\n")
+    expect(chosen.channels.current() == "stable")
+    done(chosen.channels.choose("stable"))
+    expect(wordsAt(file) == "stable\n")
+    chosen.channels = noChannels()
+    expect(chosen.feedAddress() == "https://fixed")
+}
+
+fn feedCommand(words String) settings {
+    var command = atomcore.NewCommandLine("serve", 0)
+    addFeed(&command)
+    addRecord(&command)
+    expect(command.Read(texts.Split(words, 32)).IsNone())
+    const found = feedSettings(command) else {
+        panic("no feed")
+    }
+    found
+}
+
+test "a feed that is named takes the place of the channels" {
+    const file = scratchDirectory() + "/channel"
+    const rest = "--channels stable=https://s --channel-file " + file
+    const named = feedCommand("--feed https://test " + rest)
+    expect(named.channels.list.Len() == 0)
+    expect(named.feedAddress() == "https://test")
+    expect(feedCommand(rest).channels.current() == "stable")
+}
+
+fn feedOf(feed String, feeds String, arch String) String {
+    match feedFor(feed, feeds, arch) {
+        Ok(found): found + ""
+        Err(_): ""
+    }
+}
+
+test "every architecture has its feed" {
+    const base = "https://feed.example/stable"
+    const feeds = f"x86_64=${base},aarch64=${base}/aarch64"
+    expect(feedOf("", feeds, "x86_64") == base)
+    expect(feedOf("", feeds, "aarch64") == base + "/aarch64")
+    const other = "https://other.example"
+    expect(feedOf(other, feeds, "aarch64") == other)
+    expect(feedOf("", feeds, "riscv64") == "")
+    expect(feedOf("", "", "x86_64") == "")
+}
+
+test "a status comes back as it was written" {
+    const path = scratchDirectory() + "/sub/status.json"
+    var status = offered("v2")
+    status.state = "ready"
+    status.current = "v1"
+    status.percent = 100
+    status.productName = "Example OS Horizon"
+    status.productVersion = "26"
+    status.productBuild = "26A010"
+    done(writeStatus(path, status))
+    const found = readStatus(path) else {
+        panic("not there")
+    }
+    expect(indented(found.kept()) == indented(status.kept()))
+    expect(found.manifestHash == status.manifestHash)
+    expect(readStatus(path + ".absent").IsNone())
+}
+
+test "a status without a product does not mention one" {
+    const words = offered("v2").forClients().encoded()
+    expect(!text.Contains(words, "product_"))
+    expect(!text.Contains(words, "manifest"))
+    expect(text.Contains(words, "consent_token"))
+}
+
+fn heldBy(rules String, seen String, now i64) updateStatus {
+    const policy = scratchDirectory() + "/policy.json"
+    put(policy, rules)
+    applyHold(offered("v10"), policy, seen, now)
+}
+
+test "a release is held back from its first offer" {
+    const seen = scratchDirectory() + "/seen.json"
+    const rules = "{\"updates.defer-days\":\"3\"}"
+    const until = sameTimeAfter(testMoment, 3)
+    const first = heldBy(rules, seen, testMoment)
+    expect(first.state == "held")
+    expect(first.heldUntil == until)
+    const later = heldBy(rules, seen, sameTimeAfter(testMoment, 2))
+    expect(later.state == "held")
+    expect(later.heldUntil == until)
+    expect(heldBy(rules, seen, until).state == "available")
+    const policy = scratchDirectory() + "/policy.json"
+    put(policy, rules)
+    const newer = applyHold(offered("v11"), policy, seen, until)
+    expect(newer.state == "held")
+}
+
+// Returns a time of the day of the test, on this computer's clock.
+fn atTime(hour i32, minute i32) i64 {
+    atomcore.LocalMomentOf(testMoment).At(0, hour * 60 + minute)
+}
+
+test "a release waits for the hours of the policy" {
+    const seen = scratchDirectory() + "/seen.json"
+    const rules = "{\"updates.window\":\"22:00-04:00\"}"
+    const afternoon = heldBy(rules, seen, atTime(15, 30))
+    expect(afternoon.state == "held")
+    expect(afternoon.heldUntil == atTime(22, 0))
+    expect(heldBy(rules, seen, atTime(23, 0)).state == "available")
+    expect(heldBy(rules, seen, atTime(1, 0)).state == "available")
+    expect(heldBy(rules, seen, atTime(3, 59)).state == "available")
+    expect(heldBy(rules, seen, atTime(4, 0)).heldUntil == atTime(22, 0))
+}
+
+test "the hours count after the days" {
+    const seen = scratchDirectory() + "/seen.json"
+    const rules = "{\"updates.defer-days\":\"1\"," +
+        "\"updates.window\":\"02:00-03:00\"}"
+    const found = heldBy(rules, seen, atTime(10, 0))
+    const day = atomcore.LocalMomentOf(testMoment)
+    expect(found.state == "held")
+    expect(found.heldUntil == day.At(2, 120))
+}
+
+test "a policy with a mistake holds nothing back" {
+    const seen = scratchDirectory() + "/seen.json"
+    const window = "{\"updates.window\":"
+    expect(heldBy("{}", seen, testMoment).state == "available")
+    const soon = "{\"updates.defer-days\":\"soon\"}"
+    expect(heldBy(soon, seen, testMoment).state == "available")
+    const late = window + "\"25:00-02:00\"}"
+    expect(heldBy(late, seen, testMoment).state == "available")
+    const none = window + "\"02:00-02:00\"}"
+    expect(heldBy(none, seen, testMoment).state == "available")
+    expect(heldBy("not json", seen, testMoment).state == "available")
+    const absent = applyHold(offered("v10"), seen + "x", seen, testMoment)
+    expect(absent.state == "available")
+    const policy = scratchDirectory() + "/policy.json"
+    put(policy, "{\"updates.defer-days\":\"5\"}")
+    const idle = applyHold(newStatus("idle"), policy, seen, testMoment)
+    expect(idle.state == "idle")
+}
+
+test "the staged release counts as installed" {
+    const path = scratchDirectory() + "/deployment.json"
+    put(path, "{\"rootfs\":{\"current\":\"v183\"}}")
+    expect(installedVersion(path) == "v183")
+    put(path, "{\"rootfs\":{\"current\":\"v183\",\"pending\":\"v184\"}}")
+    expect(installedVersion(path) == "v184")
+    put(path, "{\"rootfs\":{\"current\":\"v184\",\"pending\":\"v183\"}}")
+    expect(installedVersion(path) == "v184")
+}
+
+test "every release that ran is remembered once" {
+    const path = scratchDirectory() + "/lib/history.json"
+    done(recordRunning(path, "v224", "26A055", testMoment))
+    done(recordRunning(path, "v224", "26A055", testMoment + 3600))
+    done(recordRunning(path, "v225", "26A056", testMoment + 7200))
+    const found = readHistory(path)
+    expect(found.Len() == 2)
+    expect(found[0].version == "v224")
+    expect(found[1].version == "v225")
+    expect(found[1].build == "26A056")
+    expect(found[1].success)
+    expect(found[1].time == testMoment + 7200)
+}
+
+fn sharingIn(directory String) sharing {
+    sharing {
+        off = directory + "/off"
+        kind = directory + "/kind"
+        metered = directory + "/metered"
+        power = directory + "/power"
+    }
+}
+
+fn battery(rules sharing, state String, left String) void {
+    const place = rules.power + "/BAT0"
+    put(place + "/type", "Battery\n")
+    put(place + "/status", state + "\n")
+    put(place + "/capacity", left + "\n")
+}
+
+test "updates are shared only at home and at work" {
+    var rules = sharingIn(scratchDirectory())
+    expect(!rules.network())
+    expect(!rules.upload())
+    for kind in ["home", "work"] {
+        put(rules.kind, kind + "\n")
+        expect(rules.network())
+        expect(rules.upload())
+    }
+    for kind in ["public", ""] {
+        put(rules.kind, kind + "\n")
+        expect(!rules.network())
+        expect(!rules.upload())
+    }
+    rules.kind = ""
+    rules.metered = ""
+    expect(!rules.network())
+    expect(!rules.upload())
+}
+
+test "cost, a low battery and the switch stop the sharing" {
+    const rules = sharingIn(scratchDirectory())
+    put(rules.kind, "home")
+    put(rules.metered, "")
+    expect(rules.network())
+    expect(!rules.upload())
+    erase(rules.metered)
+    battery(rules, "Discharging", "20")
+    expect(!rules.upload())
+    battery(rules, "Charging", "20")
+    expect(rules.upload())
+    put(rules.off, "")
+    expect(!rules.network())
+    expect(!rules.upload())
+}
+
+fn sharingFrom(words String) sharing {
+    var command = atomcore.NewCommandLine("serve", 0)
+    addSharing(&command)
+    expect(command.Read(texts.Fields(words)).IsNone())
+    sharingOf(command)
+}
+
+test "the sharing has usual places" {
+    const usual = sharingFrom("")
+    expect(usual.kind == "")
+    expect(usual.metered == "")
+    expect(usual.off == "/var/lib/updated/neighbours-off")
+    expect(usual.power == "/sys/class/power_supply")
+    const chosen = sharingFrom(
+        "--network-kind /run/net/kind --metered /run/net/metered " +
+        "--neighbours-off /var/lib/x/off"
+    )
+    expect(chosen.kind == "/run/net/kind")
+    expect(chosen.metered == "/run/net/metered")
+    expect(chosen.off == "/var/lib/x/off")
+}
+
+test "a mark needs a file" {
+    expect(!marked(""))
+    expect(failureOf(turnMark("", "loader-auto", true)) != "")
+    expect(failureOf(turnMark("", "auto-download-off", true)) != "")
+}
+
+test "a file that is not a socket stays" {
+    const path = scratchDirectory() + "/updated.sock"
+    put(path, "keep")
+    match listenAt(path) {
+        Ok(_): panic("it was replaced")
+        Err(_): {}
+    }
+    expect(wordsAt(path) == "keep")
+}
+
+test "one program at a time changes the slots" {
+    const path = scratchDirectory() + "/stage.lock"
+    const lock = atomcore.TakeStageLock(path) else reason {
+        panic(reason)
+    }
+    expect(lock.Held())
+    match atomcore.TakeStageLock(path) {
+        Ok(_): panic("taken twice")
+        Err(reason): expect(reason == atomcore.StageBusy)
+    }
+}
+
+test "the boot loader is installed alone only when it is wanted" {
+    const chosen = placed("http://127.0.0.1:1", rootKeyDigits)
+    var request = jobRequest {
+        kind = .Upkeep
+        chosen = chosen.Clone()
+        status = newStatus("idle")
+        name = ""
+        retry = false
+        neighbours = false
+        descriptor = -1
+    }
+    request.status.loaderAvailable = 2
+    expect(!loaderIsDue(request))
+    put(chosen.loaderAuto, "")
+    expect(loaderIsDue(request))
+    request.status.loaderAvailable = 1
+    expect(!loaderIsDue(request))
+    request.status.loaderAvailable = 0
+    expect(!loaderIsDue(request))
+}

@@ -1,0 +1,200 @@
+package loader
+
+import std.text
+
+fn nibble(code u64) u64 {
+    if code >= 97 return code - 87
+    code - 48
+}
+
+// Writes the bytes named by the digits, from a position in them, into out.
+fn unhex(digits String, from u64, &out [u8]) void {
+    var at usize = 0
+    var place = from * 2
+    while at < len(out) {
+        const high = text.ByteAt(digits, place) else 48
+        const low = text.ByteAt(digits, place + 1) else 48
+        const value = u8.From(nibble(high) * 16 + nibble(low)) else {
+            panic("bad digits")
+        }
+        out[at] = value
+        at += 1
+        place += 2
+    }
+}
+
+// Fills bytes with the generator the vectors were made with.
+fn fill(&out [u8], seed u64) void {
+    var x = seed + 7
+    var at usize = 0
+    while at < len(out) {
+        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        const value = u8.From(x >> 16 & 255) else {
+            panic("bad byte")
+        }
+        out[at] = value
+        at += 1
+    }
+}
+
+fn sameShort(left [32]u8, right [32]u8) bool {
+    var a = left
+    var b = right
+    sameBytes(regionOf(&a), regionOf(&b))
+}
+
+fn sameLong(left [64]u8, right [64]u8) bool {
+    var a = left
+    var b = right
+    sameBytes(regionOf(&a), regionOf(&b))
+}
+
+fn lengths() [16]usize {
+    [0, 1, 55, 56, 63, 64, 65, 111, 112, 119, 127, 128, 129, 200, 256, 300]
+}
+
+test "hashes agree with another implementation at every edge" {
+    var data [512]u8 = [0; 512]
+    fill(&data, 1)
+    var index u64 = 0
+    for size in lengths() {
+        const message = part(regionOf(&data), 0, size)
+        var short [32]u8 = [0; 32]
+        unhex(shortSums, index * 32, &short)
+        const first = shortHash(message)
+        expect(sameShort(first, short))
+        var long [64]u8 = [0; 64]
+        unhex(longSums, index * 64, &long)
+        const second = longHash(emptyRegion(), message)
+        expect(sameLong(second, long))
+        index += 1
+    }
+}
+
+test "a hash with a head equals the hash of the whole" {
+    var data [512]u8 = [0; 512]
+    fill(&data, 1)
+    const all = regionOf(&data)
+    for size in lengths() {
+        if size >= 64 {
+            const whole = longHash(
+                emptyRegion(),
+                part(all, 0, size)
+            )
+            const split = longHash(
+                part(all, 0, 64),
+                part(all, 64, size)
+            )
+            expect(sameLong(whole, split))
+        }
+    }
+}
+
+test "signatures of another implementation are accepted" {
+    var data [512]u8 = [0; 512]
+    fill(&data, 1)
+    var index u64 = 0
+    for size in signedLengths() {
+        const message = part(regionOf(&data), 0, size)
+        var key [32]u8 = [0; 32]
+        unhex(signerKeys, index * 32, &key)
+        var signature [64]u8 = [0; 64]
+        unhex(signatures, index * 64, &signature)
+        expect(verified(message, regionOf(&signature), regionOf(&key)))
+        index += 1
+    }
+}
+
+fn changedPlaces() [4]usize {
+    [0, 31, 32, 63]
+}
+
+fn signedLengths() [6]usize {
+    [0, 1, 63, 64, 65, 300]
+}
+
+test "any changed bit of a signature, key or message is refused" {
+    var data [512]u8 = [0; 512]
+    fill(&data, 1)
+    const message = part(regionOf(&data), 0, 65)
+    var key [32]u8 = [0; 32]
+    unhex(signerKeys, 128, &key)
+    var signature [64]u8 = [0; 64]
+    unhex(signatures, 256, &signature)
+    const signed = regionOf(&signature)
+    const signer = regionOf(&key)
+    expect(verified(message, signed, signer))
+    for place in changedPlaces() {
+        putByte(signed, place, byteAt(signed, place) ^ 1)
+        expect(!verified(message, signed, signer))
+        putByte(signed, place, byteAt(signed, place) ^ 1)
+    }
+    putByte(signer, 5, byteAt(signer, 5) ^ 1)
+    expect(!verified(message, signed, signer))
+    putByte(signer, 5, byteAt(signer, 5) ^ 1)
+    putByte(message, 64, byteAt(message, 64) ^ 1)
+    expect(!verified(message, signed, signer))
+    putByte(message, 64, byteAt(message, 64) ^ 1)
+    expect(!verified(part(message, 0, 64), signed, signer))
+    expect(!verified(message, part(signed, 0, 63), signer))
+    expect(verified(message, signed, signer))
+}
+
+test "two sides agree on the same secret" {
+    var scalar [32]u8 = [0; 32]
+    unhex(secretScalar, 0, &scalar)
+    var peer [32]u8 = [0; 32]
+    unhex(peerPoint, 0, &peer)
+    var mine [32]u8 = [0; 32]
+    unhex(ownPoint, 0, &mine)
+    var shared [32]u8 = [0; 32]
+    unhex(sharedSecret, 0, &shared)
+    const point = publicOf(regionOf(&scalar))
+    expect(sameShort(point, mine))
+    const secret = agreed(regionOf(&scalar), regionOf(&peer))
+    expect(sameShort(secret, shared))
+}
+
+test "keyed hashes agree with another implementation" {
+    var key [32]u8 = [0; 32]
+    fill(&key, 60)
+    var message [41]u8 = [0; 41]
+    fill(&message, 61)
+    var expected [32]u8 = [0; 32]
+    unhex(keyedSum, 0, &expected)
+    const sum = keyedHash(regionOf(&key), regionOf(&message))
+    expect(sameShort(sum, expected))
+}
+
+test "sealed texts agree with another implementation" {
+    var key [32]u8 = [0; 32]
+    fill(&key, 70)
+    var nonce [12]u8 = [0; 12]
+    fill(&nonce, 71)
+    var extra [118]u8 = [0; 118]
+    fill(&extra, 73)
+    var from u64 = 0
+    for size in sealedLengths() {
+        var content [512]u8 = [0; 512]
+        fill(&content, 72)
+        var tag [16]u8 = [0; 16]
+        var expected [512]u8 = [0; 512]
+        unhex(sealedTexts, from, &expected)
+        const body = part(regionOf(&content), 0, size)
+        seal(
+            regionOf(&key),
+            regionOf(&nonce),
+            regionOf(&extra),
+            body,
+            regionOf(&tag)
+        )
+        const wanted = regionOf(&expected)
+        expect(sameBytes(body, part(wanted, 0, size)))
+        expect(sameBytes(regionOf(&tag), part(wanted, size, size + 16)))
+        from += u64.From(size) + 16
+    }
+}
+
+fn sealedLengths() [5]usize {
+    [0, 1, 16, 47, 300]
+}

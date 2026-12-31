@@ -1,0 +1,892 @@
+package atomcore
+
+import foundation.worker
+import gofiles
+import linux
+import std.array
+import std.bytes
+import std.text
+import testfeed
+import texts
+
+const testBlock u64 = 65_536
+
+// Lets every computer ask, while a file is there.
+struct openDoor implements PeerPolicy {
+    switchFile String
+
+    fn Allows(self, host String) bool {
+        discard host
+        true
+    }
+
+    fn Active(self) bool {
+        Present(self.switchFile)
+    }
+}
+
+// A release with its image, as a neighbour has it.
+struct sharedRelease {
+    image own bytes.Bytes
+    proof Proof
+    id String
+    root own bytes.Bytes
+
+    fn plan(self) BlockPlan {
+        const release = ParseManifest(
+            self.proof.Manifest,
+            "x86_64"
+        ) else reason {
+            panic(reason)
+        }
+        const plan = release.RootFSBlockPlan() else reason {
+            panic(reason)
+        }
+        plan
+    }
+}
+
+fn randomImage(size u64) own bytes.Bytes {
+    // The generator gives a limited number of bytes at a time.
+    const piece u64 = 65_536
+    var out = wordsUpTo(size)
+    var made u64 = 0
+    while made < size {
+        const left = size - made
+        const data = bytes.Random(left if left < piece else piece) else {
+            panic("no random bytes")
+        }
+        out.put(data)
+        made += LengthOf(data)
+    }
+    out.done()
+}
+
+// Signs a release of an image; the root key is made from a letter.
+fn shareRelease(
+    version String,
+    size u64,
+    expires i64,
+    url String
+) sharedRelease {
+    const image = randomImage(size)
+    const path = JoinPath(scratchDirectory(), "rootfs.erofs")
+    putBytes(path, image)
+    const hashes = HashBlocks(path, testBlock) else reason {
+        panic(reason)
+    }
+    var release = NewManifest()
+    release.Version = text.Copy(version)
+    release.RootFSURL = text.Copy(url)
+    release.RootFSHash = "00"
+    release.KernelcacheURL = "https://example.invalid/kc.efi"
+    release.KernelcacheHash = "00"
+    release.RootFSBlockSize = 65_536
+    release.RootFSBlocks = hashes
+    release.Expires = Timestamp(expires)
+    const written = release.Encode() else reason {
+        panic(reason)
+    }
+    const signer = keyFrom("signer")
+    const root = keyFrom("root")
+    const cert = certFor(signer, "2099-01-01T00:00:00Z")
+    const manifest = bytes.FromText(written)
+    sharedRelease {
+        image
+        id = HexSum(manifest)
+        proof = Proof {
+            Manifest = manifest
+            Signature = signedBy(signer, written)
+            Cert = bytes.FromText(cert)
+            CertSignature = signedBy(root, cert)
+        }
+        root = CopyOf(root.Public)
+    }
+}
+
+const nowhere String = "https://example.invalid/rootfs.erofs"
+
+fn freshShare(blocks u64, more u64) sharedRelease {
+    const size = blocks * testBlock + more
+    shareRelease("v12", size, testNow + 3600, nowhere)
+}
+
+// What a neighbour gave, and what it still offers.
+struct neighbourSays {
+    served i64
+    offers i64
+    banned bool
+}
+
+// A neighbour that runs on a thread of its own.
+struct neighbour {
+    place String
+    directory String
+    pool own worker.Pool
+
+    fn drop(&self) void {
+        put(JoinPath(self.directory, "stop"), "", 420)
+    }
+
+    fn share(self, active bool) void {
+        const path = JoinPath(self.directory, "on")
+        if active {
+            put(path, "", 420)
+        } else {
+            erase(path)
+        }
+    }
+
+    // Waits for a report written after now.
+    fn says(self) neighbourSays {
+        const path = JoinPath(self.directory, "report")
+        erase(path)
+        while Missing(path) {
+            linux.Pause(5)
+        }
+        const words = texts.Fields(contentAt(path))
+        neighbourSays {
+            served = countIn(words.At(0))
+            offers = countIn(words.At(1))
+            banned = words.At(2) == "1"
+        }
+    }
+}
+
+fn countIn(words String) i64 {
+    const number = texts.ParseUnsigned(words, 10, 63) else 0
+    const signed = i64.From(number) else 0
+    signed
+}
+
+fn neighbourServer(
+    directory String,
+    limits PeerLimits,
+    have f64
+) own PeerServer {
+    const door = own openDoor { switchFile = JoinPath(directory, "on") }
+    const server = NewPeerServer(limits, $door) else reason {
+        panic(reason)
+    }
+    const read = ReadFile(JoinPath(directory, "proof")) else reason {
+        panic(reason)
+    }
+    const proof = DecodeProof(read) else reason {
+        panic(reason)
+    }
+    const image = JoinPath(directory, "rootfs.erofs")
+    const release = PeerReleaseOf(proof, image) else reason {
+        panic(reason)
+    }
+    var out = server
+    out.Offer($release)
+    if have > 0.0 {
+        out.have = have
+    }
+    out
+}
+
+task runNeighbour(
+    $directory String,
+    limits PeerLimits,
+    have f64
+) void {
+    var server = neighbourServer(directory, limits, have)
+    const listening = server.Listen(0)
+    expect(failureOf(listening) == "")
+    writeWhole(JoinPath(directory, "port"), f"${server.Port}")
+    const stop = JoinPath(directory, "stop")
+    const report = JoinPath(directory, "report")
+    const poller = linux.NewPoller() else {
+        panic("no poller")
+    }
+    expect(failureOf(watched(poller, server.Descriptor(), 1)) == "")
+    while Missing(stop) {
+        match poller.Wait(2) {
+            Ok(_): {}
+            Err(_): {}
+        }
+        server.Step()
+        if Missing(report) {
+            const banned = if server.Banned("127.0.0.1") { 1 } else { 0 }
+            const offers = server.releases.Len()
+            writeWhole(report, f"${server.Served} ${offers} ${banned}")
+        }
+    }
+}
+
+// Writes a file that others only ever see whole.
+fn writeWhole(path String, words String) void {
+    put(path + ".new", words, 420)
+    expect(failureOf(renamePath(path + ".new", path)) == "")
+}
+
+fn neighbourWith(
+    release sharedRelease,
+    image bytes.Bytes,
+    limits PeerLimits,
+    have f64
+) own neighbour {
+    const directory = scratchDirectory()
+    putBytes(JoinPath(directory, "proof"), EncodeProof(release.proof))
+    putBytes(JoinPath(directory, "rootfs.erofs"), image)
+    put(JoinPath(directory, "on"), "", 420)
+    const pool = worker.NewPool(1)
+    const home = text.Copy(directory)
+    pool.Start(spawn runNeighbour($home, limits, have))
+    own neighbour { place = placeIn(directory) directory pool }
+}
+
+fn placeIn(directory String) String {
+    const path = JoinPath(directory, "port")
+    while Missing(path) {
+        linux.Pause(2)
+    }
+    "127.0.0.1:" + contentAt(path)
+}
+
+fn honest(release sharedRelease) own neighbour {
+    neighbourWith(release, release.image, DefaultPeerLimits(), 0.0)
+}
+
+fn frameFrom(descriptor i32) Option<own bytes.Bytes> {
+    var link = own peerLink {
+        place = ""
+        descriptor
+        state = linkGreeting
+        dropped = false
+        slow = 0
+        block = 0
+        tried = 0
+        deadline = 0
+        memory = memoryOf(4_096)
+        have = 0
+    }
+    const none isize = 0
+    var out Option<own bytes.Bytes> = .None
+    while true {
+        const size = link.frameSize()
+        if size > 0 && link.have >= size {
+            out = .Some(link.memory.copied(0, size))
+            break
+        }
+        if link.receive() < none break
+        linux.Pause(1)
+    }
+    // The caller closes the connection.
+    link.descriptor = -1
+    out
+}
+
+fn sendLies(descriptor i32, lies String) void {
+    linux.DoNotWait(descriptor) else {
+        return
+    }
+    const hello = frameFrom(descriptor) else {
+        return
+    }
+    discard hello
+    sendAll(descriptor, emptyFrame(peerAccept))
+    while true {
+        const asked = frameFrom(descriptor) else {
+            return
+        }
+        const count = countIn(contentAt(lies)) + 1
+        writeWhole(lies, f"${count}")
+        var answer = wordsUpTo(testBlock + 4)
+        answer.u32(bigAt(asked, 5, 4))
+        answer.put(randomImage(testBlock))
+        sendAll(descriptor, frame(peerData, answer.done()))
+    }
+}
+
+fn sendAll(descriptor i32, data bytes.Bytes) void {
+    // A connection that ended fails at the next question.
+    discard linux.DoWait(descriptor)
+    match linux.WriteAll(descriptor, data) {
+        Ok: {}
+        Err(_): {}
+    }
+    // A connection that ended fails at the next question.
+    discard linux.DoNotWait(descriptor)
+}
+
+task runLiar($directory String) void {
+    const listener = linux.ListenInternet("127.0.0.1:0") else {
+        panic("no port")
+    }
+    const place = linux.LocalAddress(listener) else ""
+    put(JoinPath(directory, "lies"), "0", 420)
+    writeWhole(JoinPath(directory, "port"), f"${portOf(place)}")
+    const stop = JoinPath(directory, "stop")
+    const poller = linux.NewPoller() else {
+        panic("no poller")
+    }
+    expect(failureOf(watched(poller, listener, 1)) == "")
+    while Missing(stop) {
+        const ready = poller.Wait(20) else {
+            break
+        }
+        if ready.TimedOut continue
+        const taken = linux.Accept(listener) else {
+            continue
+        }
+        sendLies(taken.Descriptor, JoinPath(directory, "lies"))
+        linux.CloseDescriptor(taken.Descriptor)
+    }
+    linux.CloseDescriptor(listener)
+}
+
+// Starts a neighbour that accepts everybody and sends corrupt blocks.
+fn startLiar() own neighbour {
+    const directory = scratchDirectory()
+    const pool = worker.NewPool(1)
+    const home = text.Copy(directory)
+    pool.Start(spawn runLiar($home))
+    own neighbour { place = placeIn(directory) directory pool }
+}
+
+fn liesOf(one neighbour) i64 {
+    countIn(contentAt(JoinPath(one.directory, "lies")))
+}
+
+// The server a release comes from.
+struct originServer implements BlockSource {
+    image own bytes.Bytes
+    used i32
+    broken bool
+
+    fn Range(
+        &self,
+        offset i64,
+        count i64,
+        &watch Watch
+    ) Result<own bytes.Bytes, String> {
+        discard watch.Stopped()
+        self.used += 1
+        const start = u64.From(offset) else 0
+        const size = u64.From(count) else 0
+        if self.broken return .Ok(zeros(size))
+        const left = LengthOf(self.image) - start
+        const end = start + (size if size < left else left)
+        const part = self.image.Slice(start, end) else {
+            panic("outside the image")
+        }
+        .Ok(part)
+    }
+}
+
+// The end of a fetch.
+struct fetched {
+    harvest PeerHarvest
+    problem String
+    whole bool
+    used i32
+}
+
+fn fetchFrom(
+    release sharedRelease,
+    places String,
+    fetcher PeerFetcher,
+    broken bool
+) fetched {
+    const path = JoinPath(scratchDirectory(), "rootfs-next.erofs")
+    var origin = originServer {
+        image = CopyOf(release.image)
+        used = 0
+        broken
+    }
+    var watch = Unwatched { Idle = true }
+    const got = fetcher.Fetch(
+        release.id,
+        release.plan(),
+        texts.Fields(places),
+        path,
+        &origin,
+        &watch
+    )
+    match got {
+        Ok(harvest): fetched {
+            harvest
+            problem = ""
+            whole = matchesHash(path, HexSum(release.image))
+            used = origin.used
+        }
+        Err(reason): fetched {
+            harvest = PeerHarvest {
+                FromPeers = 0
+                FromServer = 0
+                Dropped = texts.NewList()
+            }
+            problem = reason + ""
+            whole = false
+            used = origin.used
+        }
+    }
+}
+
+fn atOnce(most usize) PeerFetcher {
+    var out = NewPeerFetcher()
+    out.Most = most
+    out
+}
+
+test "neighbours give a whole release" {
+    const release = freshShare(20, 1234)
+    const first = honest(release)
+    const second = honest(release)
+    const places = first.place + " " + second.place
+    const got = fetchFrom(release, places, atOnce(4), false)
+    expect(got.problem == "")
+    expect(got.whole)
+    expect(got.harvest.FromPeers == 21)
+    expect(got.used == 0)
+    expect(got.harvest.Dropped.Len() == 0)
+}
+
+test "a neighbour with corrupt blocks is given up" {
+    const release = freshShare(16, 0)
+    const good = honest(release)
+    const bad = startLiar()
+    const places = bad.place + " " + good.place
+    const got = fetchFrom(release, places, atOnce(3), false)
+    expect(got.whole)
+    expect(got.harvest.Dropped.Len() == 1)
+    expect(got.harvest.Dropped.At(0) == bad.place)
+    const lies = liesOf(bad)
+    expect(lies > 0 && lies <= 3)
+}
+
+test "with corrupt neighbours only the server gives the release" {
+    const release = freshShare(8, 0)
+    const first = startLiar()
+    const second = startLiar()
+    const places = first.place + " " + second.place
+    const got = fetchFrom(release, places, atOnce(2), false)
+    expect(got.whole)
+    expect(got.harvest.FromServer == 8)
+    expect(got.harvest.Dropped.Len() == 2)
+}
+
+test "a corrupt block of the server stops the fetch" {
+    const release = freshShare(4, 0)
+    const got = fetchFrom(release, "", atOnce(3), true)
+    expect(got.problem != "")
+}
+
+test "a slow neighbour does not hold the release" {
+    const release = freshShare(6, 0)
+    const listener = linux.ListenInternet("127.0.0.1:0") else {
+        panic("no port")
+    }
+    const place = linux.LocalAddress(listener) else ""
+    var fetcher = atOnce(2)
+    fetcher.BlockTimeout = 200
+    const start = milliseconds()
+    const got = fetchFrom(release, place, fetcher, false)
+    expect(got.whole)
+    expect(got.harvest.Dropped.Len() == 1)
+    expect(milliseconds() - start < 2_000)
+    linux.CloseDescriptor(listener)
+}
+
+// Connects to a neighbour without closing the connection.
+fn dialed(place String) i32 {
+    const descriptor = linux.ConnectInternet(place) else {
+        return -1
+    }
+    for _ in 0..200 {
+        match linux.ConnectOutcome(descriptor) {
+            Ok: {
+                return descriptor
+            }
+            Err(_): {}
+        }
+        linux.Pause(1)
+    }
+    descriptor
+}
+
+// Says hello on a connection and returns the kind of the answer, or 0.
+fn greeted(descriptor i32, words bytes.Bytes) u64 {
+    sendAll(descriptor, words)
+    const answer = frameFrom(descriptor) else {
+        return 0
+    }
+    bigAt(answer, 0, 1)
+}
+
+fn hello(place String, words bytes.Bytes) u64 {
+    const descriptor = dialed(place)
+    if descriptor < 0 return 0
+    const kind = greeted(descriptor, words)
+    linux.CloseDescriptor(descriptor)
+    kind
+}
+
+test "one address cannot take every place" {
+    const release = freshShare(2, 0)
+    const one = honest(release)
+    const limits = DefaultPeerLimits()
+    var held = array.New<i32>()
+    var accepted = 0
+    for _ in 0..100 {
+        const descriptor = dialed(one.place)
+        if descriptor < 0 continue
+        held.Push(descriptor)
+        if greeted(descriptor, helloFrame(release.id)) == peerAccept {
+            accepted += 1
+        }
+    }
+    for descriptor in held {
+        linux.CloseDescriptor(descriptor)
+    }
+    expect(accepted == limits.PerAddress)
+    linux.Pause(100)
+    const unknown = helloFrame(text.Repeat("01", 32))
+    for _ in 0..limits.Strikes {
+        expect(hello(one.place, unknown) == peerRefuse)
+    }
+    expect(one.says().banned)
+    expect(hello(one.place, helloFrame(release.id)) != peerAccept)
+}
+
+test "a ban grows and ends" {
+    const door = own NeighboursOnly { Sharing = true }
+    const made = NewPeerServer(DefaultPeerLimits(), $door) else reason {
+        panic(reason)
+    }
+    var server = made
+    const who = "10.0.0.9"
+    var wanted i64 = 60_000
+    for _ in 0..3 {
+        for _ in 0..server.Limits.Strikes {
+            server.strike(who)
+        }
+        expect(server.Banned(who))
+        server.Ahead += wanted - 1_000
+        expect(server.Banned(who))
+        server.Ahead += 2_000
+        expect(!server.Banned(who))
+        wanted = wanted * 2
+    }
+}
+
+test "a neighbour gives no more than its rate" {
+    const release = freshShare(24, 0)
+    var limits = DefaultPeerLimits()
+    limits.UploadRate = 524_288
+    limits.BlocksPerMinute = 1000
+    const one = neighbourWith(release, release.image, limits, 65_536.0)
+    const start = milliseconds()
+    const got = fetchFrom(release, one.place, atOnce(4), false)
+    const took = milliseconds() - start
+    expect(got.whole)
+    // 23 blocks of 64 KiB at 512 KiB a second.
+    expect(took >= 2_587)
+    expect(one.says().served == 1_572_864)
+}
+
+test "a neighbour gives one address a few blocks a minute" {
+    const release = freshShare(10, 0)
+    var limits = DefaultPeerLimits()
+    limits.BlocksPerMinute = 4
+    const one = neighbourWith(release, release.image, limits, 0.0)
+    const got = fetchFrom(release, one.place, atOnce(1), false)
+    expect(got.whole)
+    expect(got.harvest.FromPeers == 4)
+    expect(got.harvest.FromServer == 6)
+}
+
+test "nothing is given while sharing is off" {
+    const release = freshShare(2, 0)
+    const one = honest(release)
+    one.share(false)
+    expect(hello(one.place, helloFrame(release.id)) != peerAccept)
+    one.share(true)
+    expect(hello(one.place, helloFrame(release.id)) == peerAccept)
+}
+
+test "only the computers of a local network are neighbours" {
+    expect(!LocalNeighbour("8.8.8.8"))
+    expect(!LocalNeighbour("127.0.0.1"))
+    expect(!LocalNeighbour("203.0.113.7"))
+    expect(privateAddress("192.168.1.20"))
+    expect(privateAddress("10.0.0.9"))
+    expect(!privateAddress("172.32.0.1"))
+}
+
+test "a damaged copy is never given" {
+    const release = freshShare(4, 0)
+    var damaged = wordsUpTo(LengthOf(release.image))
+    const flipped = testBlock + 5
+    for index in 0..LengthOf(release.image) {
+        const byte = release.image.At(index) else 0
+        damaged.u8(255 - byte if index == flipped else byte)
+    }
+    const image = damaged.done()
+    const limits = DefaultPeerLimits()
+    const one = neighbourWith(release, image, limits, 0.0)
+    const got = fetchFrom(release, one.place, atOnce(1), false)
+    expect(got.whole)
+    expect(got.harvest.FromPeers == 1)
+    expect(got.harvest.FromServer == 3)
+    const said = one.says()
+    expect(said.served == 65_536)
+    expect(said.offers == 0)
+}
+
+test "a release with many blocks is told whole" {
+    // A real manifest names hundreds of blocks: far more than a few KB.
+    const release = freshShare(200, 0)
+    const one = honest(release)
+    const got = AskPeerRelease(one.place, 5_000) else reason {
+        panic(reason)
+    }
+    expect(HexSum(got.Manifest) == release.id)
+    expect(saidOf(verified(got, release.root, "v11")) == "v12")
+}
+
+fn verified(
+    proof Proof,
+    root bytes.Bytes,
+    installed String
+) Result<String, String> {
+    match VerifyPeerRelease(proof, root, installed, testNow) {
+        Ok(release): .Ok(text.Copy(release.Version))
+        Err(reason): .Err(text.Copy(reason))
+    }
+}
+
+test "a release told by a neighbour is checked" {
+    const release = freshShare(2, 0)
+    const one = honest(release)
+    const got = AskPeerRelease(one.place, 5_000) else reason {
+        panic(reason)
+    }
+    expect(saidOf(verified(got, release.root, "v11")) == "v12")
+    const same = refusalOf(verified(got, release.root, "v12"))
+    expect(text.Contains(same, "not newer"))
+    const old = shareRelease("v13", testBlock, testNow - 60, nowhere)
+    const late = refusalOf(verified(old.proof, old.root, "v11"))
+    expect(text.Contains(late, "has expired"))
+    var changed = copyProof(got)
+    const words = text.Replace(texts.Lossy(got.Manifest), "v12", "v99")
+    changed.Manifest = bytes.FromText(words)
+    discard refusalOf(verified(changed, release.root, "v11"))
+    const stranger = keyFrom("another root")
+    discard refusalOf(verified(got, stranger.Public, "v11"))
+}
+
+test "malformed frames are refused" {
+    var short = newWords()
+    short.u32(9)
+    short.u8(1)
+    match DecodeProof(short.done()) {
+        Ok(_): panic("a short proof was read")
+        Err(_): {}
+    }
+    var wrong = newWords()
+    wrong.put(bytes.FromText("SINTY-PEER-0"))
+    wrong.put(zeros(32))
+    expect(helloIn(wrong.done()).IsNone())
+    const release = freshShare(1, 0)
+    const one = honest(release)
+    var large = newWords()
+    large.u8(peerHello)
+    large.u32(1_073_741_824)
+    expect(hello(one.place, large.done()) != peerAccept)
+}
+
+// Knows where the neighbours are.
+struct knownPlaces implements PeerFinder {
+    places String
+
+    fn Find(&self, id String, &watch Watch) Result<texts.List, String> {
+        discard id
+        discard watch.Stopped()
+        .Ok(texts.Fields(self.places))
+    }
+}
+
+struct noOutlet implements PeerOutlet {
+    offered i32
+
+    fn Offer(&self, $release PeerRelease) void {
+        const taken = release
+        if taken.BlockSize > 0 {
+            self.offered += 1
+        }
+    }
+}
+
+fn carrierTo(places String) Neighbours {
+    const outlet = own noOutlet { offered = 0 }
+    var out = NewNeighbours($outlet, true)
+    out.Finder = own knownPlaces { places = text.Copy(places) }
+    out
+}
+
+fn carried(
+    &carrier Neighbours,
+    release sharedRelease,
+    path String
+) String {
+    var watch = Unwatched { Idle = true }
+    const manifest = ParseManifest(
+        release.proof.Manifest,
+        "x86_64"
+    ) else reason {
+        panic(reason)
+    }
+    failureOf(carrier.FetchRootFS(
+            manifest,
+            release.proof,
+            path,
+            &watch
+        ))
+}
+
+const nobodyWords String = "peers: no neighbour has this release"
+
+test "a system image comes from neighbours, the rest from its server" {
+    const server = testfeed.Start(temporaryParent())
+    const url = server.URL + "/rootfs.erofs"
+    const size u64 = testBlock * 12 + 77
+    const release = shareRelease("v20", size, testNow + 3600, url)
+    server.PutBytes("rootfs.erofs", release.image)
+    var limits = DefaultPeerLimits()
+    limits.BlocksPerMinute = 5
+    const good = neighbourWith(release, release.image, limits, 0.0)
+    const bad = startLiar()
+    var carrier = carrierTo(bad.place + " " + good.place)
+    const path = JoinPath(scratchDirectory(), "rootfs-next.erofs")
+    expect(carried(&carrier, release, path) == "")
+    expect(matchesHash(path, HexSum(release.image)))
+    expect(good.says().served > 0)
+    expect(server.Count("rootfs.erofs") > 0)
+    expect(carried(&carrier, release, path) == nobodyWords)
+}
+
+test "without neighbours the carrier steps aside" {
+    const release = freshShare(2, 0)
+    var carrier = carrierTo("")
+    const path = JoinPath(scratchDirectory(), "x")
+    expect(carried(&carrier, release, path) == nobodyWords)
+}
+
+fn rangeOf(url String, offset i64) String {
+    var client = NewWebClient()
+    var watch = Unwatched { Idle = true }
+    match client.FetchRange(url, offset, 65_536, &watch) {
+        Ok(data): HexSum(data)
+        Err(failure): panic(failure.Text)
+    }
+}
+
+test "a range is exactly one block" {
+    const server = testfeed.Start(temporaryParent())
+    const image = randomImage(3 * testBlock)
+    server.PutBytes("x", image)
+    const url = server.URL + "/x"
+    const middle = image.Slice(testBlock, 2 * testBlock) else {
+        panic("no slice")
+    }
+    expect(rangeOf(url, 65_536) == HexSum(middle))
+    const start u64 = testBlock * 2 + 10
+    const tail = image.Slice(start, 3 * testBlock) else {
+        panic("no slice")
+    }
+    expect(rangeOf(url, 131_082) == HexSum(tail))
+}
+
+fn answering(directory String) own PeerServer {
+    neighbourServer(directory, DefaultPeerLimits(), 0.0)
+}
+
+fn sharedFolder(release sharedRelease) String {
+    const directory = scratchDirectory()
+    putBytes(JoinPath(directory, "proof"), EncodeProof(release.proof))
+    putBytes(JoinPath(directory, "rootfs.erofs"), release.image)
+    put(JoinPath(directory, "on"), "", 420)
+    directory
+}
+
+fn quiet(&server PeerServer, packet bytes.Bytes, host String) bool {
+    match server.Answer(packet, host) {
+        Some(_): false
+        None: true
+    }
+}
+
+test "answers are few and smaller than the question" {
+    const release = freshShare(1, 0)
+    const directory = sharedFolder(release)
+    var server = answering(directory)
+    server.Ahead = 5_000_000
+    const ask = askPacket(release.id)
+    const who = "192.168.1.20"
+    const reply = server.Answer(ask, who) else {
+        panic("no answer")
+    }
+    expect(LengthOf(reply) < LengthOf(ask))
+    const have = haveIn(reply) else {
+        panic("a bad answer")
+    }
+    expect(have.id == release.id)
+    expect(have.port == 7713)
+    expect(quiet(&server, ask, who))
+    const other = askPacket(text.Repeat("09", 32))
+    expect(quiet(&server, other, "192.168.1.21"))
+    const cut = ask.Slice(0, 40) else {
+        panic("no slice")
+    }
+    expect(quiet(&server, cut, "192.168.1.22"))
+    var answered = 0
+    for index in 0..100 {
+        if !quiet(&server, ask, f"10.0.1.${index}") {
+            answered += 1
+        }
+    }
+    expect(answered == server.PerSecond - 1)
+    server.Ahead += 11_000
+    expect(!quiet(&server, ask, who))
+    erase(JoinPath(directory, "on"))
+    expect(quiet(&server, ask, "192.168.1.99"))
+}
+
+task runResponder($directory String) void {
+    var server = answering(directory)
+    server.Port = 4242
+    const socket = linux.BindInternet("127.0.0.1:0") else {
+        panic("no socket")
+    }
+    server.group = socket
+    expect(failureOf(watched(server.poller, socket, groupToken)) == "")
+    const place = linux.LocalAddress(socket) else ""
+    writeWhole(JoinPath(directory, "port"), f"${portOf(place)}")
+    while Missing(JoinPath(directory, "stop")) {
+        server.Step()
+        linux.Pause(2)
+    }
+}
+
+test "neighbours find each other over a real socket" {
+    const release = freshShare(1, 0)
+    const directory = sharedFolder(release)
+    const pool = worker.NewPool(1)
+    const home = text.Copy(directory)
+    pool.Start(spawn runResponder($home))
+    const one = own neighbour {
+        place = placeIn(directory)
+        directory
+        pool
+    }
+    var watch = Unwatched { Idle = true }
+    const found = FindPeers(one.place, "", 700, &watch) else reason {
+        panic(reason)
+    }
+    expect(found.Places.Len() == 1)
+    expect(found.Places.At(0) == "127.0.0.1:4242")
+    expect(found.ID == release.id)
+}

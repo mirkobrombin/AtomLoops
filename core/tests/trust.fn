@@ -1,0 +1,142 @@
+package atomcore
+
+import crypto
+import gojson
+import std.bytes
+import std.text
+
+fn keyFrom(letter String) own crypto.Ed25519Key {
+    const seed = Sum(bytes.FromText(letter))
+    const key = crypto.Ed25519KeyOf(seed) else {
+        panic("no key")
+    }
+    key
+}
+
+fn signedBy(key crypto.Ed25519Key, content String) own bytes.Bytes {
+    sealedBy(key, bytes.FromText(content))
+}
+
+fn sealedBy(key crypto.Ed25519Key, content bytes.Bytes) own bytes.Bytes {
+    const signature = key.Sign(content) else {
+        panic("not signed")
+    }
+    signature
+}
+
+fn certFor(key crypto.Ed25519Key, until String) String {
+    const public = gojson.EncodeBase64(key.Public) else {
+        panic("not encoded")
+    }
+    const cert = SigningCert {
+        Version = 3
+        SigningPubkey = public
+        IssuedAt = "2026-01-01T00:00:00Z"
+        NotAfter = until + ""
+    }
+    const written = cert.Encode() else reason {
+        panic(reason)
+    }
+    written
+}
+
+fn certFailure(
+    content String,
+    signature bytes.Bytes,
+    root bytes.Bytes,
+    now i64
+) String {
+    match VerifyCert(bytes.FromText(content), signature, root, now) {
+        Ok(_): ""
+        Err(reason): reason + ""
+    }
+}
+
+test "a certificate is good while the root key vouches for it" {
+    const root = keyFrom("root")
+    const cert = certFor(keyFrom("signing"), "2027-01-01T00:00:00Z")
+    const signature = signedBy(root, cert)
+    const now i64 = 1767225600
+    const found = VerifyCert(
+        bytes.FromText(cert),
+        signature,
+        root.Public,
+        now
+    ) else reason {
+        panic(reason)
+    }
+    expect(found.Version == 3)
+    expect(HexSum(found.Public) == HexSum(keyFrom("signing").Public))
+    expect(
+        certFailure(cert, signature, keyFrom("other").Public, now) ==
+        "trust: signing cert not signed by the root key"
+    )
+    expect(
+        certFailure(cert, signature, root.Public, now + 31536001) ==
+        "trust: signing cert v3 expired at 2027-01-01T00:00:00Z"
+    )
+    expect(certFailure(cert, signature, root.Public, now + 31536000) == "")
+}
+
+test "a certificate with a bad key or date is refused" {
+    const root = keyFrom("root")
+    const short = "{\"version\":1,\"signing_pubkey\":\"AAAA\"}"
+    expect(
+        certFailure(short, signedBy(root, short), root.Public, 0) ==
+        "trust: cert has a bad signing_pubkey"
+    )
+    const broken = "{\"version\":"
+    expect(
+        certFailure(broken, signedBy(root, broken), root.Public, 0) ==
+        "trust: bad cert json: unexpected end of JSON input"
+    )
+    const dated = certFor(keyFrom("signing"), "tomorrow")
+    expect(text.StartsWith(
+            certFailure(dated, signedBy(root, dated), root.Public, 0),
+            "trust: cert has a bad not_after: "
+        ))
+}
+
+fn revocationFailure(content String, version i64) String {
+    const root = keyFrom("root")
+    failureOf(CheckRevocation(
+            bytes.FromText(content),
+            signedBy(root, content),
+            root.Public,
+            version
+        ))
+}
+
+test "a revocation list shuts out versions" {
+    const shut [2]i64 = [4, 6]
+    const list = EncodeRevocation(2, shut, "2026-01-01T00:00:00Z") else {
+        panic("not written")
+    }
+    expect(
+        list == "{\"min_cert_version\":2,\"revoked\":[4,6]," +
+        "\"updated_at\":\"2026-01-01T00:00:00Z\"}"
+    )
+    expect(revocationFailure(list, 5) == "")
+    expect(
+        revocationFailure(list, 1) == "trust: signing cert v1 is below " +
+        "the minimum v2 (revoked)"
+    )
+    expect(
+        revocationFailure(list, 6) ==
+        "trust: signing cert v6 is explicitly revoked"
+    )
+    expect(text.StartsWith(
+            revocationFailure("[]", 5),
+            "trust: bad revocation json: json: cannot unmarshal array"
+        ))
+    const forged = CheckRevocation(
+        bytes.FromText(list),
+        signedBy(keyFrom("other"), list),
+        keyFrom("root").Public,
+        5
+    )
+    expect(
+        failureOf(forged) ==
+        "trust: revocation list not signed by the root key"
+    )
+}

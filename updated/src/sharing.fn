@@ -1,0 +1,156 @@
+package main
+
+import atomcore
+import gofiles
+import gojson
+import linux
+import std.bytes
+import std.text
+import texts
+
+// When this computer shares updates with the ones around it.
+struct sharing {
+    // Names the file whose presence turns it off.
+    off String
+    // Names the file that tells the kind of the network.
+    kind String
+    // Names the file whose presence marks a network that costs.
+    metered String
+    // Names the directory of the batteries.
+    power String
+
+    fn Clone(self) sharing {
+        sharing {
+            off = text.Copy(self.off)
+            kind = text.Copy(self.kind)
+            metered = text.Copy(self.metered)
+            power = text.Copy(self.power)
+        }
+    }
+
+    // Tells whether the network is one to share on.
+    fn network(self) bool {
+        if self.kind == "" || atomcore.Present(self.off) return false
+        const kind = wordIn(self.kind)
+        kind == "home" || kind == "work"
+    }
+
+    // Tells whether this computer may give updates away now.
+    fn upload(self) bool {
+        self.network() && !self.costs() && !self.lowBattery()
+    }
+
+    fn costs(self) bool {
+        self.metered != "" && atomcore.Present(self.metered)
+    }
+
+    fn lowBattery(self) bool {
+        const names = gofiles.ReadNames(self.power) else {
+            return false
+        }
+        for index in 0..names.Len() {
+            const place = atomcore.JoinPath(self.power, names.At(index))
+            if wordIn(place + "/type") != "Battery" continue
+            if wordIn(place + "/status") != "Discharging" continue
+            const word = wordIn(place + "/capacity")
+            const left = texts.ParseUnsigned(word, 10, 32) else 100
+            if left < 30 return true
+        }
+        false
+    }
+
+    fn turn(self, on bool) Result<void, String> {
+        if on return removeMark(self.off)
+        putMark(self.off, "")
+    }
+
+    fn encoded(self, served i64) String {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        const enabled = !atomcore.Present(self.off)
+        atomcore.WriteFlag(&writer, "enabled", enabled)
+        atomcore.WriteFlag(&writer, "network", self.network())
+        atomcore.WriteFlag(&writer, "upload", self.upload())
+        atomcore.WriteNumber(&writer, "served", served)
+        writer.Close()
+        compact(writer)
+    }
+}
+
+fn wordIn(path String) String {
+    texts.TrimSpace(atomcore.TextOrNothing(path))
+}
+
+// Removes a file whose presence means something.
+fn removeMark(path String) Result<void, String> {
+    if atomcore.Missing(path) return .Ok
+    linux.RemovePath(path) else error {
+        return .Err(gofiles.PathFailure("remove", path, error))
+    }
+    .Ok
+}
+
+fn putMark(path String, content String) Result<void, String> {
+    atomcore.MakeDirectories(atomcore.ParentOf(path))?
+    gofiles.WriteFileMode(path, bytes.FromText(content), 420)
+}
+
+fn noSharing() sharing {
+    sharing { off = "" kind = "" metered = "" power = "" }
+}
+
+fn addSharing(&command atomcore.CommandLine) void {
+    command.Text(
+        "neighbours-off",
+        "/var/lib/updated/neighbours-off",
+        "file whose presence turns sharing with neighbours off"
+    )
+    command.Text(
+        "network-kind",
+        "",
+        "file naming the current network kind; sharing runs only on home " +
+        "or work (empty: never)"
+    )
+    command.Text(
+        "metered",
+        "",
+        "file whose presence marks the network as metered"
+    )
+    command.Text(
+        "power-supply",
+        "/sys/class/power_supply",
+        "power supply class directory"
+    )
+}
+
+fn sharingOf(command atomcore.CommandLine) sharing {
+    sharing {
+        off = command.Flags.Text("neighbours-off")
+        kind = command.Flags.Text("network-kind")
+        metered = command.Flags.Text("metered")
+        power = command.Flags.Text("power-supply")
+    }
+}
+
+// Lets the computers of the same network ask while sharing is on.
+struct sharingPolicy implements atomcore.PeerPolicy {
+    rules sharing
+
+    // Allows the addresses of the local network.
+    fn Allows(self, host String) bool {
+        atomcore.LocalNeighbour(host)
+    }
+
+    // Tells whether anything is shared now.
+    fn Active(self) bool {
+        self.rules.upload()
+    }
+}
+
+// The service offers what a job installed once the job has ended.
+struct laterOutlet implements atomcore.PeerOutlet {
+    // Takes a release and leaves it to the service.
+    fn Offer(&self, $release atomcore.PeerRelease) void {
+        discard release
+    }
+}

@@ -1,0 +1,236 @@
+package main
+
+import atomcore
+import gojson
+import std.bytes
+import std.text
+import texts
+
+const feedLimit i64 = 1_048_576
+
+const feedPatience i64 = 30_000
+
+// Gives a piece of work up after some time, or when whoever asked for it
+// does.
+struct limited implements atomcore.Watch {
+    until i64
+
+    // Forgets how far the transfer is.
+    fn Progress(&self, done i64, total i64) void {
+        discard done
+        discard total
+    }
+
+    // Reports whether the time is over.
+    fn Stopped(&self) bool {
+        atomcore.Clock() > self.until
+    }
+}
+
+fn limitedTo(milliseconds i64) limited {
+    limited { until = atomcore.Clock() + milliseconds }
+}
+
+// Reads the small signed files of a feed.
+struct feedReader {
+    client atomcore.WebClient
+    feed String
+    root String
+    // Tells that the last failure may pass by itself.
+    passing bool
+
+    fn once(&self, name String) Result<own bytes.Bytes, String> {
+        const url = self.feed + "/" + name
+        var watch = limitedTo(feedPatience)
+        const data = self.client.Read(url, feedLimit, &watch) else reason {
+            self.passing = reason.Passing() || watch.Stopped()
+            return .Err(plainWords(reason.Text))
+        }
+        .Ok(data)
+    }
+
+    // Reads a file, twice when the first failure may pass: a connection
+    // from before a suspend is often dead.
+    fn read(&self, name String) Result<own bytes.Bytes, String> {
+        self.passing = false
+        match self.once(name) {
+            Ok(data): {
+                return .Ok(data)
+            }
+            Err(reason): {
+                if !self.passing return .Err(reason)
+            }
+        }
+        self.client.DropConnections()
+        self.passing = false
+        self.once(name)
+    }
+}
+
+fn plainWords(reason String) String {
+    if reason == "context canceled" return "context deadline exceeded"
+    if !text.StartsWith(reason, "fetch ") return text.Copy(reason)
+    texts.Slice(reason, 6, text.ByteLen(reason))
+}
+
+fn readerOf(feed String, root String) feedReader {
+    feedReader {
+        client = atomcore.NewWebClient()
+        feed = withoutSlash(feed)
+        root = text.Copy(root)
+        passing = false
+    }
+}
+
+struct offeredRelease {
+    manifest atomcore.Manifest
+    hash String
+}
+
+// Fetches the release description of a feed and accepts it only when the
+// whole chain of signatures holds: root key, signing key, description.
+fn verifiedManifest(&reader feedReader) Result<offeredRelease, String> {
+    const cert = reader.read("signing-cert.json")?
+    const certProof = reader.read("signing-cert.json.sig")?
+    const now = atomcore.UnixNow()
+    const key = atomcore.VerifyCert(
+        cert,
+        certProof,
+        keyOf(reader.root),
+        now
+    ) else reason {
+        return .Err("signing cert: " + reason)
+    }
+    const data = reader.read("manifest.json")?
+    const proof = reader.read("manifest.json.sig")?
+    if !atomcore.Verify(data, proof, key.Public) {
+        return .Err("manifest signature invalid -- refusing")
+    }
+    const machine = atomcore.ThisMachine()
+    const manifest = atomcore.ParseManifest(data, machine.Arch)?
+    .Ok(offeredRelease { manifest hash = atomcore.HexSum(data) })
+}
+
+struct recordedSlots {
+    current String
+    pending String
+}
+
+fn slotsWithin(document String) Result<recordedSlots, String> {
+    const made = gojson.NewTextDecoder(document)?
+    var decoder = made
+    var out = recordedSlots { current = "" pending = "" }
+    const fields = atomcore.FieldsOf("", "rootfs.")
+    const root = decoder.Root()
+    if const object = decoder.Object(root, gojson.Top("struct")) {
+        var member = object
+        while member.Next(decoder) {
+            if !gojson.Named(member.Key, "rootfs") continue
+            const target = gojson.Field("", "rootfs", "struct")
+            const inner = decoder.Object(member.Value, target) else {
+                continue
+            }
+            var slot = inner
+            while slot.Next(decoder) {
+                fields.Word(&decoder, slot, "current", &out.current)
+                fields.Word(&decoder, slot, "pending", &out.pending)
+            }
+        }
+    }
+    decoder.Finish()?
+    .Ok(out)
+}
+
+// Reads which releases the record names, or nothing when it names none.
+fn slotsIn(record String) Option<recordedSlots> {
+    const content = atomcore.ReadText(record) else {
+        return .None
+    }
+    const found = slotsWithin(content) else {
+        return .None
+    }
+    if found.current == "" return .None
+    .Some(found)
+}
+
+fn orDefault(value String, usual String) String {
+    if value == "" return text.Copy(usual)
+    text.Copy(value)
+}
+
+// Returns the installed version. A newer one that waits for its first
+// start counts as installed, so that it is not offered again.
+fn installedVersion(record String) String {
+    if const slots = slotsIn(orDefault(record, defaultRecord)) {
+        const waiting = slots.pending != "" &&
+            atomcore.Newer(slots.pending, slots.current)
+        if waiting return text.Copy(slots.pending)
+        return text.Copy(slots.current)
+    }
+    const known = systemFact("/etc/os-release", "VERSION_ID")
+    if known != "" return known
+    "unknown"
+}
+
+// Compares what a feed offers with what is installed.
+fn check(
+    feed String,
+    root String,
+    installed String
+) updateStatus {
+    var reader = readerOf(feed, root)
+    const found = verifiedManifest(&reader) else reason {
+        var failed = newStatus("error")
+        failed.current = text.Copy(installed)
+        failed.error = reason
+        failed.passing = reader.passing
+        return failed
+    }
+    const newer = atomcore.Newer(found.manifest.Version, installed)
+    var out = newStatus("available" if newer else "idle")
+    out.current = text.Copy(installed)
+    out.latest = text.Copy(found.manifest.Version)
+    out.productName = text.Copy(found.manifest.ProductName)
+    out.productVersion = text.Copy(found.manifest.ProductVersion)
+    out.productBuild = text.Copy(found.manifest.ProductBuild)
+    out.manifestHash = text.Copy(found.hash)
+    out.loaderAvailable = found.manifest.LoaderVersion
+    out
+}
+
+// Chooses the channel the running release came from, when nobody chose
+// one: the first whose latest release is not older.
+fn adoptChannel(chosen settings) Result<String, String> {
+    const list = chosen.channels.Clone()
+    if list.list.Len() == 0 || atomcore.Present(list.file) return .Ok("")
+    const running = chosen.installed()
+    for one in list.list {
+        var reader = readerOf(one.feed, chosen.root)
+        const found = verifiedManifest(&reader)?
+        if atomcore.Newer(running, found.manifest.Version) continue
+        list.choose(one.name)?
+        return .Ok(text.Copy(one.name))
+    }
+    .Ok("")
+}
+
+// Looks at the feed, without downloading anything.
+fn pollOnce(chosen settings) updateStatus {
+    match adoptChannel(chosen) {
+        Ok(name): {
+            if name != "" {
+                atomcore.Note(
+                    f"updated: following the ${name} channel the running " +
+                    "release came from"
+                )
+            }
+        }
+        Err(reason): atomcore.Note("updated: channel: " + reason)
+    }
+    const status = check(
+        chosen.feedAddress(),
+        chosen.root,
+        chosen.installed()
+    )
+    applyHold($status, chosen.policy, chosen.seen, atomcore.UnixNow())
+}

@@ -1,0 +1,8 @@
+package bootkit
+
+test "the real file listing of a directory is filtered and sorted" {
+    var ops = NewSystemOps()
+    const found = ops.Files("/proc/self", "cmd", "line")
+    expect(found.Len() == 1)
+    expect(found.At(0) == "/proc/self/cmdline")
+}

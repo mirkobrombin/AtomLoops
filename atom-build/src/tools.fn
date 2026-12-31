@@ -1,0 +1,136 @@
+package main
+
+import atomcore
+import gofiles
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Runs a program and shows what it prints.
+fn run(words texts.List) Result<void, String> {
+    const failure = atomcore.RunShown(words)
+    if failure == "" return .Ok
+    .Err(words.At(0) + ": " + failure)
+}
+
+// Runs a program whose arguments hold no spaces.
+fn runLine(line String) Result<void, String> {
+    run(texts.Fields(line))
+}
+
+fn vectorOf(words texts.List) String {
+    texts.Join(words, "\0") + "\0"
+}
+
+// Runs a program with an input and returns what it printed.
+fn printedBy(line String, input String) Result<String, String> {
+    const words = texts.Fields(line)
+    var tool = linux.NewTool(words.At(0), vectorOf(words))
+    tool.Input = text.Copy(input)
+    tool.Split = true
+    const end = linux.RunTool(tool) else error {
+        const reason = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(words.At(0) + ": " + reason)
+    }
+    if end.Succeeded() return .Ok(end.Output + "")
+    .Err(f"${words.At(0)}: ${end.Text()}: ${texts.TrimSpace(end.Errors)}")
+}
+
+// Hands this process over to a program. It returns only when that failed.
+fn become(line String) Result<void, String> {
+    const words = texts.Fields(line)
+    const path = linux.FindProgram(words.At(0))
+    if path == "" return .Err(words.At(0) + ": not found")
+    const error = linux.Execute(path, vectorOf(words))
+    .Err(path + ": " + linux.ErrorText(linux.ErrorNumber(error)))
+}
+
+fn demand(path String, advice String) Result<void, String> {
+    if atomcore.Present(path) return .Ok
+    .Err(f"missing ${path} (${advice})")
+}
+
+fn writeText(path String, content String) Result<void, String> {
+    gofiles.WriteFileMode(path, bytes.FromText(content), 420)
+}
+
+fn removeFile(path String) Result<void, String> {
+    if atomcore.Missing(path) return .Ok
+    linux.RemovePath(path) else error {
+        return .Err(gofiles.PathFailure("remove", path, error))
+    }
+    .Ok
+}
+
+// Leaves an empty directory, whatever was there.
+fn emptyDirectory(path String) Result<void, String> {
+    if atomcore.Present(path) {
+        const cleared = runLine("rm -rf " + path)
+        cleared else reason {
+            return .Err(reason + "")
+        }
+    }
+    atomcore.MakeDirectories(path)
+}
+
+// Makes a file of this many bytes that takes no space yet.
+fn blankFile(path String, size u64) Result<void, String> {
+    removeFile(path)?
+    const file = linux.CreateNew(path, 420) else error {
+        return .Err(gofiles.PathFailure("create", path, error))
+    }
+    const sized = linux.Resize(file, size)
+    linux.CloseDescriptor(file)
+    sized else error {
+        return .Err(gofiles.PathFailure("truncate", path, error))
+    }
+    .Ok
+}
+
+fn changeMode(path String, mode u32) Result<void, String> {
+    linux.ChangeMode(path, mode) else error {
+        return .Err(gofiles.PathFailure("chmod", path, error))
+    }
+    .Ok
+}
+
+fn sizeOfFile(path String) Result<u64, String> {
+    const status = linux.Status(path) else error {
+        return .Err(gofiles.PathFailure("stat", path, error))
+    }
+    .Ok(status.Size)
+}
+
+// Counts the MiB a file needs, a part of one included.
+fn mebibytes(size u64) u64 {
+    (size + 1048575) / 1048576
+}
+
+// Lists the regular files below a directory, in the order of their names.
+fn filesBelow(directory String) texts.List {
+    var out = texts.NewList()
+    const names = gofiles.SortedNames(directory)
+    for index in 0..names.Len() {
+        const path = atomcore.JoinPath(directory, names.At(index))
+        const status = linux.LinkStatus(path) else {
+            continue
+        }
+        if status.IsDirectory() {
+            const inner = filesBelow(path)
+            for place in 0..inner.Len() {
+                out.Append(text.Copy(inner.At(place)))
+            }
+        }
+        if status.IsRegular() {
+            out.Append(text.Copy(path))
+        }
+    }
+    out
+}
+
+fn show(name String, path String) Result<void, String> {
+    const size = sizeOfFile(path)?
+    atomcore.Say(f"[${name}] ${path}: ${mebibytes(size)} MiB")
+    .Ok
+}

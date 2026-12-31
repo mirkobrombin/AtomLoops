@@ -1,0 +1,219 @@
+package atomcore
+
+import gofiles
+import linux
+import std.format
+import std.text
+
+const recoveryImage = "kernelcache-recovery.efi"
+const recoveryNext = "kernelcache-recovery-next.efi"
+const recoveryPrevious = "kernelcache-recovery-prev.efi"
+
+// Reports whether the recovery image of a release is the one installed. A
+// release without one has nothing to install.
+fn RecoveryIsCurrent(dirs StageDirs, manifest Manifest) bool {
+    if manifest.RecoveryHash == "" return true
+    const got = HashFile(JoinPath(dirs.ESP, recoveryImage)) else {
+        return false
+    }
+    got == manifest.RecoveryHash
+}
+
+// Puts the previous recovery image back when a power cut fell in the
+// middle of its update. Returns what it did, or nothing.
+fn RepairRecoverySlot(dirs StageDirs) Result<String, String> {
+    if dirs.ESP == "" return .Ok("")
+    const current = JoinPath(dirs.ESP, recoveryImage)
+    const previous = JoinPath(dirs.ESP, recoveryPrevious)
+    if Present(current) && Present(current + ".sig") {
+        forget(previous)
+        forget(previous + ".sig")
+        return .Ok("")
+    }
+    if !Present(previous) return .Ok("")
+    renamePath(previous, current) else reason {
+        return .Err("recovery: restore previous image: " + reason)
+    }
+    renamePath(previous + ".sig", current + ".sig") else reason {
+        return .Err("recovery: restore previous signature: " + reason)
+    }
+    commitDirectory(dirs.ESP)?
+    .Ok(
+        "recovery: an interrupted update was rolled back to the " +
+        "previous recovery"
+    )
+}
+
+// Says why the recovery image has to wait, or nothing.
+fn recoveryBlocked(errand Errand, record Deployment) String {
+    if errand.Dirs.ESP == "" return "recovery: no ESP configured"
+    if !record.HasPending() return ""
+    errand.Machine.pendingUpdate(record, "recovery")
+}
+
+// Says why the recovery image of a release is not to be installed, or
+// nothing.
+fn recoverySettled(
+    errand Errand,
+    manifest Manifest,
+    record Deployment
+) String {
+    if RecoveryIsCurrent(errand.Dirs, manifest) {
+        return "recovery: already current"
+    }
+    const have = partNumber(record.Recovery.Version) else {
+        return ""
+    }
+    const installed = Present(JoinPath(errand.Dirs.ESP, recoveryImage))
+    if !installed || have < manifest.RecoveryVersion return ""
+    f"recovery: version ${have} is installed, the release carries " +
+        f"${manifest.RecoveryVersion}, keeping it"
+}
+
+fn installRecovery(dirs StageDirs) Result<void, String> {
+    const next = JoinPath(dirs.ESP, recoveryNext)
+    const current = JoinPath(dirs.ESP, recoveryImage)
+    const previous = JoinPath(dirs.ESP, recoveryPrevious)
+    if Present(current) {
+        renamePath(current, previous) else reason {
+            forget(next)
+            forget(next + ".sig")
+            return .Err("recovery: keep previous image: " + reason)
+        }
+        match linux.Rename(current + ".sig", previous + ".sig") {
+            Ok: {}
+            // An image without a signature is replaced all the same.
+            Err(_): {}
+        }
+    }
+    renamePath(next + ".sig", current + ".sig") else reason {
+        return .Err("recovery: install signature: " + reason)
+    }
+    renamePath(next, current) else reason {
+        return .Err("recovery: install image: " + reason)
+    }
+    commitDirectory(dirs.ESP)?
+    linux.Sync()
+    forget(previous)
+    forget(previous + ".sig")
+    match commitDirectory(dirs.ESP) {
+        Ok: {}
+        // The new image is in place already.
+        Err(_): {}
+    }
+    .Ok
+}
+
+// Notes the installed version; the image counts even when the record
+// cannot be written.
+fn recordRecovery(errand Errand, version i64) void {
+    const loaded = LoadDeployment(errand.WAL) else {
+        return
+    }
+    var record = loaded
+    record.Recovery.Version = format.I64(version)
+    record.Recovery.LastUpdated = Timestamp(errand.Now)
+    match SaveDeployment(record, errand.WAL) {
+        Ok: {}
+        // The next check installs it again.
+        Err(_): {}
+    }
+}
+
+methods Stager {
+    // Installs the recovery image of a release. The old image stays until
+    // the new one is in place and on the disk.
+    fn StageRecovery(
+        &self,
+        errand Errand,
+        &watch Watch
+    ) Result<String, String> {
+        if errand.Dirs.ESP == "" {
+            return .Err("recovery: no ESP configured")
+        }
+        const record = LoadDeployment(errand.WAL)?
+        const blocked = recoveryBlocked(errand, record)
+        if blocked != "" return .Err(blocked)
+        discard RepairRecoverySlot(errand.Dirs)?
+        const work = gofiles.MakeTemporaryDirectory(
+            temporaryParent(),
+            "atomd-recovery-"
+        )?
+        const said = self.recoveryIn(errand, record, work, &watch)
+        forgetTree(work)
+        said
+    }
+
+    fn recoveryIn(
+        &self,
+        errand Errand,
+        record Deployment,
+        work String,
+        &watch Watch
+    ) Result<String, String> {
+        const arch = text.Copy(errand.Machine.Arch)
+        const signed = self.Fetcher.signedRelease(
+            errand,
+            work,
+            arch,
+            &watch
+        )?
+        const version = signed.Manifest.RecoveryVersion
+        const whole = signed.Manifest.RecoveryURL != "" &&
+            signed.Manifest.RecoverySigURL != "" &&
+            signed.Manifest.RecoveryHash != ""
+        if !whole {
+            return .Err("recovery: this release carries no recovery image")
+        }
+        const settled = recoverySettled(errand, signed.Manifest, record)
+        if settled != "" return .Ok(settled)
+        const mark = JoinPath(errand.Dirs.ESP, loaderCandidate)
+        const loader = markerVersion(mark)
+        if loader != 0 {
+            return .Err(
+                f"recovery: boot loader ${loader} is waiting for the next " +
+                "start, recovery follows after it"
+            )
+        }
+        forget(JoinPath(errand.Dirs.ESP, "kernelcache-next.efi"))
+        self.fetchRecovery(errand, signed, &watch) else reason {
+            const next = JoinPath(errand.Dirs.ESP, recoveryNext)
+            forget(next)
+            forget(next + ".sig")
+            return .Err(reason)
+        }
+        installRecovery(errand.Dirs)?
+        recordRecovery(errand, version)
+        .Ok(f"recovery: version ${version} installed")
+    }
+
+    fn fetchRecovery(
+        &self,
+        errand Errand,
+        signed SignedRelease,
+        &watch Watch
+    ) Result<void, String> {
+        const next = JoinPath(errand.Dirs.ESP, recoveryNext)
+        self.file(
+            signed.Manifest.RecoveryURL,
+            next,
+            signed.Manifest.RecoveryHash,
+            &watch
+        )?
+        self.file(
+            signed.Manifest.RecoverySigURL,
+            next + ".sig",
+            signed.Manifest.RecoverySigHash,
+            &watch
+        )?
+        const image = ReadFile(next)?
+        const signature = ReadFile(next + ".sig")?
+        const key = signed.Proof.key(errand.Root, errand.Now) else reason {
+            return .Err("recovery: " + reason)
+        }
+        if !Verify(image, signature, key.Public) {
+            return .Err("recovery: signature invalid, refusing")
+        }
+        commitDirectory(errand.Dirs.ESP)
+    }
+}

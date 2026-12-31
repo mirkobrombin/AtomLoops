@@ -1,0 +1,159 @@
+package main
+
+import atomcore
+import foundation.worker
+import gofiles
+import linux
+import std.array
+import std.text
+import texts
+
+// Makes the socket clients connect to. It takes the place of one left by a
+// program that ended, but never of another file.
+fn listenAt(path String) Result<i32, String> {
+    if path == "" return .Err("update socket path is empty")
+    atomcore.MakeDirectories(atomcore.ParentOf(path))?
+    match linux.LinkStatus(path) {
+        Ok(found): {
+            // The kind of a file is in the high bits of its mode.
+            if (found.Mode & 61_440) != 49_152 {
+                return .Err("refusing to replace non-socket path " + path)
+            }
+            linux.RemovePath(path) else error {
+                return .Err(gofiles.PathFailure("remove", path, error))
+            }
+        }
+        Err(error): {
+            if !atomcore.Missing(path) {
+                return .Err(gofiles.PathFailure("lstat", path, error))
+            }
+        }
+    }
+    const descriptor = linux.ListenLocal(path) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(f"listen unix ${path}: bind: ${words}")
+    }
+    linux.ChangeMode(path, 432) else error {
+        linux.CloseDescriptor(descriptor)
+        dropFile(path)
+        return .Err(gofiles.PathFailure("chmod", path, error))
+    }
+    .Ok(descriptor)
+}
+
+fn neighbourServer(
+    chosen settings
+) Result<own atomcore.PeerServer, String> {
+    const policy = own sharingPolicy { rules = chosen.sharing.Clone() }
+    const limits = atomcore.DefaultPeerLimits()
+    const made = atomcore.NewPeerServer(limits, $policy)?
+    var server = made
+    server.Listen(atomcore.PeerPort)?
+    server.JoinGroup()?
+    .Ok(server)
+}
+
+// Watches the directory of the file with the status.
+fn watchFile(poller linux.Poller, path String) i32 {
+    if path == "" return -1
+    makeParent(path)
+    const watcher = linux.NewWatcher() else {
+        return -1
+    }
+    // Written and closed, moved in, deleted.
+    const events u32 = 8 + 128 + 512
+    const directory = atomcore.ParentOf(path)
+    const watch = linux.WatchPath(watcher, directory, events) else {
+        linux.CloseDescriptor(watcher)
+        return -1
+    }
+    discard watch
+    poller.Watch(watcher, fileToken) else {
+        linux.CloseDescriptor(watcher)
+        return -1
+    }
+    watcher
+}
+
+fn wordsFor(error linux.Error) String {
+    linux.ErrorText(linux.ErrorNumber(error))
+}
+
+fn newUpdater(
+    chosen settings,
+    listener i32
+) Result<updater, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err(wordsFor(error))
+    }
+    const web = atomcore.NewWebServer(listener)?
+    poller.Watch(web.Descriptor(), webToken) else error {
+        return .Err(wordsFor(error))
+    }
+    const watcher = watchFile(poller, chosen.state)
+    .Ok(updater {
+        chosen = chosen.Clone()
+        poller
+        web
+        peers = array.New<own atomcore.PeerServer>()
+        pool = worker.NewPool(4)
+        jobs = array.New<runningJob>()
+        lastToken = firstJob
+        live = newStatus("")
+        advertised = newStatus("")
+        declined = ""
+        waiters = array.New<statusWaiter>()
+        stopping = array.New<stopWaiter>()
+        changed = true
+        watcher
+        checks = 0
+        checkAt = 0
+        pause = startupPause
+        heldAt = 0
+        neighboursAt = 0
+    })
+}
+
+methods updater {
+    // Joins the computers of the same network. Without them everything
+    // else works.
+    fn joinNeighbours(&self) void {
+        const made = neighbourServer(self.chosen) else reason {
+            atomcore.Note("updated: neighbours: " + reason)
+            return
+        }
+        self.poller.Watch(made.Descriptor(), peersToken) else error {
+            atomcore.Note("updated: neighbours: " + linux.Describe(error))
+            return
+        }
+        self.peers.Push($made)
+        self.offerInstalled()
+    }
+
+    fn run(&self) void {
+        self.look(.Startup, 0)
+        while true {
+            self.step()
+        }
+    }
+}
+
+// Serves the desktop until the program is ended.
+fn serve(chosen settings) i32 {
+    const place = text.Copy(chosen.socket)
+    const listener = listenAt(place) else reason {
+        atomcore.Note(f"updated: serve: listen ${place}: ${reason}")
+        return 1
+    }
+    rememberRunning(chosen)
+    const feed = chosen.feedAddress()
+    atomcore.Note(f"updated: serving ${place} (feed ${feed})")
+    const made = newUpdater(chosen, listener) else reason {
+        atomcore.Note("updated: serve: " + reason)
+        return 1
+    }
+    var running = made
+    running.joinNeighbours()
+    running.run()
+    0
+}

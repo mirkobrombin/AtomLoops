@@ -1,0 +1,306 @@
+package main
+
+import atomcore
+import gofiles
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Makes the ring on the first start, and keeps the map of it the loader
+// reads on the ESP in step.
+fn prepareMap(ring String, esp String) Result<void, String> {
+    const map = atomcore.MapLogFile(ring)?
+    const place = atomcore.JoinPath(esp, "sealedlog.map")
+    keepFile(place, bytes.FromText(map.Encode()))
+}
+
+fn publishReader(
+    state String,
+    esp String,
+    public bytes.Bytes
+) Result<void, String> {
+    const place = atomcore.JoinPath(state, readerName)
+    atomcore.ReplaceDurably(place, public)?
+    keepFile(atomcore.JoinPath(esp, "sealedlog.pub"), public)
+}
+
+// Adopts the first person who offers a key.
+struct firstReader implements atomcore.ClaimListener {
+    state String
+    esp String
+
+    // Keeps the public key of a user; false refuses it.
+    fn Adopt(&self, user u32, public bytes.Bytes) bool {
+        publishReader(self.state, self.esp, public) else reason {
+            atomcore.Note("sealedlogd: claim: " + reason)
+            return false
+        }
+        const place = atomcore.JoinPath(self.state, "owner")
+        match atomcore.ReplaceDurably(place, bytes.FromText(f"${user}\n")) {
+            Ok: {}
+            // The key alone is enough to go on.
+            Err(_): {}
+        }
+        true
+    }
+}
+
+fn collectorRecord(code u64) atomcore.LogRecord {
+    atomcore.NewLogRecord(atomcore.LogCollector, code)
+}
+
+fn warning(kind u64) atomcore.LogRecord {
+    atomcore.LogRecordOf(atomcore.LogCollector, atomcore.LogWarn, kind)
+}
+
+// Seals what earlier stages left in the variables of the firmware: the
+// records of a kernel that could not reach the ring.
+fn sealEarly(
+    &collector atomcore.Collector,
+    variables atomcore.FirmwareVariables
+) void {
+    const names = texts.Fields(
+        atomcore.LogEarlierVariable + " " + atomcore.LogInitVariable + " " +
+        atomcore.LogEarlyVariable
+    )
+    for index in 0..names.Len() {
+        const name = names.At(index)
+        const data = variables.Read(name) else {
+            continue
+        }
+        const early = atomcore.ParseEarlyLog(data) else {
+            continue
+        }
+        if early.Payload.Records.Len() == 0 continue
+        collector.Seal(early.Boot, early.Payload) else {
+            continue
+        }
+        variables.Delete(name) else {
+            // It is sealed again at the next start, and read once more.
+            continue
+        }
+    }
+}
+
+fn lastBytes(data bytes.Bytes, limit u64) own bytes.Bytes {
+    const size = data.Len() else 0
+    if size <= limit return atomcore.CopyOf(data)
+    const part = data.Slice(size - limit, size) else {
+        return atomcore.CopyOf(data)
+    }
+    part
+}
+
+fn panicFiles(directory String) texts.List {
+    const names = gofiles.SortedNames(directory)
+    var out = texts.NewList()
+    for index in 0..names.Len() {
+        const name = names.At(index)
+        if !text.StartsWith(name, "dmesg-") continue
+        out.Append(atomcore.JoinPath(directory, name))
+    }
+    out
+}
+
+// Notes the panics the kernel kept, with the end of the last one.
+fn notePanics(&collector atomcore.Collector, directory String) void {
+    const files = panicFiles(directory)
+    if files.Len() == 0 return
+    const count = u64.From(files.Len()) else 0
+    collector.Say(atomcore.LogRecordOf(
+            atomcore.LogKernel,
+            atomcore.LogKernelPanic,
+            count
+        ))
+    const data = atomcore.ReadFile(files.At(files.Len() - 1)) else {
+        return
+    }
+    var blob = atomcore.LogRecordOf(
+        atomcore.LogKernel,
+        atomcore.LogBlob,
+        atomcore.LogKernelPanic
+    )
+    blob.Blob = lastBytes(data, 1_024)
+    collector.Say($blob)
+}
+
+struct bootPlace {
+    boot u64
+    fromLoader bool
+}
+
+// Numbers this boot: with the number of the loader when the ring holds the
+// block it says it wrote.
+fn bootOf(
+    entries atomcore.LogEntries,
+    variables atomcore.FirmwareVariables
+) bootPlace {
+    const next = bootPlace { boot = entries.NextBoot() fromLoader = false }
+    const loader = variables.LoaderBoot() else {
+        return next
+    }
+    for entry in entries.All {
+        const same = entry.Header.Sequence == loader.Sequence &&
+            entry.Header.Boot == loader.Boot
+        if same return bootPlace { boot = loader.Boot fromLoader = true }
+    }
+    next
+}
+
+fn adoptKnownReader(
+    &collector atomcore.Collector,
+    state String,
+    esp String
+) void {
+    const place = atomcore.JoinPath(state, readerName)
+    const public = atomcore.ReadFile(place) else {
+        return
+    }
+    const size = public.Len() else 0
+    if size != 32 return
+    collector.SetReader(public) else {
+        return
+    }
+    publishReader(state, esp, public) else {
+        // The loader then writes for the reader it knew.
+        return
+    }
+}
+
+fn flagNumber(value bool) u64 {
+    1 if value else 0
+}
+
+fn serveCommand() atomcore.CommandLine {
+    var command = atomcore.NewCommandLine("serve", 1)
+    command.Text("state", defaultState, "ring, reader key and owner")
+    command.Text("esp-dir", defaultESP, "ESP atom dir the loader reads")
+    command.Flags.Int(
+        "blocks",
+        512,
+        "ring size in 4 KiB blocks, used when the ring is created"
+    )
+    command.Text(
+        "cold",
+        defaultArchive,
+        "archive of the boots that left the ring"
+    )
+    command.Flags.Int(
+        "cold-max",
+        67_108_864,
+        "archive size bound in bytes"
+    )
+    socketFlag(&command)
+    command.Flags.Int("keep", 8, "hot boots kept in the ring")
+    command.Duration("interval", "flush interval for routine records")
+    command
+}
+
+fn failureOf(result Result<void, String>) String {
+    match result {
+        Ok: ""
+        Err(reason): text.Copy(reason)
+    }
+}
+
+fn openRing(command atomcore.CommandLine) Result<atomcore.LogRing, String> {
+    const place = atomcore.JoinPath(command.Flags.Text("state"), ringName)
+    if atomcore.Missing(place) {
+        const blocks = u64.From(command.Flags.Number("blocks")) else 0
+        atomcore.CreateLogRing(place, blocks)?
+    }
+    const opened = atomcore.OpenLogRing(place)?
+    var ring = opened
+    const limit = u64.From(command.Flags.Number("cold-max")) else 0
+    ring.Archive = atomcore.LogArchive {
+        Directory = command.Flags.Text("cold")
+        Limit = limit
+    }
+    .Ok(ring)
+}
+
+fn warnAbout(
+    &collector atomcore.Collector,
+    kind u64,
+    name String,
+    reason String
+) void {
+    if reason == "" return
+    atomcore.Note(f"sealedlogd: ${name}: ${reason}")
+    collector.Say(warning(kind))
+}
+
+fn checkChain(
+    &collector atomcore.Collector,
+    entries atomcore.LogEntries
+) void {
+    const breaks = collector.Ring.Check(entries)
+    if breaks.Len() == 0 return
+    var record = warning(1)
+    record.Values[1] = u64.From(breaks.Len())
+    record.Values[2] = breaks[0].Sequence
+    record.Count = 3
+    collector.Say($record)
+}
+
+// Collects the records of this boot until it is told to end.
+fn serve(
+    arguments texts.List,
+    $dictionary atomcore.LogDictionary
+) Result<void, String> {
+    var command = serveCommand()
+    if const _ = command.Read(arguments) return .Err("bad arguments")
+    const state = command.Flags.Text("state")
+    const esp = command.Flags.Text("esp-dir")
+    const ring = openRing(command)?
+    const unmapped = failureOf(prepareMap(ring.Path, esp))
+    const entries = ring.Scan()?
+    const archive = atomcore.LogArchive {
+        Directory = text.Copy(ring.Archive.Directory)
+        Limit = ring.Archive.Limit
+    }
+    const variables = atomcore.SystemVariables()
+    const unmounted = failureOf(variables.Mount())
+    const place = bootOf(entries, variables)
+    var collector = atomcore.NewCollector($ring, $dictionary, place.boot)
+    var counter = atomcore.NewLogCounter(atomcore.ThisMachine())
+    if const value = counter.Increment() {
+        collector.Counter = value
+    }
+    adoptKnownReader(&collector, state, esp)
+    sealEarly(&collector, variables)
+    notePanics(&collector, "/sys/fs/pstore")
+    var started = collectorRecord(atomcore.LogStart)
+    started.Values[0] = flagNumber(place.fromLoader)
+    started.Values[1] = flagNumber(collector.HasReader())
+    started.Count = 2
+    collector.Say($started)
+    warnAbout(&collector, 2, "loader map", unmapped)
+    warnAbout(&collector, 3, "efivarfs", unmounted)
+    checkChain(&collector, entries)
+    const keep = usize.From(command.Flags.Number("keep")) else 0
+    if failureOf(archive.Migrate(entries, keep)) != "" {
+        collector.Say(atomcore.LogRecordOf(
+                atomcore.LogCollector,
+                atomcore.LogFail,
+                1
+            ))
+    }
+    const stop = linux.WatchSignals("15 2") else error {
+        return .Err(linux.Describe(error))
+    }
+    var listener = firstReader { state = text.Copy(state) esp = text.Copy(esp) }
+    const pause = command.Milliseconds("interval")
+    const served = collector.Serve(
+        command.Flags.Text("socket"),
+        stop,
+        pause if pause > 0 else 30_000,
+        &listener
+    )
+    collector.Say(collectorRecord(atomcore.LogStop))
+    const flushed = failureOf(collector.Flush())
+    served?
+    if flushed != "" return .Err(flushed)
+    .Ok
+}

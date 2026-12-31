@@ -1,0 +1,494 @@
+package atomcore
+
+import gofiles
+import linux
+import std.format
+import std.text
+import texts
+
+// Begins the address of a file on this computer.
+const fileScheme = "file://"
+
+fn sourceNote(staged String) String {
+    staged + ".src"
+}
+
+// Returns what the server said tells the version of a partial download
+// from others, or nothing when the partial file is not of this address.
+fn partialFrom(staged String, url String) Option<String> {
+    const note = texts.Cut(TextOrNothing(sourceNote(staged)), "\n")
+    if note.Before != url || !Present(staged) return .None
+    .Some(text.Copy(note.After))
+}
+
+fn validatorHeld(staged String, url String) String {
+    const held = partialFrom(staged, url) else ""
+    held
+}
+
+fn resumable(staged String, url String) bool {
+    if !nonEmpty(staged) return false
+    match partialFrom(staged, url) {
+        Some(_): true
+        None: false
+    }
+}
+
+fn discardPartial(staged String) void {
+    forget(staged)
+    forget(sourceNote(staged))
+}
+
+fn retryable(status i32) bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+// Where the range of an answer starts, and how big the whole file is.
+struct sentRange {
+    start i64
+    size i64
+}
+
+fn rangeSent(value String) Option<sentRange> {
+    if !text.StartsWith(value, "bytes ") return .None
+    const halves = texts.Cut(value, "/")
+    const ends = texts.Cut(halves.Before, "-")
+    const first = texts.Slice(ends.Before, 6, text.ByteLen(ends.Before))
+    const start = partNumber(first) else {
+        return .None
+    }
+    const size = partNumber(halves.After) else {
+        return .None
+    }
+    .Some(sentRange { start size })
+}
+
+// How one attempt at a download ended without the file.
+struct brokenAttempt {
+    failure FetchFailure
+    // Tells that asking again may help.
+    again bool
+}
+
+fn broken(words String, again bool) brokenAttempt {
+    brokenAttempt { failure = failure(words) again }
+}
+
+// Downloads files so that a slow or broken network still gets to the end.
+struct Fetcher {
+    // Holds the connection to the servers.
+    Client WebClient
+    // Counts the attempts at a file before giving up for now.
+    Attempts i32
+    // Holds the pause before the second attempt, in milliseconds. It
+    // doubles each time.
+    FirstPause u64
+    // Holds the longest pause between attempts, in milliseconds.
+    LongestPause u64
+    // Takes the place of the free bytes of every file system; a negative
+    // number asks the file system.
+    FreeBytes i64
+    // Names the file that shows how much of a download is there, in per
+    // cent; empty for none.
+    ProgressFile String
+    // Holds the size of the download when the server does not say it.
+    Expected i64
+    shown i64
+
+    fn report(&self, done i64, total i64, &watch Watch) void {
+        watch.Progress(done, total)
+        if self.ProgressFile == "" || done < 0 return
+        const whole = total if total > 0 else self.Expected
+        if whole <= 0 return
+        var percent i64 = 99
+        if done < whole {
+            percent = percentOf(done, whole)
+        }
+        if percent == self.shown return
+        const temporary = self.ProgressFile + ".tmp"
+        writeText(temporary, format.I64(percent) + "\n") else {
+            return
+        }
+        renamePath(temporary, self.ProgressFile) else {
+            forget(temporary)
+            return
+        }
+        self.shown = percent
+    }
+
+    // Downloads a file and puts it in place only when it is whole and on
+    // the disk. A connection that breaks is made again and goes on from
+    // the bytes already there. A download that runs out of attempts keeps
+    // them too, for the next call with the same address. Only silence ends
+    // a download, never the time it takes. Returns the bytes of the file.
+    fn FetchTo(
+        &self,
+        url String,
+        destination String,
+        &watch Watch
+    ) Result<i64, FetchFailure> {
+        const staged = destination + ".tmp"
+        match partialFrom(staged, url) {
+            Some(_): {}
+            None: discardPartial(staged)
+        }
+        if text.StartsWith(url, fileScheme) {
+            return self.fetchLocal(url, staged, destination, &watch)
+        }
+        var pause = self.FirstPause
+        var last = broken("fetch " + url + ": no attempt made", false)
+        for attempt in 0..self.Attempts {
+            if attempt > 0 {
+                if !patient(pause, &watch) {
+                    discardPartial(staged)
+                    return .Err(failure(stoppedWords))
+                }
+                pause = lesser(pause * 2, self.LongestPause)
+            }
+            match self.fetchOnce(url, staged, &watch) {
+                Ok(size): {
+                    settleFile(staged, destination) else reason {
+                        return .Err(failure(reason))
+                    }
+                    return .Ok(size)
+                }
+                Err(ended): {
+                    last = ended
+                }
+            }
+            if !last.again || watch.Stopped() break
+        }
+        const keep = resumable(staged, url) &&
+            (last.failure.Kind == .NoSpace || (last.again && !watch.Stopped()))
+        if !keep {
+            discardPartial(staged)
+        }
+        const brokenAttempt { failure as why again } = last
+        discard again
+        .Err(why)
+    }
+
+    fn fetchLocal(
+        &self,
+        url String,
+        staged String,
+        destination String,
+        &watch Watch
+    ) Result<i64, FetchFailure> {
+        const size = text.ByteLen(fileScheme)
+        const path = texts.Slice(url, size, text.ByteLen(url))
+        const copied = self.copyLocal(path, staged, &watch) else reason {
+            forget(staged)
+            return .Err(failure(reason))
+        }
+        settleFile(staged, destination) else reason {
+            return .Err(failure(reason))
+        }
+        .Ok(copied)
+    }
+
+    fn copyLocal(
+        &self,
+        path String,
+        staged String,
+        &watch Watch
+    ) Result<i64, String> {
+        const source = linux.Open(path, .Read) else error {
+            return .Err(gofiles.PathFailure("open", path, error))
+        }
+        const target = openWhole(staged)?
+        const total = sizeNumber(path)
+        var done i64 = 0
+        while true {
+            if watch.Stopped() return .Err(stoppedWords)
+            const count = copyStep(
+                source.Descriptor(),
+                target.descriptor,
+                path
+            )?
+            if count == 0 break
+            done += count
+            self.report(done, total, &watch)
+        }
+        target.sync(staged)?
+        .Ok(done)
+    }
+
+    fn fetchOnce(
+        &self,
+        url String,
+        staged String,
+        &watch Watch
+    ) Result<i64, brokenAttempt> {
+        const file = openPartial(staged) else reason {
+            return .Err(broken(reason, false))
+        }
+        const have = sizeNumber(staged)
+        var part = wholeFile()
+        if have > 0 {
+            part.offset = have
+            part.validator = validatorHeld(staged, url)
+        }
+        const answer = self.Client.get(url, part, &watch) else why {
+            const again = why.Kind == .Other
+            return .Err(brokenAttempt { failure = why again })
+        }
+        const begun = begin(url, staged, file, answer.head, have)?
+        const place = texts.Slice(staged, 0, text.ByteLen(staged) - 4)
+        if begun.total >= 0 {
+            checkSpace(self.FreeBytes, place, begun.total)?
+        }
+        const note = url + "\n" + answer.head.validator()
+        writeText(sourceNote(staged), note) else reason {
+            return .Err(broken(reason, false))
+        }
+        self.receive(url, file, $answer, begun, &watch)
+    }
+
+    // Stores the body of an answer after the bytes already there.
+    fn receive(
+        &self,
+        url String,
+        file openFile,
+        $answer own webAnswer,
+        begun beginning,
+        &watch Watch
+    ) Result<i64, brokenAttempt> {
+        var incoming = answer
+        var done = begun.have
+        while true {
+            const deadline = self.Client.deadline()
+            const count = incoming.more(deadline, &watch) else reason {
+                const again = reason != stoppedWords
+                if !again return .Err(broken(reason, false))
+                return .Err(broken(f"fetch ${url}: ${reason}", true))
+            }
+            if count == 0 break
+            incoming.link.store(file.descriptor, count) else reason {
+                return .Err(broken(reason, false))
+            }
+            incoming.took(count)
+            const added = i64.From(count) else 0
+            done += added
+            self.report(done, begun.total, &watch)
+        }
+        if begun.total >= 0 && done != begun.total {
+            const words = f"fetch ${url}: got ${done} of ${begun.total} bytes"
+            return .Err(broken(words, true))
+        }
+        file.sync(url) else reason {
+            return .Err(broken(reason, false))
+        }
+        self.Client.release($incoming)
+        .Ok(done)
+    }
+}
+
+fn percentOf(done i64, whole i64) i64 {
+    // A size past 90 petabytes would overflow the product.
+    if whole > 90_000_000_000_000_000 return done / (whole / 100)
+    const percent = done * 100 / whole
+    percent if percent < 99 else 99
+}
+
+fn lesser(left u64, right u64) u64 {
+    left if left < right else right
+}
+
+fn sizeNumber(path String) i64 {
+    const size = fileSize(path) else {
+        return 0
+    }
+    const number = i64.From(size) else 0
+    number
+}
+
+// Waits, a little at a time so that a stop is heard. Returns false when it
+// was stopped.
+fn patient(pause u64, &watch Watch) bool {
+    var left = pause
+    while left > 0 {
+        if watch.Stopped() return false
+        const step = lesser(left, 100)
+        linux.Pause(step)
+        left -= step
+    }
+    !watch.Stopped()
+}
+
+fn settleFile(staged String, destination String) Result<void, String> {
+    forget(sourceNote(staged))
+    renamePath(staged, destination) else reason {
+        forget(staged)
+        return .Err(reason)
+    }
+    SyncDirectory(ParentOf(destination))
+}
+
+// A file open for writing.
+struct openFile {
+    descriptor i32
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    fn sync(self, path String) Result<void, String> {
+        linux.SyncDescriptor(self.descriptor) else error {
+            return .Err(gofiles.PathFailure("sync", path, error))
+        }
+        .Ok
+    }
+
+    fn empty(self) Result<void, String> {
+        linux.Empty(self.descriptor) else error {
+            return .Err(gofiles.PathFailure("truncate", "download", error))
+        }
+        .Ok
+    }
+}
+
+fn openWith(path String, flags i32) Result<own openFile, String> {
+    const descriptor = linux.OpenFile(path, flags, 420) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    .Ok(own openFile { descriptor })
+}
+
+fn openWhole(path String) Result<own openFile, String> {
+    openWith(
+        path,
+        linux.WriteOnlyFlag() + linux.CreateFlag() + linux.TruncateFlag()
+    )
+}
+
+// Opens a partial download to go on after its last byte.
+fn openPartial(path String) Result<own openFile, String> {
+    const file = openWith(
+        path,
+        linux.WriteOnlyFlag() + linux.CreateFlag()
+    )?
+    linux.SeekToEnd(file.descriptor) else error {
+        return .Err(gofiles.PathFailure("seek", path, error))
+    }
+    .Ok(file)
+}
+
+// Copies at most 8 MiB of a file. Returns how many bytes it copied, 0 at
+// the end.
+fn copyStep(source i32, target i32, path String) Result<i64, String> {
+    var copied isize = 0
+    // SAFETY: no pointer is passed: both descriptors keep their own place.
+    unsafe {
+        copied = syscall(
+            "copy_file_range",
+            source,
+            noAddress(),
+            target,
+            noAddress(),
+            8_388_608,
+            0
+        )
+    }
+    if copied > 0 return .Ok(i64.From(copied))
+    // Files without a size and file systems that refuse are read.
+    const part = linux.ReadSome(source, 1_048_576) else error {
+        return .Err(gofiles.PathFailure("read", path, error))
+    }
+    linux.WriteAll(target, part) else error {
+        return .Err(gofiles.PathFailure("write", path, error))
+    }
+    const count = i64.From(LengthOf(part)) else 0
+    .Ok(count)
+}
+
+// Where a body starts in the file, and how big the file will be.
+struct beginning {
+    have i64
+    total i64
+}
+
+// Checks that an answer goes on from the bytes already there, or starts
+// the file over.
+fn begin(
+    url String,
+    staged String,
+    file openFile,
+    head answerHead,
+    have i64
+) Result<beginning, brokenAttempt> {
+    if head.status == 206 && have > 0 {
+        return resumed(url, staged, file, head, have)
+    }
+    const refused = f"fetch ${url}: status ${head.status}"
+    if head.status == 416 return .Err(startOver(file, refused))
+    if head.status != 200 {
+        return .Err(broken(refused, retryable(head.status)))
+    }
+    file.empty() else reason {
+        return .Err(broken(reason, false))
+    }
+    .Ok(beginning { have = 0 total = head.length })
+}
+
+fn startOver(file openFile, words String) brokenAttempt {
+    file.empty() else reason {
+        return broken(reason, false)
+    }
+    broken(words, true)
+}
+
+fn resumed(
+    url String,
+    staged String,
+    file openFile,
+    head answerHead,
+    have i64
+) Result<beginning, brokenAttempt> {
+    const range = head.header("Content-Range")
+    const quoted = texts.Quoted(range)
+    const unusable = f"fetch ${url}: unusable resume range ${quoted}"
+    const sent = rangeSent(range) else {
+        return .Err(startOver(file, unusable))
+    }
+    if sent.start != have return .Err(startOver(file, unusable))
+    const recorded = validatorHeld(staged, url)
+    if recorded != "" && recorded != head.validator() {
+        return .Err(startOver(
+                file,
+                f"fetch ${url}: changed on the server since the partial " +
+                "download"
+            ))
+    }
+    .Ok(beginning { have total = sent.size })
+}
+
+fn checkSpace(
+    free i64,
+    destination String,
+    size i64
+) Result<void, brokenAttempt> {
+    ensureSpaceWith(free, destination, size) else reason {
+        const why = FetchFailure {
+            Text = reason
+            Kind = .NoSpace
+            Status = 0
+        }
+        return .Err(brokenAttempt { failure = why again = false })
+    }
+    .Ok
+}
+
+// Makes a fetcher as the update daemon uses it.
+fn NewFetcher(machine Machine) Fetcher {
+    Fetcher {
+        Client = NewWebClient()
+        Attempts = 6
+        FirstPause = 1000
+        LongestPause = 30_000
+        FreeBytes = machine.FreeBytes
+        ProgressFile = ""
+        Expected = 0
+        shown = -1
+    }
+}

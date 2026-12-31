@@ -1,0 +1,109 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.text
+
+fn loopConfigSize() u64 {
+    304
+}
+
+fn loopInfoSize() u64 {
+    232
+}
+
+// Builds the request that binds a loop device to a backing descriptor,
+// read-only, remembering the file name.
+fn loopConfig(descriptor i32, file String) Result<own bytes.Bytes, String> {
+    const backing = u64.From(descriptor) else {
+        return .Err("invalid descriptor")
+    }
+    var builder = builderOf(loopConfigSize())
+    putLittle(&builder, backing, 4)
+    putLittle(&builder, 0, 4)
+    putLittle(&builder, 0, 52)
+    putLittle(&builder, 1, 4)
+    var name = text.Copy(file)
+    if text.ByteLen(name) > 63 {
+        name = Slice(name, 0, 63)
+    }
+    putText(&builder, name, 64)
+    putLittle(&builder, 0, loopConfigSize() - 128)
+    .Ok(finished(&builder))
+}
+
+// Attaches a file to a free loop device, read-only, and returns the device.
+fn AttachLoop(file String) Result<String, String> {
+    const control = linux.Open("/dev/loop-control", .ReadWrite) else error {
+        return .Err("loop-control: " + linux.Describe(error))
+    }
+    const backing = linux.Open(file, .Read) else error {
+        return .Err(file + ": " + linux.Describe(error))
+    }
+    var attempt = 0
+    while attempt < 8 {
+        attempt += 1
+        const free = control.ControlValue(19586, 0) else error {
+            return .Err("no free loop device: " + linux.Describe(error))
+        }
+        const device = "/dev/loop" + format.I64(free)
+        const loop = linux.Open(device, .Read) else error {
+            return .Err(device + ": " + linux.Describe(error))
+        }
+        const request = loopConfig(backing.Descriptor(), file) else reason {
+            return .Err(reason)
+        }
+        const configured = loop.Control(19466, request, loopConfigSize())
+        match configured {
+            Ok(reply): {
+                return .Ok(device)
+            }
+            Err(error): {
+                const busy = match error {
+                    Busy: true
+                    _: false
+                }
+                if !busy {
+                    return .Err(
+                        file + " -> " + device + ": " + linux.Describe(error)
+                    )
+                }
+            }
+        }
+    }
+    .Err(file + ": loop devices kept being taken")
+}
+
+// Detaches a loop device from its file.
+fn DetachLoop(device String) Result<void, String> {
+    const loop = linux.Open(device, .Read) else error {
+        return .Err(linux.Describe(error))
+    }
+    const cleared = loop.ControlValue(19457, 0) else error {
+        return .Err(linux.Describe(error))
+    }
+    discard cleared
+    .Ok
+}
+
+// Makes a loop device detach itself when its last user closes it.
+fn AutoclearLoop(device String) Result<void, String> {
+    const loop = linux.Open(device, .Read) else error {
+        return .Err(linux.Describe(error))
+    }
+    const status = loop.Control(19461, noPayload(), loopInfoSize()) else error {
+        return .Err(linux.Describe(error))
+    }
+    var builder = builderOf(loopInfoSize())
+    // The builder was made large enough.
+    discard builder.Write(status)
+    // The builder was made large enough.
+    discard builder.SetByte(52, at(status, 52) | 4)
+    const changed = finished(&builder)
+    const applied = loop.Control(19460, changed, loopInfoSize()) else error {
+        return .Err(linux.Describe(error))
+    }
+    discard applied
+    .Ok
+}

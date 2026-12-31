@@ -1,0 +1,129 @@
+package atomcore
+
+import std.text
+import sysfiles
+import texts
+
+// Begins the place where the early boot mounts a checked firmware bundle;
+// the name of the bundle ends it.
+const FirmwareMountPrefix = "/var/.fw-"
+
+// Names the firmware bundles on the disk. No directory means none.
+fn FirmwareBundles(directory String) Result<texts.List, String> {
+    if !exists(directory)? return .Ok(texts.NewList())
+    const names = sysfiles.Directories(directory)
+    .Ok(names.Sorted())
+}
+
+// Lists the places where an erofs is mounted, out of a table such as
+// /proc/mounts.
+fn MountedErofs(mounts String) Result<texts.List, String> {
+    var out = texts.NewList()
+    const lines = texts.Lines(ReadText(mounts)?)
+    for index in 0..lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        if fields.Len() >= 3 && fields.At(2) == "erofs" {
+            out.Append(text.Copy(fields.At(1)))
+        }
+    }
+    .Ok(out)
+}
+
+// Settles the trial of a firmware bundle. Hardware that did not come up
+// gets the old firmware back, on the disk and in the record; hardware that
+// did counts one good start, and enough of them drop the old firmware.
+fn FirmwareBootConfirm(
+    wal String,
+    dirs StageDirs,
+    bundle String,
+    works bool,
+    now i64
+) Result<String, String> {
+    const loaded = LoadDeployment(wal)?
+    var record = loaded
+    const name = "firmware bundle " + texts.Quoted(bundle)
+    if !record.HasPendingFirmware(bundle) {
+        return .Ok(name + ": no candidate in flight")
+    }
+    const directory = JoinPath(dirs.Firmware, bundle)
+    if !works {
+        record.RollbackFirmware(bundle)
+        SaveDeployment(record, wal)?
+        RollbackFirmwareSlot(directory) else reason {
+            return .Err(
+                name + " WAL rolled back but slot restore failed: " + reason
+            )
+        }
+        return .Ok(
+            name + " failed device-probe, rolled back to previous firmware"
+        )
+    }
+    const promoted = record.RecordFirmwareProbe(bundle, now)
+    SaveDeployment(record, wal)?
+    if !promoted {
+        return .Ok(
+            name + " good probe recorded (not yet at stable threshold)"
+        )
+    }
+    FinalizeFirmwareSlot(directory)
+    .Ok(name + " promoted to last known good")
+}
+
+// Settles every bundle on trial with one answer, for a check that cannot
+// tell the bundles apart. The first failure ends it.
+fn FirmwareBootConfirmAll(
+    wal String,
+    dirs StageDirs,
+    works bool,
+    now i64
+) Result<String, String> {
+    const record = LoadDeployment(wal)?
+    const pending = record.PendingFirmwareBundles().Sorted()
+    if pending.Len() == 0 return .Ok("no firmware candidate in flight")
+    var said = texts.NewList()
+    for index in 0..pending.Len() {
+        const name = pending.At(index)
+        said.Append(FirmwareBootConfirm(wal, dirs, name, works, now)?)
+    }
+    .Ok(texts.Join(said, "; "))
+}
+
+// What came of settling every bundle: the lines to show, and what failed.
+struct ProbeReport {
+    // Holds a line for every bundle that was settled.
+    Text String
+    // Says what failed; empty when nothing did.
+    Failure String
+}
+
+// Settles the trial of every bundle from what is mounted: a bundle mounted
+// at its place works, any other goes back. A failure does not stop the
+// others.
+fn FirmwareProbeConfirm(
+    wal String,
+    dirs StageDirs,
+    mounts String,
+    prefix String,
+    now i64
+) Result<ProbeReport, String> {
+    const bundles = FirmwareBundles(dirs.Firmware)?
+    if bundles.Len() == 0 {
+        return .Ok(ProbeReport { Text = "no firmware bundles" Failure = "" })
+    }
+    const mounted = MountedErofs(mounts)?
+    var lines = texts.NewList()
+    var failures = texts.NewList()
+    for index in 0..bundles.Len() {
+        const name = bundles.At(index)
+        const works = mounted.Contains(texts.CleanPath(prefix + name))
+        match FirmwareBootConfirm(wal, dirs, name, works, now) {
+            Ok(line): lines.Append($line)
+            Err(reason): failures.Append(name + ": " + reason)
+        }
+    }
+    const failed = texts.Join(failures, "; ")
+    .Ok(ProbeReport {
+        Text = texts.Join(lines, "\n")
+        Failure = "" if failed == "" else "firmware probe: " + failed
+    })
+}

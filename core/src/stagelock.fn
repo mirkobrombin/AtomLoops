@@ -1,0 +1,44 @@
+package atomcore
+
+import gofiles
+import linux
+
+// Says that somebody else installs an update.
+const StageBusy = "another update is already being staged"
+
+// The right to change the slots of this computer. Only one program has it
+// at a time; it ends with the value.
+struct StageLock {
+    descriptor i32
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+    }
+
+    // Tells that the lock is still open.
+    fn Held(self) bool {
+        self.descriptor >= 0
+    }
+}
+
+// Takes the right to change the slots, or fails at once with `StageBusy`.
+fn TakeStageLock(path String) Result<own StageLock, String> {
+    if path == "" return .Err("update staging lock path is empty")
+    gofiles.MakeAll(ParentOf(path), 493) else reason {
+        return .Err("create update lock directory: " + reason)
+    }
+    const flags = linux.CreateFlag() | linux.ReadWriteFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else error {
+        return .Err(
+            "open update staging lock: " +
+            gofiles.PathFailure("open", path, error)
+        )
+    }
+    const lock = own StageLock { descriptor }
+    const taken = linux.TryLockDescriptor(descriptor) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err("lock update staging: " + words)
+    }
+    if !taken return .Err(StageBusy)
+    .Ok(lock)
+}

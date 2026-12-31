@@ -1,0 +1,346 @@
+package bootkit
+
+import linux
+import std.fs
+import std.text
+import texts
+
+fn nonEmpty(path String) bool {
+    const size = fs.Size(path) else {
+        return false
+    }
+    size > 0
+}
+
+fn sameFileContent(left String, right String) bool {
+    const first = fs.Size(left) else {
+        return false
+    }
+    const second = fs.Size(right) else {
+        return false
+    }
+    if first != second return false
+    const one = FileSHA256(left) else {
+        return false
+    }
+    const other = FileSHA256(right) else {
+        return false
+    }
+    one == other
+}
+
+fn syncDirectory(directory String) Result<void, String> {
+    linux.SyncPath(directory) else {
+        return .Err("sync " + directory + ": input/output error")
+    }
+    linux.Sync()
+    .Ok
+}
+
+// Copies a file over another so that a power cut leaves the old or the new
+// one whole.
+fn copyFileSync(source String, destination String) Result<void, String> {
+    const staged = destination + ".tmp"
+    fs.CopyFile(source, staged) else {
+        return .Err("copy " + source + ": input/output error")
+    }
+    linux.SyncPath(staged) else {
+        return .Err("sync " + staged + ": input/output error")
+    }
+    fs.Replace(staged, destination) else {
+        return .Err("rename " + staged + ": input/output error")
+    }
+    syncDirectory(parentOf(destination))
+}
+
+// Gives a file a second name in place of another file, without copying.
+fn linkFileSync(source String, destination String) Result<void, String> {
+    const staged = destination + ".link"
+    removeQuietly(staged)
+    linux.HardLink(source, staged) else {
+        return .Err("link " + source + " " + staged + ": input/output error")
+    }
+    fs.Replace(staged, destination) else {
+        return .Err("rename " + staged + ": input/output error")
+    }
+    syncDirectory(parentOf(destination))
+}
+
+fn removeSync(path String) Result<void, String> {
+    if !PathExists(path) return .Ok
+    fs.RemoveFile(path) else {
+        return .Err("remove " + path + ": input/output error")
+    }
+    .Ok
+}
+
+fn promoteStep(
+    copy bool,
+    source String,
+    destination String
+) Result<void, String> {
+    if copy return copyFileSync(source, destination)
+    linkFileSync(source, destination)
+}
+
+// The board families a release may carry a kernel image for.
+fn knownFamilies() texts.List {
+    var out = texts.NewList()
+    out.Append("l4t")
+    out
+}
+
+fn familySuffix(name String, signature bool) String {
+    if signature return "." + name + ".efi.sig"
+    "." + name + ".efi"
+}
+
+fn familiesPending() String {
+    "kernelcache-families-pending"
+}
+
+fn markFamilies(esp String) Result<void, String> {
+    const marker = esp + "/" + familiesPending()
+    if !WritesText(marker, "pending\n") {
+        return .Err("write " + marker + ": input/output error")
+    }
+    syncDirectory(esp)
+}
+
+fn promoteFamilyFile(
+    esp String,
+    suffix String,
+    staged bool
+) Result<void, String> {
+    const next = esp + "/kernelcache-next" + suffix
+    const active = esp + "/kernelcache-active" + suffix
+    const previous = esp + "/kernelcache-prev" + suffix
+    if staged && sameFileContent(active, next) return .Ok
+    if nonEmpty(active) {
+        promoteStep(true, active, previous) else reason {
+            return .Err(reason)
+        }
+    } else {
+        removeSync(previous) else reason {
+            return .Err(reason)
+        }
+    }
+    if staged return promoteStep(true, next, active)
+    removeSync(active)
+}
+
+// Moves the kernel images built for board families along with the generic
+// one. A marker on the ESP remembers which families are done, so a
+// promotion cut short resumes where it stopped.
+fn linesOf(names texts.List) String {
+    var out = ""
+    var index = 0
+    while index < names.Len() {
+        out += names.At(index) + "\n"
+        index += 1
+    }
+    out
+}
+
+fn promoteFamily(esp String, name String) Result<void, String> {
+    const image = familySuffix(name, false)
+    const signature = familySuffix(name, true)
+    const staged = nonEmpty(esp + "/kernelcache-next" + image)
+    if staged != nonEmpty(esp + "/kernelcache-next" + signature) {
+        return .Err("promote: kernelcache for " + name + " partially staged")
+    }
+    promoteFamilyFile(esp, image, staged)?
+    promoteFamilyFile(esp, signature, staged)
+}
+
+fn promoteFamilies(esp String) Result<void, String> {
+    const marker = esp + "/" + familiesPending()
+    var done = recordedFamilies(marker)
+    const families = knownFamilies()
+    var index = 0
+    while index < families.Len() {
+        const name = families.At(index)
+        index += 1
+        if done.Contains(name) continue
+        promoteFamily(esp, name) else reason {
+            return .Err(reason)
+        }
+        done.Append(text.Copy(name))
+        const list = linesOf(done)
+        if !WritesText(marker, list) {
+            return .Err("write " + marker + ": input/output error")
+        }
+    }
+    removeSync(marker) else reason {
+        return .Err(reason)
+    }
+    syncDirectory(esp)
+}
+
+// One pair of files that changes slot together.
+struct slotGroup {
+    directory String
+    prefix String
+    first String
+    second String
+
+    fn path(self, slot String, suffix String) String {
+        self.directory + "/" + self.prefix + "-" + slot + suffix
+    }
+}
+
+fn preflightSuffix(group slotGroup, suffix String) Result<void, String> {
+    const next = group.path("next", suffix)
+    if !nonEmpty(next) {
+        return .Err(
+            "promote: " + group.prefix + " partially staged, missing " +
+            baseName(next)
+        )
+    }
+    if !nonEmpty(group.path("active", suffix)) &&
+        nonEmpty(group.path("prev", suffix)) {
+        return .Err("promote: " + group.prefix + suffix + " has no active slot")
+    }
+    .Ok
+}
+
+fn preflight(group slotGroup) Result<void, String> {
+    if group.directory == "" return .Ok
+    const staged = nonEmpty(group.path("next", group.first)) ||
+        nonEmpty(group.path("next", group.second))
+    if !staged return .Err("promote: " + group.prefix + " candidate is missing")
+    preflightSuffix(group, group.first) else reason {
+        return .Err(reason)
+    }
+    preflightSuffix(group, group.second)
+}
+
+fn moves(group slotGroup, suffix String) bool {
+    const next = group.path("next", suffix)
+    const active = group.path("active", suffix)
+    if !nonEmpty(next) return false
+    if group.prefix == "kernelcache" return !sameFileContent(active, next)
+    !linux.SameFile(active, next)
+}
+
+fn moveSlot(
+    group slotGroup,
+    suffix String,
+    source String,
+    target String
+) Result<void, String> {
+    const from = group.path(source, suffix)
+    if source == "active" && !nonEmpty(from) return .Ok
+    const stepped = promoteStep(
+        group.prefix == "kernelcache",
+        from,
+        group.path(target, suffix)
+    )
+    stepped else reason {
+        return .Err(
+            "promote: " + group.prefix + suffix + " " + source + "->" + target +
+            ": " + reason
+        )
+    }
+    .Ok
+}
+
+// Promotes one group and reports whether anything moved.
+fn promoteGroup(group slotGroup) Result<bool, String> {
+    if group.directory == "" return .Ok(false)
+    const first = moves(group, group.first)
+    const second = moves(group, group.second)
+    if !first && !second return .Ok(false)
+    if group.prefix == "kernelcache" {
+        markFamilies(group.directory) else reason {
+            return .Err(reason)
+        }
+    }
+    moveSlots(group, first, second, "active", "prev")?
+    moveSlots(group, first, second, "next", "active")?
+    .Ok(true)
+}
+
+// Moves the files of a group that take part in the promotion.
+fn moveSlots(
+    group slotGroup,
+    first bool,
+    second bool,
+    from String,
+    to String
+) Result<void, String> {
+    if first {
+        moveSlot(group, group.first, from, to)?
+    }
+    if second {
+        moveSlot(group, group.second, from, to)?
+    }
+    .Ok
+}
+
+// Makes the staged release the active one and keeps the old one as
+// previous, while the loader still points at what it started.
+fn PromoteSlots(dirs StageDirs) Result<void, String> {
+    const root = slotGroup {
+        directory = text.Copy(dirs.Rootfs)
+        prefix = "rootfs"
+        first = ".erofs"
+        second = ".hash"
+    }
+    const kernel = slotGroup {
+        directory = text.Copy(dirs.ESP)
+        prefix = "kernelcache"
+        first = ".efi"
+        second = ".efi.sig"
+    }
+    preflight(root) else reason {
+        return .Err(reason)
+    }
+    preflight(kernel) else reason {
+        return .Err(reason)
+    }
+    const rooted = promoteGroup(root) else reason {
+        return .Err(reason)
+    }
+    discard rooted
+    const moved = promoteGroup(kernel) else reason {
+        return .Err(reason)
+    }
+    if dirs.ESP == "" return .Ok
+    if moved || nonEmpty(dirs.ESP + "/" + familiesPending()) {
+        return promoteFamilies(dirs.ESP)
+    }
+    .Ok
+}
+
+// Removes the staged files once their promotion is committed.
+fn CleanupNextSlots(dirs StageDirs) void {
+    if dirs.ESP != "" {
+        removeQuietly(dirs.ESP + "/kernelcache-next.efi")
+        removeQuietly(dirs.ESP + "/kernelcache-next.efi.sig")
+        const families = knownFamilies()
+        var index = 0
+        while index < families.Len() {
+            const name = families.At(index)
+            removeQuietly(
+                dirs.ESP + "/kernelcache-next" + familySuffix(name, false)
+            )
+            removeQuietly(
+                dirs.ESP + "/kernelcache-next" + familySuffix(name, true)
+            )
+            index += 1
+        }
+    }
+    if dirs.Rootfs != "" {
+        removeQuietly(dirs.Rootfs + "/rootfs-next.erofs")
+        removeQuietly(dirs.Rootfs + "/rootfs-next.hash")
+    }
+}
+
+fn recordedFamilies(marker String) texts.List {
+    const recorded = readText(marker, 65536)
+    match recorded {
+        None: texts.NewList()
+        Some(content): texts.Fields(content)
+    }
+}

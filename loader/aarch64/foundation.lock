@@ -1,0 +1,6 @@
+format foundation.lock/v1
+root bootloader 4.0.0
+target freestanding
+native c bootloader - sha256:440173ba08b4607b12a0e222430ae54a0732738e8ffab2b97cb273c0b37fa7c3
+package loader 4.0.0 sha256:29899be4458a22079c2af787860be221e355bf935026c554496003a66a123bd7 path ..
+edge bootloader loader

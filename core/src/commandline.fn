@@ -1,0 +1,310 @@
+package atomcore
+
+import flags
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Writes a line on the standard output.
+fn Say(line String) void {
+    linux.WriteAll(1, bytes.FromText(line + "\n")) else {
+        // Whoever read it is gone.
+        return
+    }
+}
+
+// Copies the arguments a program was started with.
+fn ArgumentsOf(arguments [String]) texts.List {
+    var out = texts.NewList()
+    for value in arguments {
+        out.Append(text.Copy(value))
+    }
+    out
+}
+
+// Returns the arguments after the first ones.
+fn ArgumentsAfter(arguments texts.List, count i32) texts.List {
+    var out = texts.NewList()
+    for index in count..arguments.Len() {
+        out.Append(text.Copy(arguments.At(index)))
+    }
+    out
+}
+
+// Puts the arguments a system gives by default before the ones of whoever
+// called.
+fn WithDefaults(given texts.List, asked texts.List) texts.List {
+    var out = given.Copy()
+    for index in 0..asked.Len() {
+        out.Append(text.Copy(asked.At(index)))
+    }
+    out
+}
+
+struct commandList {
+    name String
+    values texts.List
+}
+
+struct commandUnit {
+    name String
+    unit String
+}
+
+// The flags of one command of a program, read the way the programs of the
+// system always read them: `-name value`, `--name value` or `--name=value`.
+struct CommandLine {
+    // Holds the flags with one value.
+    Flags flags.Set
+    helpStatus i32
+    lists array.Array<commandList>
+    units array.Array<commandUnit>
+    given texts.List
+
+    // Adds a flag that holds a text.
+    fn Text(&self, name String, value String, usage String) void {
+        self.Flags.String(name, value, usage)
+    }
+
+    // Adds a flag that is on or off.
+    fn Switch(&self, name String, usage String) void {
+        self.Flags.Bool(name, false, usage)
+    }
+
+    // Adds a flag that holds a length of time, such as `30s`.
+    fn Duration(&self, name String, usage String) void {
+        self.Flags.String(name, "", usage)
+        self.units.Push(commandUnit {
+            name = text.Copy(name)
+            unit = "duration"
+        })
+    }
+
+    // Adds a flag that may be given again and again, one value each time.
+    fn List(&self, name String, usage String) void {
+        self.Flags.String(name, "", usage)
+        self.units.Push(commandUnit {
+            name = text.Copy(name)
+            unit = "value"
+        })
+        self.lists.Push(commandList {
+            name = text.Copy(name)
+            values = texts.NewList()
+        })
+    }
+
+    // Returns the values of a repeated flag.
+    fn Listed(self, name String) texts.List {
+        for list in self.lists {
+            if list.name == name return list.values.Copy()
+        }
+        texts.NewList()
+    }
+
+    // Returns the milliseconds a flag of time holds, or 0.
+    fn Milliseconds(self, name String) i64 {
+        const length = ParseDuration(self.Flags.Text(name)) else 0
+        length
+    }
+
+    // Tells whether a flag was among the arguments.
+    fn Given(self, name String) bool {
+        self.given.Contains(name)
+    }
+
+    fn usage(self) String {
+        var out = self.Flags.Usage()
+        for one in self.units {
+            out = text.Replace(
+                out,
+                f"-${one.name} string",
+                f"-${one.name} ${one.unit}"
+            )
+        }
+        out
+    }
+
+    // Takes the repeated flags out and notes the names of the others.
+    fn separate(&self, arguments texts.List) texts.List {
+        var out = texts.NewList()
+        var index = 0
+        while index < arguments.Len() {
+            const word = text.Copy(arguments.At(index))
+            index += 1
+            if word == "--" || !text.StartsWith(word, "-") {
+                out.Append($word)
+                continue
+            }
+            const halves = texts.Cut(withoutDashes(word), "=")
+            const place = self.listNamed(halves.Before) else {
+                self.given.Append(text.Copy(halves.Before))
+                out.Append($word)
+                continue
+            }
+            if halves.Found {
+                self.lists[place].values.Append(text.Copy(halves.After))
+                continue
+            }
+            if index == arguments.Len() {
+                // The flags tell that the value is missing.
+                out.Append($word)
+                continue
+            }
+            self.lists[place].values.Append(text.Copy(arguments.At(index)))
+            index += 1
+        }
+        out
+    }
+
+    fn listNamed(self, name String) Option<usize> {
+        for index in 0..self.lists.Len() {
+            if self.lists[index].name == name return .Some(index)
+        }
+        .None
+    }
+
+    fn wrongUnit(self) String {
+        for one in self.units {
+            if one.unit != "duration" continue
+            const value = self.Flags.Text(one.name)
+            if value == "" || ParseDuration(value).IsSome() continue
+            return f"invalid value ${texts.Quoted(value)} for flag " +
+                f"-${one.name}: parse error"
+        }
+        ""
+    }
+
+    // Reads the arguments. Returns the status to end with when they ask for
+    // help or are wrong; the error output then says why.
+    fn Read(&self, arguments texts.List) Option<i32> {
+        const words = self.separate(arguments)
+        const outcome = self.Flags.Parse(words)
+        if outcome.Help {
+            Note(texts.TrimSpace(self.usage()))
+            return .Some(self.helpStatus)
+        }
+        const wrong = eitherOf(outcome.Failure, self.wrongUnit())
+        if wrong == "" return .None
+        Note(wrong + "\n" + texts.TrimSpace(self.usage()))
+        .Some(2)
+    }
+}
+
+fn withoutDashes(word String) String {
+    if text.StartsWith(word, "--") {
+        return texts.Slice(word, 2, text.ByteLen(word))
+    }
+    texts.Slice(word, 1, text.ByteLen(word))
+}
+
+// Starts the flags of a command, with the status the program ends with
+// after it showed them.
+fn NewCommandLine(name String, helpStatus i32) CommandLine {
+    CommandLine {
+        Flags = flags.NewSet(name)
+        helpStatus
+        lists = array.New<commandList>()
+        units = array.New<commandUnit>()
+        given = texts.NewList()
+    }
+}
+
+fn unitLength(unit String) i64 {
+    match unit {
+        "ns": 1
+        "us": 1_000
+        "ms": 1_000_000
+        "s": 1_000_000_000
+        "m": 60_000_000_000
+        "h": 3_600_000_000_000
+        _: 0
+    }
+}
+
+fn digitsFrom(value String, start u64) u64 {
+    var end = start
+    while end < text.ByteLen(value) {
+        const byte = texts.ByteAt(value, end)
+        if byte < 48 || byte > 57 break
+        end += 1
+    }
+    end
+}
+
+fn unitEnd(value String, start u64) u64 {
+    var end = start
+    while end < text.ByteLen(value) {
+        const byte = texts.ByteAt(value, end)
+        if byte == 46 || (byte >= 48 && byte <= 57) break
+        end += 1
+    }
+    end
+}
+
+// Reads a length of time such as `1m30s` or `1.5h`, in milliseconds.
+fn ParseDuration(value String) Option<i64> {
+    if value == "0" return .Some(0)
+    const size = text.ByteLen(value)
+    if size == 0 return .None
+    var at u64 = 0
+    var total i64 = 0
+    while at < size {
+        const whole = digitsFrom(value, at)
+        var end = whole
+        var fraction = ""
+        if end < size && texts.ByteAt(value, end) == 46 {
+            const last = digitsFrom(value, end + 1)
+            fraction = texts.Slice(value, end + 1, last)
+            end = last
+        }
+        const number = texts.Slice(value, at, whole)
+        if number == "" && fraction == "" return .None
+        const stop = unitEnd(value, end)
+        const unit = unitLength(texts.Slice(value, end, stop))
+        if unit == 0 return .None
+        const count = partNumber(eitherOf(number, "0")) else {
+            return .None
+        }
+        total += count * unit + partOfUnit(fraction, unit)
+        at = stop
+    }
+    .Some(total / 1_000_000)
+}
+
+fn partOfUnit(fraction String, unit i64) i64 {
+    var left = unit
+    var out i64 = 0
+    for index in 0..text.ByteLen(fraction) {
+        left /= 10
+        const digit = i64.From(texts.ByteAt(fraction, index) - 48) else 0
+        out += digit * left
+    }
+    out
+}
+
+fn argumentWords(words texts.List) String {
+    var out = ""
+    for index in 0..words.Len() {
+        out += words.At(index) + "\0"
+    }
+    out
+}
+
+// Runs a program with the output of this one. Returns why it failed, or
+// nothing.
+fn RunShown(words texts.List) String {
+    const tool = linux.NewTool(words.At(0), argumentWords(words))
+    const end = linux.RunTool(tool) else error {
+        return f"exec: ${texts.Quoted(words.At(0))}: " +
+            linux.ErrorText(linux.ErrorNumber(error))
+    }
+    if end.Output != "" {
+        linux.WriteAll(1, bytes.FromText(end.Output)) else {
+            return end.Text()
+        }
+    }
+    if end.Succeeded() return ""
+    end.Text()
+}

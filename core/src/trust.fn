@@ -1,0 +1,246 @@
+package atomcore
+
+import crypto
+import gojson
+import std.bytes
+import std.format
+import std.text
+
+// Names an operational signing key that the root key vouches for.
+struct SigningCert {
+    // Counts the certificates issued; a revocation refers to it.
+    Version i64
+    // Holds the 32-byte Ed25519 key as base64.
+    SigningPubkey String
+    // Tells when the certificate was issued, in RFC 3339.
+    IssuedAt String
+    // Tells when it stops being valid, in RFC 3339; empty means never.
+    NotAfter String
+
+    // Writes the certificate as the bytes that get signed.
+    fn Encode(self) Result<String, String> {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        WriteNumber(&writer, "version", self.Version)
+        WriteWord(&writer, "signing_pubkey", self.SigningPubkey)
+        WriteWord(&writer, "issued_at", self.IssuedAt)
+        WriteWord(&writer, "not_after", self.NotAfter)
+        writer.Close()
+        writer.Compact()
+    }
+}
+
+// The signing key a valid certificate carries.
+struct SigningKey {
+    // Holds the 32-byte Ed25519 public key.
+    Public own bytes.Bytes
+    // Holds the version of the certificate it came with.
+    Version i64
+}
+
+// Returns the length of some bytes.
+fn LengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Checks a detached Ed25519 signature, the one primitive the chain uses.
+fn Verify(data bytes.Bytes, signature bytes.Bytes, key bytes.Bytes) bool {
+    if LengthOf(key) != 32 || LengthOf(signature) != 64 return false
+    crypto.VerifyEd25519(key, data, signature)
+}
+
+fn parseCert(data bytes.Bytes) Result<SigningCert, String> {
+    const opened = gojson.NewDecoder(data) else reason {
+        return .Err(reason)
+    }
+    var decoder = opened
+    var cert = SigningCert {
+        Version = 0
+        SigningPubkey = ""
+        IssuedAt = ""
+        NotAfter = ""
+    }
+    const fields = FieldsOf("SigningCert", "")
+    match decoder.Object(decoder.Root(), gojson.Top("trust.SigningCert")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                fields.Number(&decoder, member, "version", &cert.Version)
+                fields.Word(
+                    &decoder,
+                    member,
+                    "signing_pubkey",
+                    &cert.SigningPubkey
+                )
+                fields.Word(&decoder, member, "issued_at", &cert.IssuedAt)
+                fields.Word(&decoder, member, "not_after", &cert.NotAfter)
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason)
+    }
+    .Ok(cert)
+}
+
+// Reads an RFC 3339 moment as seconds since 1970, dropping the fraction.
+fn ParseMoment(value String) Result<i64, String> {
+    const moment = gojson.ParseTime(bytes.FromText(value)) else reason {
+        return .Err(reason)
+    }
+    .Ok(moment.Seconds)
+}
+
+// Checks the root signature and the expiry of a certificate, at a moment
+// given in seconds since 1970, and returns the signing key it carries.
+fn VerifyCert(
+    data bytes.Bytes,
+    signature bytes.Bytes,
+    root bytes.Bytes,
+    now i64
+) Result<own SigningKey, String> {
+    if !Verify(data, signature, root) {
+        return .Err("trust: signing cert not signed by the root key")
+    }
+    const cert = parseCert(data) else reason {
+        return .Err("trust: bad cert json: " + reason)
+    }
+    const key = gojson.DecodeBase64(cert.SigningPubkey) else {
+        return .Err("trust: cert has a bad signing_pubkey")
+    }
+    if LengthOf(key) != 32 {
+        return .Err("trust: cert has a bad signing_pubkey")
+    }
+    if cert.NotAfter != "" {
+        const expiry = ParseMoment(cert.NotAfter) else reason {
+            return .Err("trust: cert has a bad not_after: " + reason)
+        }
+        if now > expiry {
+            return .Err(
+                "trust: signing cert v" + format.I64(cert.Version) +
+                " expired at " + cert.NotAfter
+            )
+        }
+    }
+    .Ok(own SigningKey { Public = key Version = cert.Version })
+}
+
+// What a revocation list says about one certificate version.
+struct revocationFinding {
+    minimum i64
+    listed bool
+}
+
+fn findRevoked(
+    &decoder gojson.Decoder,
+    value gojson.Value,
+    version i64
+) bool {
+    var listed = false
+    const owner = FieldsOf("Revocation", "")
+    match decoder.List(value, owner.target("revoked", "[]int")) {
+        Some(found): {
+            var items = found
+            const element = owner.target("revoked", "int")
+            while items.Next(decoder) {
+                var number i64 = 0
+                match decoder.Int(items.Value, element, 64) {
+                    Some(read): {
+                        number = read
+                    }
+                    None: {}
+                }
+                if number == version {
+                    listed = true
+                }
+            }
+        }
+        None: {}
+    }
+    listed
+}
+
+fn readRevocation(
+    data bytes.Bytes,
+    version i64
+) Result<revocationFinding, String> {
+    const opened = gojson.NewDecoder(data) else reason {
+        return .Err(reason)
+    }
+    var decoder = opened
+    var out = revocationFinding { minimum = 0 listed = false }
+    var updated = ""
+    const fields = FieldsOf("Revocation", "")
+    match decoder.Object(decoder.Root(), gojson.Top("trust.Revocation")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                fields.Number(
+                    &decoder,
+                    member,
+                    "min_cert_version",
+                    &out.minimum
+                )
+                fields.Word(&decoder, member, "updated_at", &updated)
+                if gojson.Named(member.Key, "revoked") {
+                    out.listed = findRevoked(&decoder, member.Value, version)
+                }
+            }
+        }
+        None: {}
+    }
+    decoder.Finish() else reason {
+        return .Err(reason)
+    }
+    .Ok(out)
+}
+
+// Refuses a certificate version that the root-signed list revokes or that
+// is below its minimum. It runs first in each cycle, so that a stolen
+// signing key is shut out without a system update.
+fn CheckRevocation(
+    data bytes.Bytes,
+    signature bytes.Bytes,
+    root bytes.Bytes,
+    version i64
+) Result<void, String> {
+    if !Verify(data, signature, root) {
+        return .Err("trust: revocation list not signed by the root key")
+    }
+    const finding = readRevocation(data, version) else reason {
+        return .Err("trust: bad revocation json: " + reason)
+    }
+    const name = "trust: signing cert v" + format.I64(version)
+    if version < finding.minimum {
+        return .Err(
+            name + " is below the minimum v" + format.I64(finding.minimum) +
+            " (revoked)"
+        )
+    }
+    if finding.listed return .Err(name + " is explicitly revoked")
+    .Ok
+}
+
+// Writes a revocation list as the bytes that get signed.
+fn EncodeRevocation(
+    minimum i64,
+    revoked [i64],
+    updated String
+) Result<String, String> {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    WriteNumber(&writer, "min_cert_version", minimum)
+    writer.Key("revoked")
+    writer.OpenList()
+    for version in revoked {
+        writer.Int(version)
+    }
+    writer.CloseList()
+    WriteWord(&writer, "updated_at", updated)
+    writer.Close()
+    writer.Compact()
+}

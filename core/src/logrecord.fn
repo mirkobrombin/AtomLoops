@@ -1,0 +1,285 @@
+package atomcore
+
+import linux
+import std.array
+import std.bytes
+import std.text
+
+// Limits the numbers a record carries.
+const MaxLogValues usize = 3
+
+// Tells where the collector of the log listens.
+const LogSocket = "/run/sealedlog/socket"
+
+const shortRecord = "sealedlog: truncated record"
+
+// One event of the log.
+struct LogRecord {
+    // Holds the number of the component that wrote it.
+    Component u64
+    // Holds the code of the event.
+    Code u64
+    // Counts the milliseconds since the record before it in the block.
+    Delta u64
+    // Tells how many of the numbers count.
+    Count usize
+    // Holds the numbers that say more.
+    Values [3]u64
+    // Holds the bytes of a blob record, such as the end of what a kernel
+    // printed before it stopped.
+    Blob own bytes.Bytes
+
+    // Returns a copy.
+    fn Clone(self) LogRecord {
+        LogRecord {
+            Component = self.Component
+            Code = self.Code
+            Delta = self.Delta
+            Count = self.Count
+            Values = self.Values
+            Blob = CopyOf(self.Blob)
+        }
+    }
+}
+
+// Makes a record without numbers.
+fn NewLogRecord(component u64, code u64) LogRecord {
+    LogRecord {
+        Component = component
+        Code = code
+        Delta = 0
+        Count = 0
+        Values = [0, 0, 0]
+        Blob = bytes.FromText("")
+    }
+}
+
+// Makes a record with one number.
+fn LogRecordOf(component u64, code u64, value u64) LogRecord {
+    var out = NewLogRecord(component, code)
+    out.Count = 1
+    out.Values[0] = value
+    out
+}
+
+// Builds the little-endian words of a block.
+struct logWords {
+    builder own bytes.Builder
+
+    fn byte(&self, value u64) void {
+        self.builder.WriteByte(value % 256) else {
+            panic("log block too long")
+        }
+    }
+
+    fn word(&self, value u64, size u64) void {
+        var rest = value
+        for index in 0..size {
+            self.byte(rest)
+            rest = rest / 256
+        }
+    }
+
+    // Writes a number in groups of seven bits, the lowest first.
+    fn varying(&self, value u64) void {
+        var rest = value
+        while rest >= 128 {
+            self.byte(128 + rest % 128)
+            rest = rest / 128
+        }
+        self.byte(rest)
+    }
+
+    fn put(&self, data bytes.Bytes) void {
+        self.builder.Write(data) else {
+            panic("log block too long")
+        }
+    }
+
+    fn size(self) u64 {
+        const count = self.builder.Len() else 0
+        count
+    }
+
+    fn done(&self) own bytes.Bytes {
+        const data = self.builder.Finish() else {
+            panic("log block too long")
+        }
+        data
+    }
+
+    fn record(&self, record LogRecord) void {
+        const all = record.Count
+        const count = MaxLogValues if all > MaxLogValues else all
+        self.byte(record.Component)
+        self.byte(record.Code)
+        self.byte(u64.From(count))
+        self.varying(record.Delta)
+        for index in 0..count {
+            self.varying(record.Values[index])
+        }
+        if record.Code != LogBlob return
+        self.varying(LengthOf(record.Blob))
+        self.put(record.Blob)
+    }
+}
+
+fn newLogWords() logWords {
+    const builder = bytes.NewBuilder(131_072) else {
+        panic("out of memory")
+    }
+    logWords { builder }
+}
+
+// Returns the bytes of a record.
+fn EncodeLogRecord(record LogRecord) own bytes.Bytes {
+    var out = newLogWords()
+    out.record(record)
+    out.done()
+}
+
+// What one block says: a moment, and the records after it.
+struct LogPayload {
+    // Holds the wall clock of the first record, in milliseconds since
+    // 1970, or 0 when the writer had no clock.
+    Base u64
+    // Holds the records, the oldest first.
+    Records array.Array<LogRecord>
+
+    // Returns the bytes of the payload.
+    fn Encode(self) own bytes.Bytes {
+        var out = newLogWords()
+        out.varying(self.Base)
+        for record in self.Records {
+            out.record(record)
+        }
+        out.done()
+    }
+}
+
+// Returns a payload without records.
+fn NewLogPayload(base u64) LogPayload {
+    LogPayload { Base = base Records = array.New<LogRecord>() }
+}
+
+struct logReader {
+    data own bytes.Bytes
+    at u64
+    size u64
+
+    fn left(self) u64 {
+        self.size - self.at
+    }
+
+    fn peek(self, ahead u64) u64 {
+        const value = self.data.At(self.at + ahead) else 0
+        value
+    }
+
+    fn byte(&self) u64 {
+        const value = self.peek(0)
+        self.at += 1
+        value
+    }
+
+    fn varying(&self) Result<u64, String> {
+        var value u64 = 0
+        var scale u64 = 1
+        for place in 0..10 {
+            if self.left() == 0 return .Err(shortRecord)
+            const part = self.byte()
+            if place == 9 {
+                if part > 1 return .Err(shortRecord)
+                return .Ok(value + part * scale)
+            }
+            value += part % 128 * scale
+            if part < 128 return .Ok(value)
+            scale = scale * 128
+        }
+        .Err(shortRecord)
+    }
+
+    fn atPadding(self) bool {
+        self.peek(0) == 0 && self.peek(1) == 0 && self.peek(2) == 0
+    }
+
+    fn record(&self) Result<LogRecord, String> {
+        const component = self.byte()
+        const code = self.byte()
+        const count = usize.From(self.byte() % 4)
+        var out = NewLogRecord(component, code)
+        out.Count = count
+        out.Delta = self.varying()?
+        for index in 0..count {
+            out.Values[index] = self.varying()?
+        }
+        if code != LogBlob return .Ok(out)
+        const size = self.varying()?
+        if size > self.left() return .Err(shortRecord)
+        const blob = self.data.Slice(self.at, self.at + size) else {
+            return .Err(shortRecord)
+        }
+        out.Blob = blob
+        self.at += size
+        .Ok(out)
+    }
+
+    fn records(&self) Result<array.Array<LogRecord>, String> {
+        var out = array.New<LogRecord>()
+        while self.left() > 0 {
+            if self.left() < 3 return .Err(shortRecord)
+            if self.atPadding() break
+            const next = self.record()?
+            out.Push($next)
+        }
+        .Ok(out)
+    }
+}
+
+fn logReaderOf(data bytes.Bytes) logReader {
+    logReader { data = CopyOf(data) at = 0 size = LengthOf(data) }
+}
+
+// Reads the bytes of a payload; zeros after the last record are skipped.
+fn DecodeLogPayload(data bytes.Bytes) Result<LogPayload, String> {
+    var reader = logReaderOf(data)
+    const base = reader.varying()?
+    const records = reader.records()?
+    .Ok(LogPayload { Base = base Records = records })
+}
+
+// Sends records to the collector that listens on a socket.
+fn EmitLog(socket String, record LogRecord) Result<void, String> {
+    sendLog(socket, EncodeLogRecord(record))
+}
+
+fn sendLog(socket String, data bytes.Bytes) Result<void, String> {
+    const link = linux.LocalDatagramTo(socket) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(f"dial unixgram ${socket}: connect: ${words}")
+    }
+    link.Send(data) else error {
+        const words = linux.ErrorText(linux.ErrorNumber(error))
+        return .Err(f"write unixgram ${socket}: ${words}")
+    }
+    .Ok
+}
+
+// Logs an event when a collector is there to take it.
+fn Emit(component u64, code u64) void {
+    match EmitLog(LogSocket, NewLogRecord(component, code)) {
+        Ok: {}
+        // A system without the sealed log goes on without it.
+        Err(_): {}
+    }
+}
+
+// Offers the public key of a reader to the collector. Only the first
+// person to offer one, while there is none, becomes the reader.
+fn ClaimLog(socket String, public bytes.Bytes) Result<void, String> {
+    var out = newLogWords()
+    out.byte(255)
+    out.byte(67)
+    out.put(public)
+    sendLog(socket, out.done())
+}

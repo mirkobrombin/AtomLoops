@@ -1,0 +1,137 @@
+package atomcore
+
+import std.text
+import texts
+
+// The families of boards that need a kernel image of their own, and a
+// board of each.
+fn boardFamily(board String) String {
+    if board == "nvidia,tegra234" return "l4t"
+    ""
+}
+
+fn knownFamilies() texts.List {
+    oneLine("l4t")
+}
+
+methods Machine {
+    // Returns the family the boards of the device tree belong to, or
+    // nothing.
+    fn Family(self) String {
+        const boards = texts.Split(TextOrNothing(self.DeviceTree), 0)
+        var index = 0
+        while index < boards.Len() {
+            const family = boardFamily(boards.At(index))
+            if family != "" return family
+            index += 1
+        }
+        ""
+    }
+}
+
+fn familySuffixes(name String) texts.List {
+    var out = oneLine("." + name + ".efi")
+    out.Append("." + name + ".efi.sig")
+    out
+}
+
+fn familyFile(esp String, slot String, suffix String) String {
+    JoinPath(esp, "kernelcache-" + slot + suffix)
+}
+
+fn forgetFamilies(esp String) void {
+    const names = knownFamilies()
+    var index = 0
+    while index < names.Len() {
+        const suffixes = familySuffixes(names.At(index))
+        forget(familyFile(esp, "next", suffixes.At(0)))
+        forget(familyFile(esp, "next", suffixes.At(1)))
+        index += 1
+    }
+}
+
+// Names the file that says a promotion of family images has not ended.
+fn familiesPending() String {
+    "kernelcache-families-pending"
+}
+
+fn markFamilies(esp String) Result<void, String> {
+    writeMarker(JoinPath(esp, familiesPending()), oneLine("pending"))
+}
+
+fn removeSynced(path String) Result<void, String> {
+    const there = exists(path) else reason {
+        return .Err(reason)
+    }
+    if there return removeTree(path)
+    .Ok
+}
+
+methods promoter {
+    fn promoteFamilyFile(
+        &self,
+        esp String,
+        suffix String,
+        staged bool
+    ) Result<void, String> {
+        const next = familyFile(esp, "next", suffix)
+        const active = familyFile(esp, "active", suffix)
+        const prev = familyFile(esp, "prev", suffix)
+        if staged && sameContent(active, next) return .Ok
+        const kept = if nonEmpty(active) {
+            self.step(true, active, prev)
+        } else {
+            removeSynced(prev)
+        }
+        match kept {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        if staged return self.step(true, next, active)
+        removeSynced(active)
+    }
+
+    fn promoteFamily(&self, esp String, name String) Result<void, String> {
+        const suffixes = familySuffixes(name)
+        const image = nonEmpty(familyFile(esp, "next", suffixes.At(0)))
+        const signature = nonEmpty(familyFile(esp, "next", suffixes.At(1)))
+        if image != signature {
+            return .Err(
+                "promote: kernelcache for " + name + " partially staged"
+            )
+        }
+        self.promoteFamilyFile(esp, suffixes.At(0), image) else reason {
+            return .Err(reason)
+        }
+        self.promoteFamilyFile(esp, suffixes.At(1), image)
+    }
+
+    // Moves the kernel images of every family along with the main one. The
+    // marker lists the families already done, so that a power cut does not
+    // start them over.
+    fn promoteFamilies(&self, esp String) Result<void, String> {
+        const marker = JoinPath(esp, familiesPending())
+        var done = texts.Fields(TextOrNothing(marker))
+        const names = knownFamilies()
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if done.Contains(name) continue
+            self.promoteFamily(esp, name) else reason {
+                return .Err(reason)
+            }
+            done.Append(text.Copy(name))
+            const listed = texts.Join(done, "\n") + "\n"
+            writeText(marker, listed) else reason {
+                return .Err(reason)
+            }
+        }
+        removeSynced(marker) else reason {
+            return .Err(reason)
+        }
+        SyncDirectory(esp)
+    }
+}

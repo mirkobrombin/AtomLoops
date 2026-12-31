@@ -1,0 +1,11 @@
+format foundation.package/v1
+name atominit
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+test_source tests
+dependency atomcore ^1.0.0 path ../core
+dependency bootkit ^0.1.0 path ../boot
+dependency texts ^0.1.15 registry foundation

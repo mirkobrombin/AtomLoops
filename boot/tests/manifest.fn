@@ -1,0 +1,109 @@
+package bootkit
+
+import std.format
+import std.fs
+
+fn firmwareSummary(manifest Manifest) String {
+    var out = ""
+    var index = 0
+    while index < manifest.Firmware.Len() {
+        const entry = manifest.Firmware.At(index)
+        match entry {
+            None: {}
+            Some(spec): {
+                if index > 0 {
+                    out += ","
+                }
+                out += spec.Name + ":" + format.I64(spec.Version) + ":" +
+                    format.Bool(spec.OptIn) + ":" + format.I32(spec.Chips.Len())
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+fn familySummary(manifest Manifest) String {
+    var out = ""
+    var index = 0
+    while index < manifest.KernelFamilies.Len() {
+        const entry = manifest.KernelFamilies.At(index)
+        match entry {
+            None: {}
+            Some(family): {
+                if index > 0 {
+                    out += ","
+                }
+                out += family.Name
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+fn manifestSummary(manifest Manifest) String {
+    manifest.Version + "|" + manifest.MinVersion + "|" + manifest.ProductBuild +
+        "|" +
+        manifest.RootFSVerityHash + "|" + format.I32(
+        manifest.RootFSParts.Len()
+    ) + "|" +
+        format.I64(
+        manifest.RootFSBlockSize
+    ) + "|" + format.U64(manifest.BlockCount()) + "|" +
+        firmwareSummary(manifest) + "|" + familySummary(manifest) + "|" +
+        format.I64(
+        manifest.LoaderVersion
+    ) + "|" + format.I64(manifest.RecoveryVersion) + "|" +
+        manifest.Apply.Class + "|" + manifest.KernelRelease + "|" +
+        manifest.Expires
+}
+
+// Tells whether a manifest gets the verdict the reference tool gave it.
+fn judgedLikeReference(name String) bool {
+    const base = "tests/testdata/manifest/" + name
+    const data = fs.ReadBytesSync(base + ".json", 1048576) else {
+        return false
+    }
+    const wanted = fs.ReadTextSync(base + ".verdict", 65536) else {
+        return false
+    }
+    const parsed = ParseManifestFor(data, "x86_64")
+    match parsed {
+        Ok(manifest): manifestSummary(manifest) == wanted
+        Err(reason): reason == wanted
+    }
+}
+
+test "a release manifest is read as the reference reads it" {
+    expect(judgedLikeReference("plain"))
+    expect(judgedLikeReference("full"))
+    expect(judgedLikeReference("legacy-fw"))
+}
+
+test "a release manifest that misses something is refused with the same words" {
+    expect(judgedLikeReference("no-version"))
+    expect(judgedLikeReference("no-rootfs"))
+    expect(judgedLikeReference("no-kernel"))
+    expect(judgedLikeReference("arm"))
+    expect(judgedLikeReference("bad-name"))
+    expect(judgedLikeReference("null-build"))
+    expect(judgedLikeReference("dup-fw"))
+    expect(judgedLikeReference("anon-fw"))
+    expect(judgedLikeReference("loose-fw"))
+    expect(judgedLikeReference("nohash-fw"))
+}
+
+test "the blocks of a root image are found by their position" {
+    const data = fs.ReadBytesSync(
+        "tests/testdata/manifest/full.json",
+        1048576
+    ) else {
+        panic("no manifest")
+    }
+    const manifest = ParseManifestFor(data, "x86_64") else reason {
+        panic(reason)
+    }
+    expect(manifest.BlockHash(0) == goodHash())
+    expect(!manifest.OddBlocks)
+}

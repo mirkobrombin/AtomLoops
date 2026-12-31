@@ -1,0 +1,133 @@
+package atomcore
+
+import gojson
+
+fn writeFamily(&writer gojson.Writer, family KernelFamily) void {
+    writer.Open()
+    WriteWord(&writer, "name", family.Name)
+    WriteWord(&writer, "url", family.URL)
+    WriteWord(&writer, "hash", family.Hash)
+    WriteWord(&writer, "sig_url", family.SigURL)
+    WriteWord(&writer, "sig_hash", family.SigHash)
+    WriteSomeWord(&writer, "kernel_release", family.KernelRelease)
+    writer.Close()
+}
+
+fn writeSpec(&writer gojson.Writer, bundle FirmwareBundleSpec) void {
+    writer.Open()
+    WriteWord(&writer, "name", bundle.Name)
+    WriteWord(&writer, "url", bundle.URL)
+    WriteWord(&writer, "hash", bundle.Hash)
+    WriteSomeWord(&writer, "verity_hash", bundle.VerityHash)
+    WriteSomeWord(&writer, "hashtree_url", bundle.HashTreeURL)
+    WriteSomeWord(&writer, "hashtree_hash", bundle.HashTreeHash)
+    WriteNumber(&writer, "version", bundle.Version)
+    WriteSomeNumber(&writer, "min_version", bundle.MinVersion)
+    writeSomeList(&writer, "chips", bundle.Chips)
+    WriteSomeWord(&writer, "kernel_min", bundle.KernelMin)
+    WriteSomeWord(&writer, "kernel_max", bundle.KernelMax)
+    if bundle.OptIn {
+        WriteFlag(&writer, "opt_in", true)
+    }
+    writeSomeList(&writer, "critical_devices", bundle.CriticalDevices)
+    writer.Close()
+}
+
+fn writeOldFirmware(
+    &writer gojson.Writer,
+    spec FirmwareBundleSpec
+) void {
+    WriteSomeWord(&writer, "firmware_url", spec.URL)
+    WriteSomeWord(&writer, "firmware_hash", spec.Hash)
+    WriteSomeWord(&writer, "firmware_verity_hash", spec.VerityHash)
+    WriteSomeNumber(&writer, "firmware_version", spec.Version)
+    WriteSomeNumber(&writer, "firmware_min_version", spec.MinVersion)
+    WriteSomeWord(&writer, "firmware_hashtree_url", spec.HashTreeURL)
+    WriteSomeWord(&writer, "firmware_hashtree_hash", spec.HashTreeHash)
+}
+
+methods Manifest {
+    fn writeSystem(self, &writer gojson.Writer) void {
+        WriteWord(&writer, "version", self.Version)
+        WriteWord(&writer, "min_version", self.MinVersion)
+        WriteSomeWord(&writer, "arch", self.Arch)
+        WriteSomeWord(&writer, "product_name", self.ProductName)
+        WriteSomeWord(&writer, "product_version", self.ProductVersion)
+        WriteSomeWord(&writer, "product_build", self.ProductBuild)
+        WriteWord(&writer, "rootfs_url", self.RootFSURL)
+        writeSomeList(&writer, "rootfs_parts", self.RootFSParts)
+        WriteWord(&writer, "rootfs_hash", self.RootFSHash)
+        WriteSomeWord(&writer, "rootfs_verity_hash", self.RootFSVerityHash)
+        WriteSomeWord(&writer, "rootfs_hashtree_url", self.RootFSHashTreeURL)
+        WriteSomeWord(&writer, "rootfs_hashtree_hash", self.RootFSHashTreeHash)
+        WriteSomeNumber(&writer, "rootfs_block_size", self.RootFSBlockSize)
+        writeSomeList(&writer, "rootfs_blocks", self.RootFSBlocks)
+        WriteSomeWord(&writer, "expires", self.Expires)
+    }
+
+    fn writeBoot(self, &writer gojson.Writer) void {
+        WriteWord(&writer, "kernelcache_url", self.KernelcacheURL)
+        WriteWord(&writer, "kernelcache_hash", self.KernelcacheHash)
+        WriteSomeWord(&writer, "kernelcache_sig_url", self.KernelcacheSigURL)
+        WriteSomeWord(&writer, "kernelcache_sig_hash", self.KernelcacheSigHash)
+        WriteSomeWord(&writer, "kernel_release", self.KernelRelease)
+        if !self.KernelFamilies.IsEmpty() {
+            writer.Key("kernel_families")
+            writer.OpenList()
+            for family in self.KernelFamilies {
+                writeFamily(&writer, family)
+            }
+            writer.CloseList()
+        }
+        WriteSomeNumber(&writer, "loader_version", self.LoaderVersion)
+        WriteSomeWord(&writer, "loader_url", self.LoaderURL)
+        WriteSomeWord(&writer, "loader_hash", self.LoaderHash)
+        WriteSomeWord(&writer, "loader_sig_url", self.LoaderSigURL)
+        WriteSomeWord(&writer, "loader_sig_hash", self.LoaderSigHash)
+        WriteSomeNumber(&writer, "recovery_version", self.RecoveryVersion)
+        WriteSomeWord(&writer, "recovery_url", self.RecoveryURL)
+        WriteSomeWord(&writer, "recovery_hash", self.RecoveryHash)
+        WriteSomeWord(&writer, "recovery_sig_url", self.RecoverySigURL)
+        WriteSomeWord(&writer, "recovery_sig_hash", self.RecoverySigHash)
+    }
+
+    fn writeAddOns(self, &writer gojson.Writer) void {
+        writeOldFirmware(&writer, self.Firmware)
+        if !self.FirmwareBundles.IsEmpty() {
+            writer.Key("firmware_bundles")
+            writer.OpenList()
+            for bundle in self.FirmwareBundles {
+                writeSpec(&writer, bundle)
+            }
+            writer.CloseList()
+        }
+        if self.Apply.Present {
+            writer.Key("apply")
+            writer.Open()
+            WriteWord(&writer, "class", self.Apply.Class)
+            WriteSomeWord(&writer, "live_from", self.Apply.LiveFrom)
+            writer.Close()
+        }
+    }
+
+    fn write(self) gojson.Writer {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        self.writeSystem(&writer)
+        self.writeBoot(&writer)
+        self.writeAddOns(&writer)
+        writer.Close()
+        writer
+    }
+
+    // Writes the manifest on one line.
+    fn Encode(self) Result<String, String> {
+        self.write().Compact()
+    }
+
+    // Writes the manifest the way releases are signed: two spaces a
+    // level, and no line end after the last brace.
+    fn EncodeIndented(self) Result<String, String> {
+        self.write().Indented("", "  ")
+    }
+}

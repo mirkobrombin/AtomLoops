@@ -1,0 +1,66 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+
+// Computes the SHA-256 of a file and returns it as lowercase hexadecimal.
+fn FileSHA256(path String) Result<String, String> {
+    const size = fs.Size(path) else {
+        return .Err("open " + path + ": no such file or directory")
+    }
+    var hasher = bytes.NewSha256()
+    var offset u64 = 0
+    while offset < size {
+        var length = size - offset
+        if length > 4194304 {
+            length = 4194304
+        }
+        const chunk = linux.ReadRange(path, offset, length) else {
+            return .Err("read " + path + ": input/output error")
+        }
+        const read = chunk.Len() else {
+            return .Err("read " + path + ": input/output error")
+        }
+        if read == 0 return .Err("read " + path + ": unexpected end of file")
+        hasher.WriteBytes(chunk) else {
+            return .Err("cannot hash " + path)
+        }
+        offset += read
+    }
+    const sum = hasher.Finish() else {
+        return .Err("cannot hash " + path)
+    }
+    .Ok(hexOf(sum, 0, 32))
+}
+
+fn lowerHex(value String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = ByteAt(value, index)
+        const digit = code >= 48 && code <= 57
+        const lower = code >= 97 && code <= 102
+        const upper = code >= 65 && code <= 70
+        if !digit && !lower && !upper return false
+        index += 1
+    }
+    true
+}
+
+// Checks a file against the SHA-256 a signed manifest promises.
+fn VerifySHA256(path String, wanted String) Result<void, String> {
+    if text.ByteLen(wanted) != 64 || !lowerHex(wanted) {
+        return .Err("verify: bad expected hash \"" + wanted + "\"")
+    }
+    const got = FileSHA256(path) else reason {
+        return .Err(reason)
+    }
+    if !EqualFold(got, wanted) {
+        return .Err(
+            "verify: " + path + " sha256 mismatch: got " + got + " want " +
+            wanted
+        )
+    }
+    .Ok
+}

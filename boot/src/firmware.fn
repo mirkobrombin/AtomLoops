@@ -1,0 +1,748 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+import std.time
+import texts
+
+// Where sysfs lists the PCI devices of the machine.
+fn PCIDevices() String {
+    "/sys/bus/pci/devices"
+}
+
+// Where the choice of firmware bundles for this machine is remembered.
+fn FirmwareChoiceDir() String {
+    "/var/lib/atomloops/firmware"
+}
+
+// Names the file with the key firmware is checked with.
+fn FirmwareRootKey() String {
+    "/etc/atom-fw-root.pub"
+}
+
+fn readText(path String, limit u64) Option<String> {
+    const content = fs.ReadTextSync(path, limit) else {
+        return .None
+    }
+    .Some(content)
+}
+
+fn subdirectories(root String) texts.List {
+    var out = texts.NewList()
+    const names = ChildNames(root).Sorted()
+    var index = 0
+    while index < names.Len() {
+        const path = root + "/" + names.At(index)
+        index += 1
+        const status = linux.LinkStatus(path) else {
+            continue
+        }
+        if status.IsDirectory() {
+            out.Append($path)
+        }
+    }
+    out
+}
+
+// Lists the bundle directories of a firmware directory, in name order.
+fn bundleDirs(root String) texts.List {
+    subdirectories(root)
+}
+
+fn fieldList(value String) texts.List {
+    texts.Fields(value)
+}
+
+// Reports whether a bundle is meant for a PCI vendor of this machine. A
+// bundle that names no vendor is wanted everywhere.
+fn pciWanted(path String, devices String) bool {
+    const listed = readText(path, 65536)
+    match listed {
+        None: true
+        Some(content): {
+            var present = texts.NewList()
+            const entries = ChildNames(devices)
+            var index = 0
+            while index < entries.Len() {
+                const vendor = readText(
+                    devices + "/" + entries.At(index) + "/vendor",
+                    64
+                )
+                match vendor {
+                    None: {}
+                    Some(value): present.Append(lowerASCII(Trim(value)))
+                }
+                index += 1
+            }
+            const wanted = fieldList(content)
+            index = 0
+            while index < wanted.Len() {
+                var vendor = lowerASCII(wanted.At(index))
+                if !text.StartsWith(vendor, "0x") {
+                    vendor = "0x" + vendor
+                }
+                if present.Contains(vendor) return true
+                index += 1
+            }
+            false
+        }
+    }
+}
+
+// What an overlay bundle declares about itself.
+struct overlaySpec {
+    target String
+    version u64
+    valid bool
+}
+
+fn noOverlay() overlaySpec {
+    overlaySpec { target = "" version = 0 valid = false }
+}
+
+// Reports whether a path is already in its shortest form: absolute, with no
+// empty, `.` or `..` step and no trailing slash.
+fn cleanPath(path String) bool {
+    if !text.StartsWith(path, "/") || text.EndsWith(path, "/") return false
+    if text.Contains(path, "//") || text.Contains(path, "/./") return false
+    if text.Contains(path, "/../") || text.EndsWith(path, "/..") return false
+    !text.EndsWith(path, "/.")
+}
+
+// Reads the `.overlay` file of a bundle: `target=` names the directory under
+// /usr it replaces, `version=` its version.
+fn parseOverlay(data String) overlaySpec {
+    var target = ""
+    var version u64 = 0
+    var position u64 = 0
+    const size = text.ByteLen(data)
+    while position <= size {
+        var end = position
+        while end < size && ByteAt(data, end) != 10 {
+            end += 1
+        }
+        const line = Trim(Slice(data, position, end))
+        position = end + 1
+        const equals = text.Find(line, "=")
+        match equals {
+            None: {}
+            Some(index): {
+                const key = Slice(line, 0, index)
+                const value = Slice(line, index + 1, text.ByteLen(line))
+                if key == "target" {
+                    target = text.Copy(value)
+                }
+                if key == "version" {
+                    const parsed = parse.U64(value) else {
+                        return noOverlay()
+                    }
+                    version = parsed
+                }
+            }
+        }
+    }
+    const allowed = text.StartsWith(target, "/usr/") &&
+        target != "/usr/lib/firmware"
+    if version == 0 || !cleanPath(target) || !allowed return noOverlay()
+    overlaySpec { target = target version = version valid = true }
+}
+
+// Reports whether an overlay bundle is newer than what the system carries
+// at its target, which must be a real directory.
+fn overlayWanted(root String, target String, version u64) bool {
+    const status = linux.LinkStatus(root + target) else {
+        return false
+    }
+    if !status.IsDirectory() return false
+    const carried = readText(root + target + "/.overlay-version", 64)
+    match carried {
+        None: true
+        Some(content): {
+            const base = parse.U64(Trim(content)) else {
+                return false
+            }
+            version > base
+        }
+    }
+}
+
+// Reads the kernel release a driver bundle was built for, ignoring spaces
+// and line ends. The second value tells whether the file exists.
+struct kernelABI {
+    release String
+    driver bool
+}
+
+fn readABI(path String) kernelABI {
+    const content = readText(path, 4096)
+    match content {
+        None: kernelABI { release = "" driver = false }
+        Some(value): {
+            var out = ""
+            var index u64 = 0
+            const size = text.ByteLen(value)
+            while index < size {
+                const code = ByteAt(value, index)
+                if code != 13 && code != 10 && code != 32 {
+                    out += Slice(value, index, index + 1)
+                }
+                index += 1
+            }
+            kernelABI { release = out driver = true }
+        }
+    }
+}
+
+// Identifies the set of PCI devices of this machine, or nothing when it has
+// none.
+fn machinePrint(devices String) String {
+    var ids = texts.NewList()
+    const entries = ChildNames(devices)
+    var index = 0
+    while index < entries.Len() {
+        const directory = devices + "/" + entries.At(index)
+        const vendor = readText(directory + "/vendor", 64)
+        const device = readText(directory + "/device", 64)
+        index += 1
+        match vendor {
+            None: {}
+            Some(vendorId): match device {
+                None: {}
+                Some(
+                    deviceId
+                ): ids.Append(lowerASCII(Trim(vendorId) + ":" + Trim(deviceId)))
+            }
+        }
+    }
+    if ids.Len() == 0 return ""
+    const sorted = ids.Sorted()
+    var joined = ""
+    index = 0
+    while index < sorted.Len() {
+        if index > 0 {
+            joined += "\n"
+        }
+        joined += sorted.At(index)
+        index += 1
+    }
+    var hasher = bytes.NewSha256()
+    hasher.WriteText(joined) else {
+        return ""
+    }
+    const sum = hasher.Finish() else {
+        return ""
+    }
+    hexOf(sum, 0, 8)
+}
+
+// Which bundles this machine does not need, by name and verity hash.
+struct firmwareChoice {
+    path String
+    skipNames texts.List
+    skipHashes texts.List
+    keepNames texts.List
+    keepHashes texts.List
+
+    // Returns the hash remembered for a bundle to skip, or nothing.
+    fn skipped(self, name String) String {
+        const index = self.skipNames.Find(name)
+        if index < 0 return ""
+        self.skipHashes.At(index)
+    }
+
+    fn keep(&self, name String, hash String) void {
+        const index = self.keepNames.Find(name)
+        if index >= 0 {
+            self.keepNames = self.keepNames.WithoutAt(index)
+            self.keepHashes = self.keepHashes.WithoutAt(index)
+        }
+        self.keepNames.Append(text.Copy(name))
+        self.keepHashes.Append(text.Copy(hash))
+    }
+
+    fn unchanged(self) bool {
+        if self.skipNames.Len() != self.keepNames.Len() return false
+        var index = 0
+        while index < self.keepNames.Len() {
+            const name = self.keepNames.At(index)
+            if self.skipped(name) != self.keepHashes.At(index) return false
+            index += 1
+        }
+        true
+    }
+
+    // Writes the choice when it changed, one `skip name hash` line per
+    // bundle, in name order.
+    fn save(self) void {
+        if self.path == "" || self.unchanged() return
+        const names = self.keepNames.Sorted()
+        var content = ""
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            const hash = self.keepHashes.At(self.keepNames.Find(name))
+            content += "skip " + name + " " + hash + "\n"
+            index += 1
+        }
+        const end = text.ByteLen(
+            self.path
+        ) - text.ByteLen(baseName(self.path)) - 1
+        fs.CreateDirectory(Slice(self.path, 0, end)) else {
+            return
+        }
+        if !WritesText(self.path, content) return
+        Logf(
+            "firmware choice for this computer saved (" + format.I32(
+                names.Len()
+            ) +
+            " bundles not needed)"
+        )
+    }
+}
+
+// Loads the choice remembered for the PCI devices of this machine. New
+// hardware starts over.
+fn loadChoice(directory String, devices String) firmwareChoice {
+    var choice = firmwareChoice {
+        path = ""
+        skipNames = texts.NewList()
+        skipHashes = texts.NewList()
+        keepNames = texts.NewList()
+        keepHashes = texts.NewList()
+    }
+    const id = machinePrint(devices)
+    if id == "" return choice
+    choice.path = directory + "/" + id
+    const content = readText(choice.path, 1048576)
+    match content {
+        None: {}
+        Some(data): {
+            var position u64 = 0
+            const size = text.ByteLen(data)
+            while position < size {
+                var end = position
+                while end < size && ByteAt(data, end) != 10 {
+                    end += 1
+                }
+                const parts = fieldList(Slice(data, position, end))
+                if parts.Len() == 3 && parts.At(0) == "skip" {
+                    choice.skipNames.Append(parts.At(1))
+                    choice.skipHashes.Append(parts.At(2))
+                }
+                position = end + 1
+            }
+        }
+    }
+    choice
+}
+
+// One bundle that is verified and mounted.
+struct mountedBundle {
+    name String
+    mapper String
+    dataLoop String
+    hashLoop String
+    mount String
+    target String
+    version u64
+
+    fn release(self) void {
+        if self.mount != "" {
+            Unmount(self.mount)
+        }
+        // What stays open does no harm; the kernel drops it at the end.
+        discard CloseMapping(self.mapper)
+        if self.dataLoop != "" {
+            // What stays open does no harm; the kernel drops it at the end.
+            discard DetachLoop(self.dataLoop)
+        }
+        if self.hashLoop != "" {
+            // What stays open does no harm; the kernel drops it at the end.
+            discard DetachLoop(self.hashLoop)
+        }
+    }
+
+    fn Clone(self) mountedBundle {
+        mountedBundle {
+            name = text.Copy(self.name)
+            mapper = text.Copy(self.mapper)
+            dataLoop = text.Copy(self.dataLoop)
+            hashLoop = text.Copy(self.hashLoop)
+            mount = text.Copy(self.mount)
+            target = text.Copy(self.target)
+            version = self.version
+        }
+    }
+}
+
+// Attaches, verifies and mounts the image of one bundle.
+fn mountBundle(
+    name String,
+    image String,
+    hash String,
+    rootHash String
+) Result<mountedBundle, String> {
+    var bundle = mountedBundle {
+        name = text.Copy(name)
+        mapper = name + "-fwverity"
+        dataLoop = ""
+        hashLoop = ""
+        mount = ""
+        target = ""
+        version = 0
+    }
+    const dataLoop = AttachLoop(image) else {
+        return .Err("attach failed")
+    }
+    bundle.dataLoop = dataLoop
+    const hashLoop = AttachLoop(hash) else {
+        bundle.release()
+        return .Err("hash attach failed")
+    }
+    bundle.hashLoop = hashLoop
+    const node = OpenVerity(
+        bundle.mapper,
+        bundle.dataLoop,
+        bundle.hashLoop,
+        rootHash
+    ) else {
+        bundle.release()
+        return .Err("verity failed")
+    }
+    if !HasEROFS(node) {
+        bundle.release()
+        return .Err("verity failed")
+    }
+    const mount = NewRoot() + "/var/.fw-" + name
+    MountAt(node, mount, "erofs", linux.ReadOnly(), "") else {
+        bundle.release()
+        return .Err("mount failed")
+    }
+    bundle.mount = mount
+    .Ok(bundle)
+}
+
+struct bundleNode {
+    value mountedBundle
+    next Option<own bundleNode>
+}
+
+fn bundleAt(node Option<own bundleNode>, index i32) mountedBundle {
+    match node {
+        None: mountedBundle {
+            name = ""
+            mapper = ""
+            dataLoop = ""
+            hashLoop = ""
+            mount = ""
+            target = ""
+            version = 0
+        }
+        Some(found): {
+            if index == 0 return found.value.Clone()
+            bundleAt(found.next, index - 1)
+        }
+    }
+}
+
+// Mounted bundles, newest first.
+struct bundleList {
+    head Option<own bundleNode>
+    count i32
+
+    fn Len(self) i32 {
+        self.count
+    }
+
+    fn At(self, index i32) mountedBundle {
+        bundleAt(self.head, index)
+    }
+
+    fn Prepend(&self, $value mountedBundle) void {
+        const previous = replace self.head with .None
+        self.head = .Some(own bundleNode { value = value next = previous })
+        self.count += 1
+    }
+
+    // Returns the position of the bundle with the given overlay target, or
+    // -1.
+    fn Targeting(self, target String) i32 {
+        var index = 0
+        while index < self.count {
+            if self.At(index).target == target return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the list without the bundle at a position.
+    fn Without(self, position i32) bundleList {
+        var out = noBundles()
+        var index = self.count - 1
+        while index >= 0 {
+            if index != position {
+                out.Prepend(self.At(index))
+            }
+            index -= 1
+        }
+        out
+    }
+}
+
+fn noBundles() bundleList {
+    bundleList { head = .None count = 0 }
+}
+
+// Unions the firmware of every mounted bundle over the base firmware.
+fn unionFirmware(bundles bundleList) void {
+    if bundles.Len() == 0 {
+        Logf("no firmware bundle mounted, base firmware only")
+        return
+    }
+    var lowers = ""
+    var index = 0
+    while index < bundles.Len() {
+        lowers += bundles.At(index).mount + ":"
+        index += 1
+    }
+    const firmware = NewRoot() + "/usr/lib/firmware"
+    const base = NewRoot() + "/var/.base-firmware"
+    const bound = Bind(firmware, base)
+    const usable = match bound {
+        Ok: true
+        Err(reason): false
+    }
+    var message = "firmware base bind failed, base only"
+    if usable {
+        const options = "lowerdir=" + lowers + base
+        if mounts("overlay", firmware, "overlay", linux.ReadOnly(), options) {
+            Logf("firmware add-on bundles unioned over base firmware")
+            return
+        }
+        message = "firmware overlay failed, using base firmware"
+        Unmount(base)
+    }
+    Logf(message)
+    index = 0
+    while index < bundles.Len() {
+        bundles.At(index).release()
+        index += 1
+    }
+}
+
+// Mounts an overlay bundle over the directory it replaces.
+fn applyOverlay(bundle mountedBundle) void {
+    const base = NewRoot() + "/var/.base-" + bundle.name
+    const target = NewRoot() + bundle.target
+    const bound = Bind(target, base)
+    const usable = match bound {
+        Ok: true
+        Err(reason): false
+    }
+    if !usable {
+        Logf("overlay bundle " + bundle.name + " base bind failed, skipped")
+        bundle.release()
+        return
+    }
+    const options = "lowerdir=" + bundle.mount + ":" + base
+    const mounted = linux.Mount(
+        "overlay",
+        target,
+        "overlay",
+        linux.ReadOnly(),
+        options
+    )
+    match mounted {
+        Ok: Logf(
+            "overlay bundle " + bundle.name + " version " + format.U64(
+                bundle.version
+            ) +
+            " mounted over " + bundle.target
+        )
+        Err(error): {
+            Logf(
+                "overlay bundle " + bundle.name + " mount failed (" +
+                linux.Describe(error) +
+                "), skipped"
+            )
+            Unmount(base)
+            bundle.release()
+        }
+    }
+}
+
+// What became of the bundles while they were looked at.
+struct firmwareState {
+    firmware bundleList
+    overlays bundleList
+    choice firmwareChoice
+}
+
+// Decides what to do with one verified, mounted bundle.
+fn placeBundle(
+    &state firmwareState,
+    $bundle mountedBundle,
+    hash String,
+    release String
+) void {
+    const name = text.Copy(bundle.name)
+    if !pciWanted(bundle.mount + "/.pci-vendors", PCIDevices()) {
+        Logf("firmware bundle " + name + " matches no device here, skipped")
+        state.choice.keep(name, hash)
+        bundle.release()
+        return
+    }
+    const declared = readText(bundle.mount + "/.overlay", 4096)
+    match declared {
+        Some(data): {
+            placeOverlay(&state, $bundle, parseOverlay(data))
+            return
+        }
+        None: {}
+    }
+    const abi = readABI(bundle.mount + "/.kernel-abi")
+    if abi.driver && abi.release != release {
+        Logf(
+            "driver bundle " + name + " built for kernel " + abi.release +
+            " != running " +
+            release + ", skipped"
+        )
+        bundle.release()
+        return
+    }
+    if abi.driver {
+        Logf(
+            "driver bundle " + name + " verified + mounted (kernel " +
+            abi.release +
+            ", activated post-boot)"
+        )
+        return
+    }
+    state.firmware.Prepend($bundle)
+    Logf("firmware bundle " + name + " verified + mounted (anchor-verified)")
+}
+
+fn placeOverlay(
+    &state firmwareState,
+    $bundle mountedBundle,
+    spec overlaySpec
+) void {
+    const name = text.Copy(bundle.name)
+    if !spec.valid || !overlayWanted(NewRoot(), spec.target, spec.version) {
+        Logf(
+            "overlay bundle " + name +
+            " not newer than the system or invalid, skipped"
+        )
+        bundle.release()
+        return
+    }
+    var placed = bundle
+    placed.target = text.Copy(spec.target)
+    placed.version = spec.version
+    const position = state.overlays.Targeting(spec.target)
+    if position >= 0 {
+        const old = state.overlays.At(position)
+        if old.version >= spec.version {
+            Logf(
+                "overlay bundle " + name + " superseded by " + old.name +
+                ", skipped"
+            )
+            placed.release()
+            return
+        }
+        Logf(
+            "overlay bundle " + old.name + " superseded by " + name +
+            ", skipped"
+        )
+        old.release()
+        state.overlays = state.overlays.Without(position)
+    }
+    state.overlays.Prepend($placed)
+}
+
+fn considerBundle(
+    &state firmwareState,
+    directory String,
+    rootKey bytes.Bytes,
+    release String
+) void {
+    const name = baseName(directory)
+    const image = directory + "/firmware-active.img"
+    if !PathExists(image) return
+    const now = time.Now().Unix()
+    const verified = VerifiedFirmwareBundle(
+        directory,
+        "active",
+        rootKey,
+        now,
+        name
+    )
+    var hash = ""
+    match verified {
+        Ok(bundle): {
+            hash = text.Copy(bundle.VerityHash)
+        }
+        Err(reason): {}
+    }
+    if !ValidRootHash(hash) {
+        Logf("firmware bundle " + name + " unverified, skipped")
+        return
+    }
+    if state.choice.skipped(name) == hash {
+        Logf(
+            "firmware bundle " + name +
+            " matches no device on this computer (remembered), skipped"
+        )
+        state.choice.keep(name, hash)
+        return
+    }
+    const mounted = mountBundle(
+        name,
+        image,
+        directory + "/firmware-active.hash",
+        hash
+    )
+    match mounted {
+        Err(
+            reason
+        ): Logf("firmware bundle " + name + " " + reason + ", skipped")
+        Ok(bundle): placeBundle(&state, $bundle, hash, release)
+    }
+}
+
+// Verifies and mounts the add-on firmware bundles of the new root, unions
+// the firmware ones over the base firmware and applies the overlay ones.
+fn MountFirmware() void {
+    const root = NewRoot() + "/boot/firmware"
+    if !PathExists(root) {
+        Logf("no firmware dir, base firmware only")
+        return
+    }
+    const rootKey = fs.ReadBytesSync(FirmwareRootKey(), 4096) else {
+        Logf("no firmware root key, base firmware only")
+        return
+    }
+    var state = firmwareState {
+        firmware = noBundles()
+        overlays = noBundles()
+        choice = loadChoice(NewRoot() + FirmwareChoiceDir(), PCIDevices())
+    }
+    const release = linux.KernelRelease()
+    const directories = bundleDirs(root)
+    var index = 0
+    while index < directories.Len() {
+        considerBundle(&state, directories.At(index), rootKey, release)
+        index += 1
+    }
+    index = 0
+    while index < state.overlays.Len() {
+        applyOverlay(state.overlays.At(index))
+        index += 1
+    }
+    unionFirmware(state.firmware)
+    state.choice.save()
+}

@@ -1,0 +1,96 @@
+package bootkit
+
+import linux
+import std.fs
+import std.text
+
+// Where the slots of a system live.
+struct StageDirs {
+    // Holds the root images, as in /boot/rootfs.
+    Rootfs String
+    // Holds the kernel images, as in /boot/efi/EFI/atom.
+    ESP String
+    // Holds the firmware bundles, or is empty when none are staged.
+    Firmware String
+}
+
+// Returns the boot state a deployment record asks the loader for.
+fn BootStateFor(deployment Deployment) BootState {
+    if deployment.NeedsRecovery() {
+        return BootState { Target = "recovery" Trial = false Attempts = 0 }
+    }
+    if deployment.HasPending() {
+        const attempts = u64.From(deployment.RootFS.BootAttempts) else {
+            return BootState { Target = "next" Trial = true Attempts = 0 }
+        }
+        return BootState { Target = "next" Trial = true Attempts = attempts }
+    }
+    BootState { Target = "active" Trial = false Attempts = 0 }
+}
+
+fn parentOf(path String) String {
+    const size = text.ByteLen(path)
+    const name = text.ByteLen(baseName(path))
+    if size <= name + 1 return "."
+    Slice(path, 0, size - name - 1)
+}
+
+// Writes the boot state so that a power cut leaves either the old file or
+// the new one, never a torn one.
+fn WriteBootState(path String, state BootState) Result<void, String> {
+    const directory = parentOf(path)
+    fs.CreateDirectory(directory) else {
+        return .Err("cannot create " + directory)
+    }
+    const staged = path + ".tmp"
+    if !WritesText(staged, RenderBootState(state)) {
+        return .Err("cannot write " + staged)
+    }
+    linux.SyncPath(staged) else {
+        return .Err("cannot sync " + staged)
+    }
+    fs.Replace(staged, path) else {
+        return .Err("cannot replace " + path)
+    }
+    linux.SyncPath(directory) else {
+        return .Err("cannot sync " + directory)
+    }
+    linux.Sync()
+    .Ok
+}
+
+fn writeDeploymentBootState(
+    deployment Deployment,
+    dirs StageDirs
+) Result<void, String> {
+    if dirs.ESP == "" return .Ok
+    WriteBootState(dirs.ESP + "/boot-state", BootStateFor(deployment))
+}
+
+// Brings the boot state on the ESP in line with the deployment record.
+fn SyncBootState(recordPath String, dirs StageDirs) Result<void, String> {
+    const loaded = LoadDeployment(recordPath)
+    match loaded {
+        None: .Err("deployment: no valid WAL")
+        Some(deployment): writeDeploymentBootState(deployment, dirs)
+    }
+}
+
+// Goes back to the last release known to work and tells which one it is.
+fn RollbackRelease(recordPath String, dirs StageDirs) Result<String, String> {
+    const loaded = LoadDeployment(recordPath)
+    match loaded {
+        None: .Err("deployment: no valid WAL")
+        Some(found): {
+            var deployment = found
+            deployment.Rollback()
+            writeDeploymentBootState(deployment, dirs) else reason {
+                return .Err("rollback boot-state commit failed: " + reason)
+            }
+            SaveDeployment(deployment, recordPath) else reason {
+                return .Err(reason)
+            }
+            .Ok("rolled back to " + deployment.RootFS.Current)
+        }
+    }
+}

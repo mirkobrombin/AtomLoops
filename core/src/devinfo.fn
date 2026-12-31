@@ -1,0 +1,154 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+const devinfoSlots u64 = 48
+const devinfoLimit u64 = 1_048_576
+const devinfoHeader u64 = 128
+
+fn readDevinfo(path String) Result<own bytes.Bytes, String> {
+    const data = linux.ReadRange(path, 0, devinfoLimit + 1) else error {
+        return .Err(gofiles.PathFailure("read", path, error))
+    }
+    const size = LengthOf(data)
+    if size > devinfoLimit return .Err("devinfo is larger than 1 MiB")
+    if size >= devinfoHeader return .Ok(data)
+    .Err(f"devinfo holds ${size} bytes, its header needs ${devinfoHeader}")
+}
+
+fn checkLayout(data bytes.Bytes) Result<void, String> {
+    const magic = wordAt(data, 0, 4)
+    if magic != 1_230_390_596 {
+        return .Err(f"devinfo magic 0x${hexNumber(magic)} is not DEVI")
+    }
+    const major = wordAt(data, 4, 2)
+    const minor = wordAt(data, 6, 2)
+    if major == 3 && minor == 15 return .Ok
+    .Err(f"devinfo layout ${major}.${minor} is not the verified 3.15")
+}
+
+// Sets the flag that says a slot booted well, in the data a Google Tensor
+// bootloader keeps in its devinfo partition. Only that byte changes, and
+// the whole partition is read back to prove it. Returns whether anything
+// changed.
+fn MarkDevinfoSuccessful(path String, slot u64) Result<bool, String> {
+    if slot > 1 return .Err(f"no A/B slot ${slot}")
+    const before = readDevinfo(path)?
+    checkLayout(before)?
+    const place = devinfoSlots + slot * 4 + 1
+    const flags = wordAt(before, place, 1)
+    if (flags & 2) != 0 return .Ok(false)
+    const want = withWord(before, place, 1, flags | 2)
+    const header = want.Slice(0, devinfoHeader) else {
+        return .Err("devinfo header cannot be read")
+    }
+    writePart(path, 0, header)?
+    linux.SyncPath(path) else error {
+        return .Err(gofiles.PathFailure("sync", path, error))
+    }
+    const after = readDevinfo(path)?
+    if HexSum(after) == HexSum(want) return .Ok(true)
+    .Err("devinfo does not read back as written")
+}
+
+fn bootedSlot(bootconfig String) Result<u64, String> {
+    const lines = texts.Split(ReadText(bootconfig)?, 10)
+    for index in 0..lines.Len() {
+        const line = lines.At(index)
+        if line == "androidboot.slot_suffix = \"_a\"" return .Ok(0)
+        if line == "androidboot.slot_suffix = \"_b\"" return .Ok(1)
+    }
+    .Err("the bootloader passed no androidboot.slot_suffix")
+}
+
+// Where a partition is.
+struct foundPartition {
+    disk String
+    part String
+}
+
+fn findPartition(sysBlock String, name String) Option<foundPartition> {
+    const disks = sysfiles.Children(sysBlock)
+    for index in 0..disks.Len() {
+        const disk = disks.At(index)
+        const place = JoinPath(sysBlock, disk)
+        const entries = sysfiles.Children(place)
+        for other in 0..entries.Len() {
+            const part = entries.At(other)
+            if !text.StartsWith(part, disk) continue
+            if !isPartition(JoinPath(place, part), name) continue
+            return .Some(foundPartition {
+                disk = text.Copy(disk)
+                part = text.Copy(part)
+            })
+        }
+    }
+    .None
+}
+
+// A block device that was read-only and may be written for a moment.
+struct liftedDevice {
+    file own linux.File
+    lifted bool
+
+    fn drop(&self) void {
+        if !self.lifted return
+        match self.file.Control(4701, flagWord(1), 4) {
+            Ok(_): {}
+            // It stays writable until the next start, as it was built to be.
+            Err(_): {}
+        }
+    }
+}
+
+fn flagWord(value u64) own bytes.Bytes {
+    withWord(bytes.FromText("\0\0\0\0"), 0, 4, value)
+}
+
+fn liftReadOnly(path String) Result<own liftedDevice, String> {
+    const file = linux.Open(path, .ReadWrite) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    // A plain file answers with an error, and needs nothing.
+    const state = file.Control(4702, flagWord(0), 4) else {
+        return .Ok(own liftedDevice { file lifted = false })
+    }
+    if wordAt(state, 0, 4) == 0 {
+        return .Ok(own liftedDevice { file lifted = false })
+    }
+    match file.Control(4701, flagWord(0), 4) {
+        Ok(_): .Ok(own liftedDevice { file lifted = true })
+        Err(error): {
+            const why = linux.ErrorText(linux.ErrorNumber(error))
+            .Err(f"${path}: lift read-only: ${why}")
+        }
+    }
+}
+
+fn markDevinfoSlot(
+    sysBlock String,
+    devices String,
+    bootconfig String
+) Result<String, String> {
+    const slot = bootedSlot(bootconfig)?
+    const found = findPartition(sysBlock, "devinfo") else {
+        return .Err("no devinfo partition")
+    }
+    const disk = liftReadOnly(JoinPath(devices, found.disk))?
+    const path = JoinPath(devices, found.part)
+    const part = liftReadOnly(path)?
+    const marked = MarkDevinfoSuccessful(path, slot)
+    discard part.lifted
+    discard disk.lifted
+    const changed = marked else reason {
+        return .Err(found.part + ": " + reason)
+    }
+    if !changed return .Ok("")
+    const letter = "a" if slot == 0 else "b"
+    .Ok(f"marked boot slot ${letter} successful in ${found.part}")
+}

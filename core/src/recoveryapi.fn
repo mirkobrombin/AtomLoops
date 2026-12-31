@@ -1,0 +1,130 @@
+package atomcore
+
+import gojson
+import linux
+import std.text
+
+// Answers the questions of whoever repairs a computer: its state, its
+// history, and going back to the release known to work. None of them needs
+// the network of the computer to reach anything else.
+struct RecoveryAPI {
+    // Names the record of the installed releases.
+    WAL String
+    // Names the history of the updates, or nothing.
+    History String
+    // Names where the images are.
+    Dirs StageDirs
+
+    fn failed(self, reason String) WebReply {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        WriteWord(&writer, "error", reason)
+        writer.Close()
+        apiReply(500, writer)
+    }
+
+    fn history(self) WebReply {
+        var writer = gojson.NewWriter()
+        writer.OpenList()
+        if self.History != "" {
+            const read = ReadEvents(self.History) else reason {
+                return self.failed(reason)
+            }
+            var events = read
+            while true {
+                const event = events.Next() else {
+                    break
+                }
+                writer.Open()
+                WriteWord(&writer, "time", event.Time)
+                WriteWord(&writer, "action", event.Action)
+                WriteWord(&writer, "detail", event.Detail)
+                writer.Close()
+            }
+        }
+        writer.CloseList()
+        apiReply(200, writer)
+    }
+
+    fn status(self) WebReply {
+        const record = LoadDeployment(self.WAL) else reason {
+            return self.failed(reason)
+        }
+        var writer = gojson.NewWriter()
+        writer.Open()
+        WriteNumber(&writer, "boot_attempts", record.RootFS.BootAttempts)
+        WriteWord(&writer, "current", record.RootFS.Current)
+        WriteNumber(
+            &writer,
+            "kernelcache",
+            record.Kernelcache.CurrentVersion
+        )
+        WriteWord(&writer, "last_known_good", record.RootFS.LastKnownGood)
+        WriteWord(&writer, "pending", record.RootFS.Pending)
+        WriteWord(&writer, "recovery", record.Recovery.Version)
+        WriteWord(&writer, "rollback", record.RootFS.Rollback)
+        WriteNumber(&writer, "security_level", record.Security.Level)
+        writer.Close()
+        apiReply(200, writer)
+    }
+
+    fn rollback(self) WebReply {
+        const said = RollbackDeployment(self.WAL, self.Dirs) else reason {
+            return self.failed(reason)
+        }
+        const record = LoadDeployment(self.WAL) else reason {
+            return self.failed(reason)
+        }
+        var writer = gojson.NewWriter()
+        writer.Open()
+        WriteWord(&writer, "current", record.RootFS.Current)
+        WriteWord(&writer, "result", said)
+        writer.Close()
+        apiReply(200, writer)
+    }
+
+    // Answers one question.
+    fn Answer(self, request WebRequest) WebReply {
+        const asked = request.Method + " " + request.Path
+        match asked {
+            "GET /history": self.history()
+            "GET /status": self.status()
+            "POST /rollback": self.rollback()
+            _: {
+                var reply = JSONReply(404, "{\"error\":\"not found\"}")
+                reply.Type = "application/json; charset=utf-8"
+                reply
+            }
+        }
+    }
+
+    // Answers on an address, such as `:7654`, until the program ends.
+    fn Serve(self, place String) Result<void, String> {
+        const listener = linux.ListenInternet(place) else error {
+            const words = linux.ErrorText(linux.ErrorNumber(error))
+            return .Err(f"listen tcp ${place}: bind: ${words}")
+        }
+        const made = NewWebServer(listener)?
+        var server = made
+        while true {
+            server.wait(server.Pause())
+            server.Step()
+            while true {
+                const request = server.Next() else {
+                    break
+                }
+                server.Answer(request.ID, self.Answer(request))
+            }
+        }
+        .Ok
+    }
+}
+
+fn apiReply(status i32, writer gojson.Writer) WebReply {
+    const body = writer.Compact() else reason {
+        return ErrorReply(500, reason)
+    }
+    var reply = JSONReply(status, body)
+    reply.Type = "application/json; charset=utf-8"
+    reply
+}

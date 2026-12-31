@@ -1,12 +1,13 @@
 # CLI and daemon
 
-Atom Loops builds two binaries from the Go tree: the on-device daemon `atomd` and
-the release-side signing tool `atom-sign`. The UEFI loader is built separately from
-`loader/`.
+Each program has its own directory. `atomd` and `updated` run on the device,
+`atom-sign` where releases are signed, `atom-build` where images are made.
 
 ```bash
-go build ./...             # atomd + atom-sign
-cd loader && sh build.sh   # BOOTX64.EFI (needs Zig 0.16)
+foundationc build atomd -o out/atomd            # any program, by directory
+foundationc build atom-build -o out/atom-build
+out/atom-build loader x86_64                    # out/bootx64.efi
+out/atom-build loader aarch64                   # out/bootaa64.efi
 ```
 
 ## `atomd` (device daemon)
@@ -46,9 +47,29 @@ kept as the authoritative operational reference so the steps stay in one place.
 applicable live from one earlier release. The class is passed to the system's
 hooks unchanged.
 
+## `atom-build` (images and trials)
+
+`atom-build` works from the top directory of the repository and leaves what it
+makes in `out/`.
+
+| Command | What it makes or does |
+| --- | --- |
+| `fetch` | downloads the release named by `RELEASE` and `REPO`, then builds the initramfs, the kernelcache and the ESP |
+| `verity` | the dm-verity tree and the root hash of the root image |
+| `initramfs` | the initramfs around `atom-init`; `ATOM_MODS` names the directory of the kernel modules |
+| `kernelcache` | kernel, initramfs and command line in one EFI file; `ATOM_KERNEL` names the kernel |
+| `esp`, `system`, `var [SIZE]` | the three partitions |
+| `install --image [FILE]` | a whole disk in a file |
+| `install DEVICE` | writes the partitions on a disk, after erasing it |
+| `loader ARCH [KEY]` | the UEFI loader, for `x86_64` or `aarch64`, with the root key in `KEY` |
+| `root-key KEY DIRECTORY` | puts a root key into the sources of a program |
+| `qemu terminal`, `gui`, `spice [PORT]` | starts the images in a virtual machine |
+| `mock DIRECTORY` | stages an update made of zeros, without a server |
+| `disclosure FILE` | checks the commits of a pull request, one JSON object on each line |
+
 ## The loader
 
-The Zig UEFI loader in `loader/` selects the boot slot and verifies the image
-signature before chainloading the kernelcache. It is built with `sh build.sh` and
-requires Zig 0.16. It has a silent-by-default trace that can be turned on to follow
+The UEFI loader in `loader/` selects the boot slot and verifies the image
+signature before chainloading the kernelcache. It is built with
+`atom-build loader`. It has a silent-by-default trace that can be turned on to follow
 a boot on headless hardware.

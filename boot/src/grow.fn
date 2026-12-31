@@ -1,0 +1,176 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.process
+import std.text
+import texts
+
+// Where the initramfs carries resize.f2fs.
+fn F2FSResizer() String {
+    "/sbin/resize.f2fs"
+}
+
+// What a program printed and how it ended.
+struct ranProgram {
+    exitCode i32
+    output String
+}
+
+fn printable(data bytes.Bytes) String {
+    const content = data.Text() else {
+        return ""
+    }
+    content
+}
+
+// Runs a program and returns its exit code with standard output followed by
+// standard error.
+fn runProgram(program String, arguments [String]) Result<ranProgram, String> {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = true
+        OutputLimit = 1048576
+    }
+    const environment [0]String = []
+    const result = process.Run(program, arguments, environment, $options) else {
+        return .Err("cannot run " + program)
+    }
+    .Ok(ranProgram {
+        exitCode = result.ExitCode
+        output = printable(result.Stdout) + printable(result.Stderr)
+    })
+}
+
+fn tail(value String, limit u64) String {
+    const size = text.ByteLen(value)
+    if size <= limit return text.Copy(value)
+    Slice(value, size - limit, size)
+}
+
+// Returns the size an F2FS superblock claims, 0 when the bytes at offset
+// 1024 of a device are not one.
+fn F2FSBytes(superblock bytes.Bytes) u64 {
+    const size = superblock.Len() else {
+        return 0
+    }
+    if size < 48 || little(superblock, 0, 4) != 4076150800 return 0
+    const logBlock = little(superblock, 16, 4)
+    if logBlock < 9 || logBlock > 16 return 0
+    little(superblock, 36, 8) << logBlock
+}
+
+// Grows the F2FS of a data partition to fill it, when the partition is at
+// least 64 MiB larger than the file system.
+fn GrowData(device String) Result<void, String> {
+    const superblock = linux.ReadRange(device, 1024, 48) else error {
+        return .Err("open " + device + ": " + linux.Describe(error))
+    }
+    const used = F2FSBytes(superblock)
+    const partition = DevBytes(device)
+    if used == 0 || partition == 0 || used + 67108864 >= partition return .Ok
+    Logf(
+        "data partition " + device + ": growing f2fs from " + format.U64(
+            used >> 20
+        ) +
+        " to " + format.U64(partition >> 20) + " MiB"
+    )
+    const arguments = [text.Copy(device)]
+    const ran = runProgram(F2FSResizer(), arguments) else reason {
+        return .Err("resize.f2fs " + device + ": " + reason)
+    }
+    if ran.exitCode != 0 {
+        return .Err(
+            "resize.f2fs " + device + ": exit status " + format.I32(
+                ran.exitCode
+            ) + ": " +
+            tail(ran.output, 512)
+        )
+    }
+    .Ok
+}
+
+fn guardedName(name String) bool {
+    !skippedDevice(name) && !text.StartsWith(name, "nbd")
+}
+
+fn setReadOnly(device String) Result<void, String> {
+    const opened = linux.Open(device, .Read) else error {
+        return .Err(linux.Describe(error))
+    }
+    var one = builderOf(4)
+    putLittle(&one, 1, 4)
+    const flag = finished(&one)
+    const answer = opened.Control(4701, flag, 4) else error {
+        return .Err(linux.Describe(error))
+    }
+    discard answer
+    const state = fs.ReadTextSync(
+        "/sys/class/block/" + baseName(device) + "/ro",
+        16
+    ) else {
+        return .Err("cannot read the ro flag")
+    }
+    if Trim(state) != "1" return .Err("ro flag not set")
+    .Ok
+}
+
+fn blockNames() texts.List {
+    var names = texts.NewList()
+    const opened = fs.OpenDir("/sys/class/block") else {
+        return names
+    }
+    var reader = opened
+    var more = true
+    while more {
+        const next = reader.Next() else {
+            return names
+        }
+        match next {
+            None: {
+                more = false
+            }
+            Some(name): names.Append(text.Copy(name))
+        }
+    }
+    names
+}
+
+fn partitionNamed(names texts.List, wanted String) String {
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        const isPartition = PathExists(
+            "/sys/class/block/" + name + "/partition"
+        )
+        if isPartition && ueventValue(name, "PARTNAME") == wanted {
+            return "/dev/" + name
+        }
+        index += 1
+    }
+    ""
+}
+
+// Write-protects every block device except the partition named keep and its
+// disk, and returns how many devices it saw.
+fn GuardDisks(keep String) Result<i32, String> {
+    const names = blockNames()
+    const keepDevice = partitionNamed(names, keep)
+    if keepDevice == "" return .Err("no partition named " + keep + " yet")
+    const keepDisk = baseName(DiskOf(keepDevice))
+    var seen = 0
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !guardedName(name) continue
+        seen += 1
+        if "/dev/" + name == keepDevice || name == keepDisk continue
+        setReadOnly("/dev/" + name) else reason {
+            return .Err(name + " stays writable: " + reason)
+        }
+    }
+    .Ok(seen)
+}

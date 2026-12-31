@@ -1,0 +1,122 @@
+package main
+
+import atomcore
+import gojson
+import std.array
+import std.text
+import texts
+
+struct channel {
+    name String
+    feed String
+}
+
+// The feeds a person can choose from, and the file that holds the choice.
+struct channels {
+    list array.Array<channel>
+    file String
+
+    fn Clone(self) channels {
+        var list = array.New<channel>()
+        for one in self.list {
+            list.Push(channel {
+                name = text.Copy(one.name)
+                feed = text.Copy(one.feed)
+            })
+        }
+        channels { list file = text.Copy(self.file) }
+    }
+
+    fn has(self, name String) bool {
+        for one in self.list {
+            if one.name == name return true
+        }
+        false
+    }
+
+    // Returns the chosen channel, or the first one.
+    fn current(self) String {
+        if self.list.Len() == 0 return ""
+        const name = texts.TrimSpace(atomcore.TextOrNothing(self.file))
+        if self.has(name) return name
+        text.Copy(self.list[0].name)
+    }
+
+    fn feed(self) String {
+        const name = self.current()
+        for one in self.list {
+            if one.name == name return text.Copy(one.feed)
+        }
+        ""
+    }
+
+    fn choose(self, name String) Result<void, String> {
+        if self.list.Len() == 0 {
+            return .Err("no update channels configured")
+        }
+        if !self.has(name) {
+            return .Err("unknown channel " + texts.Quoted(name))
+        }
+        atomcore.MakeDirectories(atomcore.ParentOf(self.file))?
+        replaceFile(self.file, self.file + ".new", name + "\n")
+    }
+
+    // Tells what can be chosen, and why a choice failed.
+    fn encoded(self, failure String) String {
+        var writer = gojson.NewWriter()
+        writer.Open()
+        atomcore.WriteSomeWord(&writer, "channel", self.current())
+        writer.Key("channels")
+        writer.OpenList()
+        for one in self.list {
+            writer.Text(one.name)
+        }
+        writer.CloseList()
+        atomcore.WriteSomeWord(&writer, "error", failure)
+        writer.Close()
+        compact(writer)
+    }
+}
+
+fn noChannels() channels {
+    channels { list = array.New<channel>() file = "" }
+}
+
+fn validChannelName(name String) bool {
+    const size = text.ByteLen(name)
+    if size == 0 || size > 32 return false
+    for index in 0..size {
+        const byte = texts.ByteAt(name, index)
+        const letter = byte >= 97 && byte <= 122
+        const digit = byte >= 48 && byte <= 57
+        if !letter && !digit && byte != 45 return false
+    }
+    true
+}
+
+// Reads `name=url,name=url`.
+fn parseChannels(list String, file String) Result<channels, String> {
+    if list == "" return .Ok(noChannels())
+    if file == "" return .Err("--channels needs --channel-file")
+    var out = channels { list = array.New<channel>() file = text.Copy(file) }
+    const parts = texts.Split(list, 44)
+    for index in 0..parts.Len() {
+        const part = text.Copy(parts.At(index))
+        const halves = texts.Cut(part, "=")
+        const good = halves.Found && validChannelName(halves.Before) &&
+            halves.After != ""
+        if !good {
+            return .Err(
+                f"bad channel ${texts.Quoted(part)}, want name=url"
+            )
+        }
+        if out.has(halves.Before) {
+            return .Err(f"channel ${halves.Before} listed twice")
+        }
+        out.list.Push(channel {
+            name = text.Copy(halves.Before)
+            feed = text.Copy(halves.After)
+        })
+    }
+    .Ok(out)
+}

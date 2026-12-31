@@ -1,0 +1,275 @@
+package atomcore
+
+import std.text
+
+extern c fn tlsMethod() *u8 as TLS_client_method
+
+extern c fn contextNew(method *u8) *u8 as SSL_CTX_new
+
+extern c fn contextFree(context *u8) void as SSL_CTX_free
+
+extern c fn contextControl(
+    context *u8,
+    command i32,
+    value i64,
+    data *u8
+) i64 as SSL_CTX_ctrl
+
+extern c fn contextUsualPaths(
+    context *u8
+) i32 as SSL_CTX_set_default_verify_paths
+
+extern c fn contextLoad(
+    context *u8,
+    file *u8,
+    directory *u8
+) i32 as SSL_CTX_load_verify_locations
+
+extern c fn contextVerify(
+    context *u8,
+    mode i32,
+    callback *u8
+) void as SSL_CTX_set_verify
+
+extern c fn sessionNew(context *u8) *u8 as SSL_new
+
+extern c fn sessionFree(session *u8) void as SSL_free
+
+extern c fn sessionDescriptor(session *u8, descriptor i32) i32 as SSL_set_fd
+
+extern c fn sessionControl(
+    session *u8,
+    command i32,
+    value i64,
+    data *u8
+) i64 as SSL_ctrl
+
+extern c fn sessionHost(session *u8, name *u8) i32 as SSL_set1_host
+
+extern c fn sessionParameters(session *u8) *u8 as SSL_get0_param
+
+extern c fn parametersAddress(
+    parameters *u8,
+    address *u8
+) i32 as X509_VERIFY_PARAM_set1_ip_asc
+
+extern c fn sessionConnect(session *u8) i32 as SSL_connect
+
+extern c fn sessionRead(session *u8, data *u8, size i32) i32 as SSL_read
+
+extern c fn sessionWrite(session *u8, data *u8, size i32) i32 as SSL_write
+
+extern c fn sessionError(session *u8, answer i32) i32 as SSL_get_error
+
+extern c fn sessionVerdict(session *u8) i64 as SSL_get_verify_result
+
+extern c fn verdictWords(verdict i64) *u8 as X509_verify_cert_error_string
+
+extern c fn forgetErrors() void as ERR_clear_error
+
+fn authorityFiles() [4]String {
+    [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem"
+    ]
+}
+
+// The settings every TLS session of a client shares, with the
+// certificates it trusts.
+struct tlsContext {
+    address *u8
+
+    fn drop(&self) void {
+        // SAFETY: the context is freed once, by its owner.
+        unsafe {
+            contextFree(self.address)
+        }
+    }
+}
+
+fn trustedContext() Result<own tlsContext, String> {
+    var address = noAddress()
+    // SAFETY: the calls take the context just made, checked before use.
+    unsafe {
+        address = contextNew(tlsMethod())
+    }
+    if address == noAddress() return .Err("no TLS support")
+    const files = authorityFiles()
+    // SAFETY: the context is alive, and the names end with a zero.
+    unsafe {
+        discard contextControl(address, 123, 771, noAddress())
+        contextVerify(address, 1, noAddress())
+        discard contextUsualPaths(address)
+    }
+    for file in files {
+        if !Present(file) continue
+        const name = nativeText(file)
+        // SAFETY: the context is alive, and the name ends with a zero.
+        unsafe {
+            discard contextLoad(address, name.address, noAddress())
+        }
+        break
+    }
+    // SAFETY: a file that does not load leaves an error nobody reads.
+    unsafe {
+        forgetErrors()
+    }
+    .Ok(own tlsContext { address })
+}
+
+fn numericHost(host String) bool {
+    if text.Contains(host, ":") return true
+    for index in 0..text.ByteLen(host) {
+        const code = text.ByteAt(host, index) else {
+            return false
+        }
+        if code != 46 && (code < 48 || code > 57) return false
+    }
+    true
+}
+
+// A TLS session over a connected socket.
+struct tlsSession {
+    address *u8
+
+    fn drop(&self) void {
+        // SAFETY: the session is freed once, by its owner.
+        unsafe {
+            sessionFree(self.address)
+        }
+    }
+
+    // Reports whether there is a session: a plain connection has none.
+    fn live(self) bool {
+        self.address != noAddress()
+    }
+
+    // Asks once for bytes. Returns how many came, 0 at the end of the
+    // data, or -1 when none came in time.
+    fn receive(self, place *u8, room usize) Result<i64, String> {
+        const size = i32.From(room) else 262144
+        var answer i32 = 0
+        // SAFETY: the library writes at most `size` bytes at `place`.
+        unsafe {
+            answer = sessionRead(self.address, place, size)
+        }
+        if answer > 0 return .Ok(i64.From(answer))
+        match self.meaning(answer) {
+            1: .Ok(-1)
+            0: .Ok(0)
+            _: .Err("tls: connection broken")
+        }
+    }
+
+    fn send(self, data *u8, size usize) Result<void, String> {
+        const count = i32.From(size) else {
+            return .Err("tls: request too long")
+        }
+        var tries = 0
+        while tries < 60 {
+            var answer i32 = 0
+            // SAFETY: the library reads `count` bytes at `data`.
+            unsafe {
+                answer = sessionWrite(self.address, data, count)
+            }
+            if answer == count return .Ok
+            if self.meaning(answer) != 1 break
+            tries += 1
+        }
+        .Err("tls: write failed")
+    }
+
+    // Agrees on keys with the server and checks who it is.
+    fn greet(
+        self,
+        host String,
+        deadline i64,
+        &watch Watch
+    ) Result<void, String> {
+        while true {
+            var answer i32 = 0
+            // SAFETY: the session has a connected socket.
+            unsafe {
+                answer = sessionConnect(self.address)
+            }
+            if answer == 1 return .Ok
+            const meaning = self.meaning(answer)
+            // SAFETY: the errors belong to this thread.
+            unsafe {
+                forgetErrors()
+            }
+            if meaning != 1 {
+                const why = self.refusal()
+                if why == "" return .Err("tls: handshake failure")
+                return .Err(
+                    "tls: failed to verify certificate for " + host + ": " +
+                    why
+                )
+            }
+            if watch.Stopped() return .Err(stoppedWords)
+            if milliseconds() > deadline {
+                return .Err("net/http: TLS handshake timeout")
+            }
+        }
+        .Ok
+    }
+
+    // Tells what an answer that is not a success means: 1 to try again, 0
+    // the end of the data, -1 a failure.
+    fn meaning(self, answer i32) i32 {
+        var kind i32 = 0
+        // SAFETY: the session is alive.
+        unsafe {
+            kind = sessionError(self.address, answer)
+        }
+        // Wants to read or to write; the peer closed the session.
+        if kind == 2 || kind == 3 return 1
+        0 if kind == 6 else -1
+    }
+
+    // Says why the certificate of the server was refused, or nothing.
+    fn refusal(self) String {
+        var words = noAddress()
+        // SAFETY: the session is alive, and the words are never freed.
+        unsafe {
+            const verdict = sessionVerdict(self.address)
+            if verdict != 0 {
+                words = verdictWords(verdict)
+            }
+        }
+        textAt(words)
+    }
+}
+
+fn sessionOver(
+    context tlsContext,
+    descriptor i32,
+    host String
+) Result<own tlsSession, String> {
+    var address = noAddress()
+    // SAFETY: the context is alive.
+    unsafe {
+        address = sessionNew(context.address)
+    }
+    if address == noAddress() return .Err("no TLS session")
+    const session = own tlsSession { address }
+    const name = nativeText(host)
+    var set i32 = 0
+    // SAFETY: the session is alive, and the name ends with a zero.
+    unsafe {
+        if numericHost(host) {
+            const parameters = sessionParameters(address)
+            set = parametersAddress(parameters, name.address)
+        } else {
+            discard sessionControl(address, 55, 0, name.address)
+            set = sessionHost(address, name.address)
+        }
+        if set == 1 {
+            set = sessionDescriptor(address, descriptor)
+        }
+    }
+    if set != 1 return .Err("TLS session refused the host name")
+    .Ok(session)
+}

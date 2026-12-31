@@ -1,0 +1,946 @@
+package atomcore
+
+import linux
+import std.array
+import std.bytes
+import std.text
+import texts
+
+// Limits what neighbours may take from this computer.
+struct PeerLimits {
+    // Limits the connections at once.
+    Connections i32
+    // Limits the connections of one address.
+    PerAddress i32
+    // Limits the bytes sent in a second; 0 sets no limit.
+    UploadRate i64
+    // Limits the blocks one address gets in a minute.
+    BlocksPerMinute i32
+    // Limits the questions for the newest release, by address and hour.
+    ReleasesPerHour i32
+    // Counts the mistakes an address may make before it is shut out.
+    Strikes i32
+    // Holds how long it is shut out the first time, in milliseconds; each
+    // time doubles it.
+    Ban i64
+    // Limits that doubling.
+    MaxBan i64
+    // Holds how long the first words may take, in milliseconds.
+    Handshake i64
+    // Holds how long a connection may stay quiet, in milliseconds.
+    Idle i64
+}
+
+// Returns the usual limits.
+fn DefaultPeerLimits() PeerLimits {
+    PeerLimits {
+        Connections = 12
+        PerAddress = 2
+        UploadRate = 6_291_456
+        BlocksPerMinute = 24
+        ReleasesPerHour = 6
+        Strikes = 3
+        Ban = 60_000
+        MaxBan = 3_600_000
+        Handshake = 3_000
+        Idle = 15_000
+    }
+}
+
+// Decides who may ask, and when.
+contract PeerPolicy {
+    // Tells whether an address may ask at all.
+    fn Allows(self, host String) bool
+
+    // Tells whether the computer shares anything now.
+    fn Active(self) bool
+}
+
+// Shares with the computers of the same network, always.
+struct NeighboursOnly implements PeerPolicy {
+    // Tells whether anything is shared.
+    Sharing bool
+
+    // Allows the addresses of the local network.
+    fn Allows(self, host String) bool {
+        LocalNeighbour(host)
+    }
+
+    // Tells whether anything is shared.
+    fn Active(self) bool {
+        self.Sharing
+    }
+}
+
+fn privateAddress(host String) bool {
+    const parts = texts.Split(host, 46)
+    if parts.Len() != 4 {
+        const low = texts.Lower(host)
+        return text.StartsWith(low, "fc") || text.StartsWith(low, "fd") ||
+            text.StartsWith(low, "fe8") || text.StartsWith(low, "fe9") ||
+            text.StartsWith(low, "fea") || text.StartsWith(low, "feb")
+    }
+    const first = partNumber(parts.At(0)) else -1
+    const second = partNumber(parts.At(1)) else -1
+    if first == 10 return true
+    if first == 172 return second >= 16 && second < 32
+    first == 192 && second == 168 || first == 169 && second == 254
+}
+
+// Tells whether an address is of a computer on a network this one is on.
+fn LocalNeighbour(host String) bool {
+    if !privateAddress(host) return false
+    const name = linux.InterfaceReaching(bracketed(host))
+    name != "" && name != "lo"
+}
+
+fn bracketed(host String) String {
+    if text.Contains(host, ":") return f"[${host}]"
+    text.Copy(host)
+}
+
+// Takes the port off an address, and the brackets.
+fn hostOf(place String) String {
+    var end = text.ByteLen(place)
+    while end > 0 && texts.ByteAt(place, end - 1) != 58 {
+        end -= 1
+    }
+    if end == 0 return text.Copy(place)
+    var host = texts.Slice(place, 0, end - 1)
+    if text.StartsWith(host, "[") && text.EndsWith(host, "]") {
+        host = texts.Slice(host, 1, end - 2)
+    }
+    // An IPv4 address on a socket for both kinds.
+    if text.StartsWith(host, "::ffff:") && text.Contains(host, ".") {
+        return texts.Slice(host, 7, text.ByteLen(host))
+    }
+    host
+}
+
+// What is known of an address that asked before.
+struct visitor {
+    host String
+    connections i32
+    strikes i32
+    bans i32
+    bannedUntil i64
+    window i64
+    blocks i32
+    hour i64
+    releases i32
+    answered i64
+
+    // Tells whether nothing has to be remembered of it.
+    fn forgettable(self, now i64) bool {
+        self.connections == 0 && self.bannedUntil < now &&
+            now - self.hour > 3_600_000 && now - self.answered > 60_000
+    }
+}
+
+struct peerSession {
+    descriptor i32
+    host String
+    // Names the release once the hello was good.
+    release String
+    file i32
+    input own bytes.Bytes
+    output own nativeMemory
+    filled usize
+    sent usize
+    // Counts the bytes of the block that waits for its turn.
+    owed i64
+    deadline i64
+    closing bool
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.descriptor)
+        if self.file >= 0 {
+            linux.CloseDescriptor(self.file)
+        }
+    }
+
+    fn sending(self) bool {
+        self.sent < self.filled
+    }
+
+    fn queue(&self, data bytes.Bytes) void {
+        const size = LengthOf(data)
+        const count = usize.From(size)
+        self.output = memoryOf(count)
+        data.CopyToRaw(self.output.address, size) else {
+            panic("frame copy failed")
+        }
+        self.filled = count
+        self.sent = 0
+    }
+
+    // Sends what the socket takes. Returns false when the other side is
+    // gone.
+    fn push(&self) bool {
+        while self.sending() {
+            const place = self.output.at(self.sent)
+            const left = self.filled - self.sent
+            var answer isize = 0
+            // SAFETY: the kernel reads the bytes left in the memory.
+            unsafe {
+                answer = syscall("write", self.descriptor, place, left)
+            }
+            if answer < 0 {
+                const code = kernelError(answer)
+                if code == 4 continue
+                return code == 11
+            }
+            const put = usize.From(answer) else 0
+            self.sent += put
+        }
+        true
+    }
+}
+
+const listenerToken u64 = 1
+
+const groupToken u64 = 2
+
+const firstSession u64 = 16
+
+fn tokenOf(descriptor i32) u64 {
+    const number = u64.From(descriptor) else 0
+    firstSession + number
+}
+
+// Gives the releases of this computer to its neighbours. It never waits:
+// `Step` does what is ready, and `Descriptor` can be watched by the loop
+// of a program.
+struct PeerServer {
+    // Limits what neighbours take.
+    Limits PeerLimits
+    // Decides who may ask.
+    Policy own PeerPolicy
+    // Moves the clock on, in milliseconds.
+    Ahead i64
+    // Holds the port that answers name.
+    Port u32
+    // Limits how often one address is answered, in milliseconds.
+    PerAsker i64
+    // Limits the answers in a second.
+    PerSecond i32
+    // Counts the bytes of blocks sent so far.
+    Served i64
+    releases array.Array<PeerRelease>
+    visitors array.Array<visitor>
+    sessions array.Array<own peerSession>
+    poller own linux.Poller
+    listener i32
+    group i32
+    have f64
+    refilled i64
+    second i64
+    answers i32
+
+    fn drop(&self) void {
+        self.Close()
+    }
+
+    fn now(self) i64 {
+        milliseconds() + self.Ahead
+    }
+
+    // Returns the descriptor that is ready when `Step` has work.
+    fn Descriptor(self) i32 {
+        self.poller.Descriptor()
+    }
+
+    // Offers a release.
+    fn Offer(&self, $release PeerRelease) void {
+        self.Withdraw(release.ID)
+        self.releases.Push($release)
+    }
+
+    // Stops offering a release.
+    fn Withdraw(&self, id String) void {
+        var index usize = 0
+        while index < self.releases.Len() {
+            if self.releases[index].ID == id {
+                discard self.releases.Remove(index)
+                continue
+            }
+            index += 1
+        }
+    }
+
+    fn placeOf(self, id String) Option<usize> {
+        for index in 0..self.releases.Len() {
+            if self.releases[index].ID == id return .Some(index)
+        }
+        .None
+    }
+
+    fn newest(self) Option<usize> {
+        var best Option<usize> = .None
+        var version = ""
+        for index in 0..self.releases.Len() {
+            const candidate = text.Copy(self.releases[index].Version)
+            if best.IsNone() || Newer(candidate, version) {
+                best = .Some(index)
+                version = candidate
+            }
+        }
+        best
+    }
+
+    fn visitorAt(&self, host String) usize {
+        for index in 0..self.visitors.Len() {
+            if self.visitors[index].host == host return index
+        }
+        if self.visitors.Len() > 4096 {
+            self.forgetVisitors()
+        }
+        self.visitors.Push(visitor {
+            host = text.Copy(host)
+            connections = 0
+            strikes = 0
+            bans = 0
+            bannedUntil = 0
+            window = 0
+            blocks = 0
+            hour = 0
+            releases = 0
+            answered = -3_600_000
+        })
+        self.visitors.Len() - 1
+    }
+
+    // Drops the addresses nothing has to be remembered of.
+    fn forgetVisitors(&self) void {
+        const now = self.now()
+        var index usize = 0
+        while index < self.visitors.Len() {
+            if self.visitors[index].forgettable(now) {
+                discard self.visitors.SwapRemove(index)
+                continue
+            }
+            index += 1
+        }
+    }
+
+    // Counts a mistake, and shuts the address out after too many.
+    fn strike(&self, host String) void {
+        const place = self.visitorAt(host)
+        self.visitors[place].strikes += 1
+        if self.visitors[place].strikes < self.Limits.Strikes return
+        var ban = self.Limits.Ban
+        for _ in 0..self.visitors[place].bans {
+            if ban < self.Limits.MaxBan {
+                ban = ban * 2
+            }
+        }
+        if ban > self.Limits.MaxBan {
+            ban = self.Limits.MaxBan
+        }
+        self.visitors[place].bans += 1
+        self.visitors[place].strikes = 0
+        self.visitors[place].bannedUntil = self.now() + ban
+    }
+
+    // Tells whether an address is shut out.
+    fn Banned(self, host String) bool {
+        for one in self.visitors {
+            if one.host == host return self.now() < one.bannedUntil
+        }
+        false
+    }
+
+    fn mayTakeRelease(&self, host String) bool {
+        const place = self.visitorAt(host)
+        const now = self.now()
+        if now - self.visitors[place].hour >= 3_600_000 {
+            self.visitors[place].hour = now
+            self.visitors[place].releases = 0
+        }
+        self.visitors[place].releases += 1
+        self.visitors[place].releases <= self.Limits.ReleasesPerHour
+    }
+
+    fn mayTakeBlock(&self, host String) bool {
+        const place = self.visitorAt(host)
+        const now = self.now()
+        if now - self.visitors[place].window >= 60_000 {
+            self.visitors[place].window = now
+            self.visitors[place].blocks = 0
+        }
+        self.visitors[place].blocks += 1
+        self.visitors[place].blocks <= self.Limits.BlocksPerMinute
+    }
+
+    fn admits(&self, host String) bool {
+        if !self.Policy.Active() || !self.Policy.Allows(host) return false
+        if self.Banned(host) return false
+        const place = self.visitorAt(host)
+        if self.visitors[place].connections >= self.Limits.PerAddress {
+            return false
+        }
+        const open = i32.From(self.sessions.Len()) else 0
+        if open >= self.Limits.Connections return false
+        self.visitors[place].connections += 1
+        true
+    }
+
+    // Answers a computer that looks for a release, or keeps quiet.
+    fn Answer(
+        &self,
+        packet bytes.Bytes,
+        host String
+    ) Option<own bytes.Bytes> {
+        const asked = askIn(packet)?
+        if !self.Policy.Allows(host) || !self.Policy.Active() return .None
+        const place = if asked == "" {
+            self.newest()
+        } else {
+            self.placeOf(asked)
+        }
+        const found = place?
+        const now = self.now()
+        const who = self.visitorAt(host)
+        if now - self.visitors[who].answered < self.PerAsker return .None
+        if now - self.second >= 1000 {
+            self.second = now
+            self.answers = 0
+        }
+        if self.answers >= self.PerSecond return .None
+        self.answers += 1
+        self.visitors[who].answered = now
+        .Some(havePacket(self.releases[found].ID, self.Port))
+    }
+
+    // Listens for neighbours on a port, 0 for any.
+    fn Listen(&self, port u32) Result<void, String> {
+        const descriptor = linux.ListenInternet(f":${port}") else error {
+            const words = linux.ErrorText(linux.ErrorNumber(error))
+            return .Err(f"listen tcp :${port}: bind: ${words}")
+        }
+        self.listener = descriptor
+        const place = linux.LocalAddress(descriptor) else ""
+        const number = portOf(place)
+        self.Port = number
+        nonblocking(descriptor)
+        watched(self.poller, descriptor, listenerToken)
+    }
+
+    // Listens for the computers that look for a release.
+    fn JoinGroup(&self) Result<void, String> {
+        const descriptor = joinedGroup()?
+        self.group = descriptor
+        watched(self.poller, descriptor, groupToken)
+    }
+
+    // Closes every connection and stops listening.
+    fn Close(&self) void {
+        while self.sessions.Len() > 0 {
+            self.end(self.sessions.Len() - 1)
+        }
+        if self.listener >= 0 {
+            linux.CloseDescriptor(self.listener)
+            self.listener = -1
+        }
+        if self.group >= 0 {
+            linux.CloseDescriptor(self.group)
+            self.group = -1
+        }
+    }
+
+    // Does everything that is ready.
+    fn Step(&self) void {
+        // A crowd of events must not keep the program from its other work.
+        for _ in 0..64 {
+            const ready = self.poller.Wait(0) else {
+                break
+            }
+            if ready.TimedOut break
+            if ready.Token == listenerToken {
+                self.accept()
+                continue
+            }
+            if ready.Token == groupToken {
+                self.hear()
+                continue
+            }
+            self.serve(ready.Token, ready.Writable)
+        }
+        self.expire()
+    }
+
+    // Returns how many milliseconds `Step` can wait for, or -1.
+    fn Pause(self) i64 {
+        var least i64 = -1
+        const now = self.now()
+        for index in 0..self.sessions.Len() {
+            var left = self.sessions[index].deadline - now
+            if self.sessions[index].owed > 0 {
+                const turn = self.turnFor(self.sessions[index].owed)
+                left = turn if turn < left else left
+            }
+            if left < 0 {
+                left = 0
+            }
+            if least < 0 || left < least {
+                least = left
+            }
+        }
+        least
+    }
+
+    fn accept(&self) void {
+        const taken = linux.Accept(self.listener) else {
+            return
+        }
+        const descriptor = taken.Descriptor
+        const host = hostOf(remotePlace(descriptor))
+        if !self.admits(host) {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        nonblocking(descriptor)
+        self.sessions.Push(own peerSession {
+            descriptor
+            host
+            release = ""
+            file = -1
+            input = bytes.FromText("")
+            output = memoryOf(1)
+            filled = 0
+            sent = 0
+            owed = 0
+            deadline = self.now() + self.Limits.Handshake
+            closing = false
+        })
+        const token = tokenOf(descriptor)
+        watched(self.poller, descriptor, token) else {
+            self.end(self.sessions.Len() - 1)
+            return
+        }
+    }
+
+    fn hear(&self) void {
+        const came = linux.ReceiveFrom(self.group, 512) else {
+            return
+        }
+        const answer = self.Answer(came.Data, hostOf(came.From)) else {
+            return
+        }
+        linux.SendTo(self.group, came.From, answer) else {
+            // The other side asks again.
+            return
+        }
+    }
+
+    fn end(&self, index usize) void {
+        const host = text.Copy(self.sessions[index].host)
+        const descriptor = self.sessions[index].descriptor
+        match self.poller.Forget(descriptor) {
+            Ok: {}
+            // Closing the descriptor ends the watch as well.
+            Err(_): {}
+        }
+        discard self.sessions.Remove(index)
+        const place = self.visitorAt(host)
+        self.visitors[place].connections -= 1
+    }
+
+    fn fault(&self, index usize) void {
+        const host = text.Copy(self.sessions[index].host)
+        self.strike(host)
+        self.end(index)
+    }
+
+    fn sessionOf(self, token u64) Option<usize> {
+        for index in 0..self.sessions.Len() {
+            const descriptor = self.sessions[index].descriptor
+            if tokenOf(descriptor) == token return .Some(index)
+        }
+        .None
+    }
+
+    fn serve(&self, token u64, writable bool) void {
+        const index = self.sessionOf(token) else {
+            return
+        }
+        if writable {
+            self.flush(index)
+            return
+        }
+        const descriptor = self.sessions[index].descriptor
+        const came = linux.ReadSome(descriptor, 512) else error {
+            if linux.NothingYet(error) return
+            self.fault(index)
+            return
+        }
+        if LengthOf(came) == 0 {
+            // Leaving between two questions is polite.
+            const greeted = self.sessions[index].release != ""
+            const between = LengthOf(self.sessions[index].input) == 0
+            if greeted && between {
+                self.end(index)
+            } else {
+                self.fault(index)
+            }
+            return
+        }
+        var input = newWords()
+        input.put(self.sessions[index].input)
+        input.put(came)
+        self.sessions[index].input = input.done()
+        self.advance(index)
+    }
+
+    // Answers the next question, once it is whole and nothing is being
+    // sent.
+    fn advance(&self, index usize) void {
+        const busy = self.sessions[index].sending() ||
+            self.sessions[index].owed > 0
+        if busy {
+            if LengthOf(self.sessions[index].input) > 4096 {
+                self.fault(index)
+            }
+            return
+        }
+        const input = CopyOf(self.sessions[index].input)
+        const size = LengthOf(input)
+        if size < 5 return
+        const count = bigAt(input, 1, 4)
+        if count > maxPeerRequest {
+            self.fault(index)
+            return
+        }
+        if size < 5 + count return
+        const payload = input.Slice(5, 5 + count) else {
+            return
+        }
+        const rest = input.Slice(5 + count, size) else {
+            return
+        }
+        self.sessions[index].input = rest
+        const kind = input.At(0) else 0
+        if self.sessions[index].release == "" {
+            self.greet(index, kind, payload)
+            return
+        }
+        self.give(index, kind, payload)
+    }
+
+    // Sends the last words of a connection.
+    fn conclude(&self, index usize, $words own bytes.Bytes) void {
+        self.sessions[index].closing = true
+        self.sessions[index].queue(words)
+        self.flush(index)
+    }
+
+    fn greet(&self, index usize, kind u64, payload bytes.Bytes) void {
+        const host = text.Copy(self.sessions[index].host)
+        const asked = helloIn(payload) else {
+            self.fault(index)
+            return
+        }
+        if kind != peerHello {
+            self.fault(index)
+            return
+        }
+        if asked == "" {
+            self.tellNewest(index, host)
+            return
+        }
+        const place = self.placeOf(asked) else {
+            self.strike(host)
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        const path = text.Copy(self.releases[place].Path)
+        const file = linux.OpenFile(path, linux.ReadOnlyFlag(), 0) else {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        self.sessions[index].file = file
+        self.sessions[index].release = asked
+        self.sessions[index].deadline = self.now() + self.Limits.Idle
+        self.sessions[index].queue(emptyFrame(peerAccept))
+        self.flush(index)
+    }
+
+    fn tellNewest(&self, index usize, host String) void {
+        const place = self.newest() else {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        if !self.mayTakeRelease(host) {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        const proof = EncodeProof(self.releases[place].Proof)
+        self.conclude(index, frame(peerRelease, proof))
+    }
+
+    fn give(&self, index usize, kind u64, payload bytes.Bytes) void {
+        const host = text.Copy(self.sessions[index].host)
+        const number = bigAt(payload, 0, 4)
+        if kind != peerBlock || LengthOf(payload) != 4 {
+            self.fault(index)
+            return
+        }
+        const id = text.Copy(self.sessions[index].release)
+        const place = self.placeOf(id) else {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        const count = u64.From(self.releases[place].Blocks.Len()) else 0
+        if number >= count {
+            self.fault(index)
+            return
+        }
+        if !self.Policy.Active() || !self.mayTakeBlock(host) {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        const size = self.releases[place].BlockSize
+        const at = i32.From(number) else 0
+        const want = text.Copy(self.releases[place].Blocks.At(at))
+        const file = self.sessions[index].file
+        const data = linux.ReadAt(file, number * size, size) else {
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        if HexSum(data) != want {
+            self.Withdraw(id)
+            self.conclude(index, emptyFrame(peerRefuse))
+            return
+        }
+        self.load(index, number, data)
+        self.sessions[index].deadline = self.now() + self.Limits.Idle
+        const owed = i64.From(LengthOf(data)) else 0
+        self.sessions[index].owed = owed
+        self.release(index)
+    }
+
+    // Puts a block with its head where it is sent from, held back until
+    // its turn.
+    fn load(&self, index usize, number u64, data bytes.Bytes) void {
+        const size = LengthOf(data)
+        var head = newWords()
+        head.u8(peerData)
+        head.u32(size + 4)
+        head.u32(number)
+        const whole = usize.From(size + 9)
+        self.sessions[index].output = memoryOf(whole)
+        const words = head.done()
+        const start = self.sessions[index].output.address
+        words.CopyToRaw(start, 9) else {
+            panic("frame copy failed")
+        }
+        const body = self.sessions[index].output.at(9)
+        data.CopyToRaw(body, size) else {
+            panic("frame copy failed")
+        }
+        self.sessions[index].filled = 0
+        self.sessions[index].sent = 0
+    }
+
+    // Counts the milliseconds until so many bytes may be sent.
+    fn turnFor(self, count i64) i64 {
+        if self.Limits.UploadRate <= 0 return 0
+        const rate = f64.From(self.Limits.UploadRate) else 1.0
+        const passed = f64.From(self.now() - self.refilled) else 0.0
+        const burst = f64.From(BlockSize()) else 0.0
+        const asked = f64.From(count) else 0.0
+        const need = asked if asked < burst else burst
+        const missing = need - self.have - passed * rate / 1000.0
+        if missing <= 0.0 return 0
+        const pause = i64.From(missing * 1000.0 / rate) else 0
+        pause + 1
+    }
+
+    // Sends the block that waits, when its turn has come.
+    fn release(&self, index usize) void {
+        const owed = self.sessions[index].owed
+        if owed <= 0 || self.turnFor(owed) > 0 return
+        self.pay(owed)
+        const whole = self.sessions[index].output.size
+        self.sessions[index].owed = 0
+        self.sessions[index].filled = whole
+        self.sessions[index].deadline = self.now() + self.Limits.Idle
+        self.Served += owed
+        self.flush(index)
+    }
+
+    fn pay(&self, count i64) void {
+        if self.Limits.UploadRate <= 0 return
+        const now = self.now()
+        const rate = f64.From(self.Limits.UploadRate) else 1.0
+        const passed = f64.From(now - self.refilled) else 0.0
+        const burst = f64.From(BlockSize()) else 0.0
+        const full = self.have + passed * rate / 1000.0
+        const spent = f64.From(count) else 0.0
+        self.have = (full if full < burst else burst) - spent
+        self.refilled = now
+    }
+
+    fn flush(&self, index usize) void {
+        if !self.sessions[index].push() {
+            self.end(index)
+            return
+        }
+        const descriptor = self.sessions[index].descriptor
+        const more = self.sessions[index].sending()
+        const token = tokenOf(descriptor)
+        self.poller.WatchWritable(descriptor, token, more) else {
+            self.end(index)
+            return
+        }
+        if more return
+        if self.sessions[index].closing {
+            self.end(index)
+            return
+        }
+        self.sessions[index].output = memoryOf(1)
+        self.sessions[index].deadline = self.now() + self.Limits.Idle
+        self.advance(index)
+    }
+
+    // Sends the blocks whose turn has come and closes what is too slow.
+    fn expire(&self) void {
+        var index = self.sessions.Len()
+        while index > 0 {
+            index -= 1
+            if index >= self.sessions.Len() continue
+            if self.sessions[index].owed > 0 {
+                self.release(index)
+                if index >= self.sessions.Len() continue
+            }
+            if self.now() < self.sessions[index].deadline continue
+            const blameless = self.sessions[index].sending() ||
+                self.sessions[index].owed > 0
+            if blameless {
+                self.end(index)
+            } else {
+                self.fault(index)
+            }
+        }
+    }
+}
+
+// Makes a server that offers nothing yet.
+fn NewPeerServer(
+    limits PeerLimits,
+    $policy own PeerPolicy
+) Result<own PeerServer, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err(linux.ErrorText(linux.ErrorNumber(error)))
+    }
+    const burst = f64.From(BlockSize()) else 0.0
+    .Ok(own PeerServer {
+        Limits = limits
+        Policy = policy
+        Ahead = 0
+        Port = PeerPort
+        PerAsker = 10_000
+        PerSecond = 10
+        Served = 0
+        releases = array.New<PeerRelease>()
+        visitors = array.New<visitor>()
+        sessions = array.New<own peerSession>()
+        poller
+        listener = -1
+        group = -1
+        have = burst
+        refilled = milliseconds()
+        second = 0
+        answers = 0
+    })
+}
+
+fn portOf(place String) u32 {
+    var end = text.ByteLen(place)
+    const size = end
+    while end > 0 && texts.ByteAt(place, end - 1) != 58 {
+        end -= 1
+    }
+    const digits = texts.Slice(place, end, size)
+    const number = texts.ParseUnsigned(digits, 10, 16) else 0
+    const port = u32.From(number) else 0
+    port
+}
+
+fn nonblocking(descriptor i32) void {
+    // SAFETY: no pointer is passed; 2050 is O_NONBLOCK and O_RDWR.
+    unsafe {
+        discard syscall("fcntl", descriptor, 4, 2050)
+    }
+}
+
+// Tells who is at the other end of a connection.
+fn remotePlace(descriptor i32) String {
+    const address = memoryOf(128)
+    const size = memoryOf(4)
+    var answer isize = 0
+    var length u32 = 0
+    // SAFETY: the kernel writes at most the 128 bytes the length says.
+    unsafe {
+        *(pointerCast<*u32>(size.address)) = 128
+        answer = syscall(
+            "getpeername",
+            descriptor,
+            address.address,
+            size.address
+        )
+        length = *(pointerCast<*u32>(size.address))
+    }
+    if answer < 0 return ""
+    numericPlace(address.address, length)
+}
+
+// Opens a socket that hears the group.
+fn joinedGroup() Result<i32, String> {
+    var descriptor isize = 0
+    const address = memoryOf(16)
+    const member = memoryOf(8)
+    const one = memoryOf(4)
+    // SAFETY: a UDP socket is asked for; no pointer is passed.
+    unsafe {
+        descriptor = syscall("socket", 2, 526338, 0)
+    }
+    if descriptor < 0 {
+        return .Err(
+            "listen udp: " + linux.ErrorText(kernelError(descriptor))
+        )
+    }
+    const socket = i32.From(descriptor) else -1
+    // The group and its port, and any interface.
+    const head = [2, 0, 30, 34, 239, 255, 77, 13]
+    var answer isize = 0
+    // SAFETY: the memories are a struct sockaddr_in, a struct ip_mreq and
+    // an int, filled before the kernel reads them.
+    unsafe {
+        const eight usize = 8
+        for index in 0..eight {
+            const byte = u8.From(head[index]) else 0
+            *(address.at(index)) = byte
+            *(address.at(index + 8)) = 0
+            *(member.at(index)) = 0
+        }
+        for index in 0..eight / 2 {
+            const byte = u8.From(head[index + 4]) else 0
+            *(member.at(index)) = byte
+        }
+        *(pointerCast<*u32>(one.address)) = 1
+        discard syscall("setsockopt", socket, 1, 2, one.address, 4)
+        answer = syscall("bind", socket, address.address, 16)
+        if answer == 0 {
+            answer = syscall("setsockopt", socket, 0, 35, member.address, 8)
+        }
+    }
+    if answer < 0 {
+        linux.CloseDescriptor(socket)
+        return .Err(
+            f"listen udp ${PeerGroup}: " +
+            linux.ErrorText(kernelError(answer))
+        )
+    }
+    .Ok(socket)
+}

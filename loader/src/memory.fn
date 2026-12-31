@@ -1,0 +1,213 @@
+package loader
+
+import std.text
+
+// A stretch of raw memory of known length. Reading past the end gives zero
+// and writing past it does nothing, so no other address is ever touched.
+struct region {
+    base *u8
+    size usize
+}
+
+fn noAddress() *u8 {
+    // SAFETY: the null address is only carried, never read.
+    unsafe {
+        return null<*u8>()
+    }
+}
+
+fn emptyRegion() region {
+    region { base = noAddress() size = 0 }
+}
+
+fn regionOf(&bytes [u8]) region {
+    const size = len(bytes)
+    var base = noAddress()
+    // SAFETY: the pointer is used with the length of the same storage.
+    unsafe {
+        base = bytes.pointer
+    }
+    region { base = base size = size }
+}
+
+fn byteAt(memory region, at usize) u8 {
+    if at >= memory.size return 0
+    var found u8 = 0
+    // SAFETY: the index was checked against the length above.
+    unsafe {
+        found = *(memory.base + at)
+    }
+    found
+}
+
+fn putByte(memory region, at usize, value u8) void {
+    if at >= memory.size return
+    // SAFETY: the index was checked against the length above.
+    unsafe {
+        *(memory.base + at) = value
+    }
+}
+
+// Returns the bytes from start up to end, as far as they exist.
+fn part(memory region, start usize, end usize) region {
+    const last = end if end < memory.size else memory.size
+    const first = start if start < last else last
+    var base = memory.base
+    // SAFETY: first is not past the end of the stretch.
+    unsafe {
+        base = memory.base + first
+    }
+    region { base = base size = last - first }
+}
+
+fn after(memory region, start usize) region {
+    part(memory, start, memory.size)
+}
+
+fn copyAt(target region, at usize, source region) void {
+    const place = after(target, at)
+    const size = source.size if source.size < place.size else place.size
+    if size == 0 return
+    // SAFETY: size fits both stretches, and callers never overlap them.
+    unsafe {
+        copyMemory(
+            pointerCast<*void>(place.base),
+            pointerCast<*const void>(source.base),
+            size
+        )
+    }
+}
+
+fn clear(target region) void {
+    if target.size == 0 return
+    // SAFETY: the length belongs to the stretch.
+    unsafe {
+        setMemory(pointerCast<*void>(target.base), 0, target.size)
+    }
+}
+
+fn sameBytes(left region, right region) bool {
+    if left.size != right.size return false
+    var at usize = 0
+    while at < left.size {
+        if byteAt(left, at) != byteAt(right, at) return false
+        at += 1
+    }
+    true
+}
+
+fn little(memory region, at usize, count usize) u64 {
+    var out u64 = 0
+    var left = count
+    while left > 0 {
+        left -= 1
+        out = (out << 8) | u64.From(byteAt(memory, at + left))
+    }
+    out
+}
+
+fn big(memory region, at usize, count usize) u64 {
+    var out u64 = 0
+    var index usize = 0
+    while index < count {
+        out = (out << 8) | u64.From(byteAt(memory, at + index))
+        index += 1
+    }
+    out
+}
+
+fn putLittle(memory region, at usize, count usize, value u64) void {
+    var rest = value
+    var index usize = 0
+    while index < count {
+        putByte(memory, at + index, lowByte(rest))
+        rest = rest >> 8
+        index += 1
+    }
+}
+
+fn putBig(memory region, at usize, count usize, value u64) void {
+    var rest = value
+    var left = count
+    while left > 0 {
+        left -= 1
+        putByte(memory, at + left, lowByte(rest))
+        rest = rest >> 8
+    }
+}
+
+fn lowByte(value u64) u8 {
+    const byte = u8.From(value & 255) else {
+        return 0
+    }
+    byte
+}
+
+// Sizes and addresses have 64 bits on every machine this program starts, so
+// the number is read as it is. The language converts between the two in a
+// different way on each target.
+fn sizeFrom(value u64) usize {
+    var copy = value
+    var out usize = 0
+    // SAFETY: both types take eight bytes, and the copy lives here.
+    unsafe {
+        out = *pointerCast<*const usize>(addressOf(copy))
+    }
+    out
+}
+
+fn lengthOf(value String) usize {
+    sizeFrom(text.ByteLen(value))
+}
+
+fn letterAt(value String, at usize) u8 {
+    const letter = text.ByteAt(value, u64.From(at)) else {
+        return 0
+    }
+    lowByte(letter)
+}
+
+fn putText(memory region, at usize, value String) usize {
+    const size = lengthOf(value)
+    var index usize = 0
+    while index < size {
+        putByte(memory, at + index, letterAt(value, index))
+        index += 1
+    }
+    at + size
+}
+
+// Reports whether the text stands at this place.
+fn holds(memory region, at usize, value String) bool {
+    const size = lengthOf(value)
+    if at > memory.size || memory.size - at < size return false
+    var index usize = 0
+    while index < size {
+        if byteAt(memory, at + index) != letterAt(value, index) return false
+        index += 1
+    }
+    true
+}
+
+fn isText(memory region, value String) bool {
+    memory.size == lengthOf(value) && holds(memory, 0, value)
+}
+
+// Finds a text from a place on. Returns the size when it is not there.
+fn find(memory region, from usize, value String) usize {
+    var at = from
+    while at < memory.size {
+        if holds(memory, at, value) return at
+        at += 1
+    }
+    memory.size
+}
+
+fn findByte(memory region, from usize, value u8) usize {
+    var at = from
+    while at < memory.size {
+        if byteAt(memory, at) == value return at
+        at += 1
+    }
+    memory.size
+}

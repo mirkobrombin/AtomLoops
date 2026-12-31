@@ -1,0 +1,150 @@
+package loader
+
+fn putHex(target region, at usize, value u8) usize {
+    const digits = "0123456789abcdef"
+    putByte(target, at, letterAt(digits, sizeFrom(u64.From(value >> 4))))
+    putByte(target, at + 1, letterAt(digits, sizeFrom(u64.From(value & 15))))
+    at + 2
+}
+
+// The order in which a text names the bytes of an identifier.
+fn identifierOrder() [16]usize {
+    [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+}
+
+// Writes an identifier as text.
+fn formatIdentifier(target region, identifier region) void {
+    var at usize = 0
+    var index usize = 0
+    for place in identifierOrder() {
+        if index == 4 || index == 6 || index == 8 || index == 10 {
+            putByte(target, at, 45)
+            at += 1
+        }
+        at = putHex(target, at, byteAt(identifier, place))
+        index += 1
+    }
+}
+
+// Reads the text of an identifier into the order GPT keeps on the disk.
+fn parseIdentifier(value region) Option< [16]u8> {
+    var out [16]u8 = [0; 16]
+    var count usize = 0
+    var at usize = 0
+    const order = identifierOrder()
+    while at < value.size {
+        if byteAt(value, at) == 45 {
+            at += 1
+        } else {
+            const high = nibbleOf(byteAt(value, at))
+            const low = nibbleOf(byteAt(value, at + 1))
+            if high > 15 || low > 15 || count >= 16 return .None
+            out[order[count]] = lowByte(high * 16 + low)
+            count += 1
+            at += 2
+        }
+    }
+    if count != 16 return .None
+    .Some(out)
+}
+
+// Reads the header of a step of a device path and lends the whole step.
+fn stepAt(start *u8) region {
+    const head = region { base = start size = 4 }
+    const size = sizeFrom(little(head, 2, 2))
+    region { base = start size = size if size >= 4 else 4 }
+}
+
+fn endsPath(step region) bool {
+    byteAt(step, 0) == 127
+}
+
+// Reports whether a step names a partition of a GPT disk.
+fn namesPartition(step region) bool {
+    step.size >= 42 && byteAt(step, 0) == 4 && byteAt(step, 1) == 1 &&
+        byteAt(step, 41) == 2
+}
+
+fn nextStep(step region) *u8 {
+    after(step, step.size).base
+}
+
+fn pathOf(m machine, handle *void) *u8 {
+    const found = offered(m, handle, devicePathKind())
+    var start = noAddress()
+    // SAFETY: a device path is read as bytes.
+    unsafe {
+        start = pointerCast<*u8>(found)
+    }
+    start
+}
+
+// Tells the running system which partition it started from.
+fn exportPartition(m machine) void {
+    const start = pathOf(m, deviceOf(m))
+    if isNull(start) return
+    var step = stepAt(start)
+    while !endsPath(step) {
+        if namesPartition(step) {
+            var plain [37]u8 = [0; 37]
+            formatIdentifier(regionOf(&plain), part(step, 24, 40))
+            var wide [74]u8 = [0; 74]
+            const value = regionOf(&wide)
+            var at usize = 0
+            while at < 37 {
+                putByte(value, at * 2, plain[at])
+                at += 1
+            }
+            const name = "LoaderDevicePartUUID"
+            setVariable(m, name, loaderVariables(), value)
+            return
+        }
+        step = stepAt(nextStep(step))
+    }
+}
+
+// Finds the disk of a partition by its identifier.
+fn partitionDevice(m machine, wanted region) *blockDevice {
+    const list = handlesOf(m, blockDeviceKind())
+    var index usize = 0
+    while index < list.count {
+        const device = partitionOn(m, handleAt(list, index), wanted)
+        if !isNull(device) return device
+        index += 1
+    }
+    noDevice()
+}
+
+// Returns the disk behind a handle when it is this partition.
+fn partitionOn(m machine, handle *void, wanted region) *blockDevice {
+    const found = offered(m, handle, blockDeviceKind())
+    const start = pathOf(m, handle)
+    if isNull(found) || isNull(start) return noDevice()
+    if !endsWith(start, wanted) return noDevice()
+    // SAFETY: the interface is live.
+    unsafe {
+        const device = pointerCast<*blockDevice>(found)
+        const media = pointerCast<*blockMedia>((*device).media)
+        if (*media).partition != 0 return device
+    }
+    noDevice()
+}
+
+// Reports whether the last step of a path is this partition.
+fn endsWith(start *u8, wanted region) bool {
+    var step = stepAt(start)
+    var matches = false
+    while !endsPath(step) {
+        matches = namesPartition(step) &&
+            sameBytes(part(step, 24, 40), wanted)
+        step = stepAt(nextStep(step))
+    }
+    matches
+}
+
+fn noDevice() *blockDevice {
+    // SAFETY: the null address is only carried, never read.
+    unsafe {
+        return null<*blockDevice>()
+    }
+}

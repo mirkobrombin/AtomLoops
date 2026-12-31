@@ -1,0 +1,120 @@
+package atomcore
+
+import std.bytes
+import texts
+
+extern c fn allocateNative(size usize) *void as malloc
+
+extern c fn releaseNative(memory *void) void as free
+
+// Returns the address of nothing.
+fn noAddress() *u8 {
+    // SAFETY: a null address is only compared, or given to C as nothing.
+    unsafe {
+        return null<*u8>()
+    }
+}
+
+fn within(fits bool) void {
+    if !fits {
+        panic("range past the end of the memory")
+    }
+}
+
+fn copyAt(address *u8, count usize) own bytes.Bytes {
+    const copy = bytes.CopyFromRaw(address, u64.From(count)) else {
+        panic("out of memory")
+    }
+    copy
+}
+
+// Memory that C functions and the kernel read and write.
+struct nativeMemory {
+    address *u8
+    size usize
+
+    fn drop(&self) void {
+        // SAFETY: the memory came from malloc and is released once.
+        unsafe {
+            releaseNative(pointerCast<*void>(self.address))
+        }
+    }
+
+    // Returns the address of a byte; the offset has to lie inside.
+    fn at(self, offset usize) *u8 {
+        within(offset <= self.size)
+        var place = self.address
+        // SAFETY: the offset was checked just above.
+        unsafe {
+            place = self.address + offset
+        }
+        place
+    }
+
+    fn byte(self, offset usize) u8 {
+        within(offset < self.size)
+        var value u8 = 0
+        // SAFETY: the offset was checked just above.
+        unsafe {
+            value = *(self.address + offset)
+        }
+        value
+    }
+
+    // Copies a range out.
+    fn copied(self, start usize, count usize) own bytes.Bytes {
+        within(start + count <= self.size)
+        copyAt(self.at(start), count)
+    }
+}
+
+fn memoryOf(size usize) own nativeMemory {
+    var address = noAddress()
+    // SAFETY: malloc takes any size, and its answer is checked.
+    unsafe {
+        address = pointerCast<*u8>(allocateNative(size))
+    }
+    if address == noAddress() {
+        panic("out of memory")
+    }
+    own nativeMemory { address size }
+}
+
+// Holds a text and the zero C ends it with.
+fn nativeText(value String) own nativeMemory {
+    const count = len(value)
+    const memory = memoryOf(count + 1)
+    const content = bytes.FromText(value)
+    if count > 0 {
+        content.CopyToRaw(memory.address, u64.From(count)) else {
+            panic("text copy failed")
+        }
+    }
+    // SAFETY: the memory holds the text and one byte more.
+    unsafe {
+        *(memory.address + count) = 0
+    }
+    memory
+}
+
+// Reads a text that C ended with a zero.
+fn textAt(address *u8) String {
+    if address == noAddress() return ""
+    var count usize = 0
+    // SAFETY: C ends its texts with a zero.
+    unsafe {
+        while *(address + count) != 0 {
+            count += 1
+        }
+    }
+    texts.Lossy(copyAt(address, count))
+}
+
+// Returns the error number of a kernel answer below zero.
+fn kernelError(answer isize) i32 {
+    const none isize = 0
+    const number = i32.From(none - answer) else {
+        return 5
+    }
+    number
+}

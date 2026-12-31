@@ -1,0 +1,90 @@
+package main
+
+import atomcore
+import gofiles
+import std.bytes
+import std.text
+
+fn diagCommand() atomcore.CommandLine {
+    var command = atomcore.NewCommandLine("atom-diag", 0)
+    command.Text("stage", "boot", "failure stage: boot | install")
+    command.Text("error", "", "one-line error, if the caller knows it")
+    command.Text(
+        "out",
+        "/run/atom/diag-full.log",
+        "where to write the full bundle"
+    )
+    command.Text(
+        "qr",
+        "",
+        "also write the compact QR payload to this file"
+    )
+    command.Text(
+        "sources",
+        "",
+        "JSON file listing extra sources as {label, path|argv, max}"
+    )
+    command.Flags.Int(
+        "max-bytes",
+        1_800,
+        "QR payload budget in bytes (fits one ECC-M QR; dmesg tail shrinks " +
+        "to fit)"
+    )
+    command
+}
+
+fn withExtra(path String) atomcore.Sources {
+    var sources = atomcore.DefaultSources()
+    if path == "" return sources
+    const extra = atomcore.LoadSources(path) else reason {
+        atomcore.Note("atom-diag: " + reason)
+        return sources
+    }
+    for index in 0..extra.Len() {
+        const source = extra.At(index)
+        sources.Append($source)
+    }
+    sources
+}
+
+fn keep(path String, content String) void {
+    match gofiles.WriteFileMode(path, bytes.FromText(content), 420) {
+        Ok: {}
+        // What went wrong before matters more than this copy.
+        Err(_): {}
+    }
+}
+
+// Gathers what tells why a boot or an installation failed: whole in a file,
+// and short enough for a QR code on the standard output.
+fn main(arguments [String]) i32 {
+    var command = diagCommand()
+    const words = atomcore.ArgumentsOf(arguments)
+    if const status = command.Read(words) return status
+    const bundle = atomcore.Collect(
+        command.Flags.Text("stage"),
+        command.Flags.Text("error"),
+        withExtra(command.Flags.Text("sources")),
+        atomcore.UnixNow()
+    )
+    const full = bundle.Full()
+    const out = command.Flags.Text("out")
+    match atomcore.MakeDirectories(atomcore.ParentOf(out)) {
+        Ok: keep(out, full)
+        // The short form still reaches the screen.
+        Err(_): {}
+    }
+    const budget = u64.From(command.Flags.Number("max-bytes")) else 0
+    const fitted = bundle.CompactWithin(budget)
+    const picture = command.Flags.Text("qr")
+    if picture != "" {
+        keep(picture, fitted.Encoded)
+    }
+    atomcore.Note(
+        f"id ${bundle.ID()}, full -> ${out} (${text.ByteLen(full)} bytes), " +
+        f"qr payload ${text.ByteLen(fitted.Encoded)} bytes " +
+        f"(dmesg lines kept: ${fitted.Lines})"
+    )
+    atomcore.Say(fitted.Encoded)
+    0
+}

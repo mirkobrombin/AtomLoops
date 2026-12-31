@@ -1,0 +1,92 @@
+package atomcore
+
+import std.bytes
+
+// Holds the counter of the sealed log in the TPM, next to the one that
+// keeps old releases out. A ring somebody put back from an older copy
+// carries counters below its value.
+const LogCounterIndex u64 = 22_062_850
+
+// A counter like the one of `tpm2_nvdefine -a
+// nt=counter|ownerread|ownerwrite|authread|authwrite|no_da`: whoever
+// holds the index may read it and advance it, and nobody may set it back.
+const counterAttributes u64 = 33_947_670
+
+const ownerHierarchy u64 = 1_073_741_825
+
+// Counts the boots of the log in the TPM.
+struct LogCounter {
+    // Reaches the TPM.
+    Device TPMDevice
+    // Holds the index of the counter.
+    Index u64
+
+    // Returns the value of the counter.
+    fn Read(&self) Result<u64, String> {
+        self.Device.Open()?
+        const value = self.value()
+        self.Device.Close()
+        value
+    }
+
+    // Makes the counter when it is not there, advances it and returns its
+    // new value.
+    fn Increment(&self) Result<u64, String> {
+        self.Device.Open()?
+        const value = self.advanced()
+        self.Device.Close()
+        value
+    }
+
+    fn step(&self) Result<void, String> {
+        const none = bytes.FromText("")
+        const index = self.Index
+        discard self.Device.asked(308, index, index, none)?
+        .Ok
+    }
+
+    fn advanced(&self) Result<u64, String> {
+        self.step() else reason {
+            self.define() else {
+                return .Err(reason)
+            }
+            self.step()?
+            return self.value()
+        }
+        self.value()
+    }
+
+    fn define(&self) Result<void, String> {
+        var shape = newWords()
+        shape.u32(self.Index)
+        shape.u16(11)
+        shape.u32(counterAttributes)
+        shape.u16(0)
+        shape.u16(8)
+        var body = newWords()
+        body.u16(0)
+        body.sized(shape.done())
+        const sent = self.Device.asked(298, ownerHierarchy, 0, body.done())
+        discard sent?
+        .Ok
+    }
+
+    fn value(&self) Result<u64, String> {
+        var body = newWords()
+        body.u16(8)
+        body.u16(0)
+        const index = self.Index
+        const sent = self.Device.asked(334, index, index, body.done())?
+        var answer = sent
+        const size = answer.number(4)?
+        if size != 10 return .Err("sealedlog: unreadable TPM counter")
+        const data = answer.sized()?
+        var words = tpmAnswer { data at = 0 }
+        words.number(8)
+    }
+}
+
+// Returns the counter of the log in the TPM of a computer.
+fn NewLogCounter(machine Machine) LogCounter {
+    LogCounter { Device = NewTPMDevice(machine) Index = LogCounterIndex }
+}

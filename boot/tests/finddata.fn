@@ -1,0 +1,142 @@
+package bootkit
+
+import std.text
+
+fn identified(device String, disk String, uuid String) Partition {
+    Partition {
+        Device = text.Copy(device)
+        Disk = text.Copy(disk)
+        PartName = ""
+        Label = ""
+        PartUUID = text.Copy(uuid)
+    }
+}
+
+fn searching() Config {
+    withDefaults(asking(""))
+}
+
+fn unmountable(error SelectError) bool {
+    match error {
+        DataUnmountable: true
+        _: false
+    }
+}
+
+test "a data partition the kernel refuses is not a hash mismatch" {
+    var fake = installed()
+    fake.files = fake.files.Without("/dev/nvme0n1p2:data")
+    fake.kinds.Append("/dev/nvme0n1p2")
+    fake.kindNames.Append("f2fs")
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Attempts = 2
+    const selected = SelectRoot($config, &media, &fake)
+    match selected {
+        Ok(root): fail("selected a root from an unmountable partition")
+        Err(error): expect(unmountable(error))
+    }
+    expect(media.UnmountableDevices.Len() == 1)
+    expect(media.UnmountableDevices.At(0) == "/dev/nvme0n1p2")
+    expect(media.UnmountableKinds.At(0) == "f2fs")
+    var again = NoMedia()
+    fake.sleeps = 0
+    const repeated = SelectRoot(asking(goodHash()), &again, &fake)
+    match repeated {
+        Ok(root): fail("selected a root from an unmountable partition")
+        Err(error): expect(unmountable(error))
+    }
+    expect(fake.sleeps == unmountableTries() - 1)
+}
+
+test "a mounted data partition with no matching slot is a hash mismatch" {
+    var fake = installed()
+    fake.erofs.Append(slotFile("active", ".erofs"))
+    fake.kinds.Append("/dev/nvme0n1p2")
+    fake.kindNames.Append("f2fs")
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Attempts = 1
+    const selected = SelectRoot($config, &media, &fake)
+    match selected {
+        Ok(root): fail("selected an unmatched root")
+        Err(error): expect(!unmountable(error))
+    }
+}
+
+test "a data partition without images is remembered as empty" {
+    var fake = newFake()
+    fake.parts.Append(named("/dev/nvme0n1p1", "", ""))
+    fake.parts.Append(named("/dev/nvme0n1p2", "", ""))
+    fake.files.Append("/dev/nvme0n1p2:data")
+    fake.files.Append("/sysdata/boot/rootfs")
+    var media = NoMedia()
+    FindData(&media, searching(), &fake)
+    expect(media.DataDev == "")
+    expect(media.Empty.Len() == 1)
+    expect(media.Empty.At(0) == "/dev/nvme0n1p2")
+}
+
+fn twoDisks() fakeDisk {
+    var fake = newFake()
+    fake.parts.Append(identified("/dev/nvme0n1p1", "nvme0n1", "aaaa"))
+    fake.parts.Append(identified("/dev/nvme0n1p2", "nvme0n1", "bbbb"))
+    fake.parts.Append(identified("/dev/sda1", "sda", "cccc"))
+    fake.parts.Append(identified("/dev/sda2", "sda", "dddd"))
+    fake.files.Append("/dev/nvme0n1p2:data")
+    fake.files.Append("/dev/sda2:data")
+    fake.files.Append("/sysdata/boot/rootfs/rootfs-a.erofs")
+    fake
+}
+
+fn dataFor(boot String) String {
+    var fake = twoDisks()
+    fake.bootPart = text.Copy(boot)
+    var media = NoMedia()
+    var round = 0
+    while round <= bootDiskWaits() && media.DataDev == "" {
+        FindData(&media, searching(), &fake)
+        round += 1
+    }
+    text.Copy(media.DataDev)
+}
+
+test "the data partition on the disk the loader started from wins" {
+    expect(dataFor("cccc") == "/dev/sda2")
+    expect(dataFor("aaaa") == "/dev/nvme0n1p2")
+    expect(dataFor("") == "/dev/nvme0n1p2")
+    expect(dataFor("ffff") == "/dev/nvme0n1p2")
+}
+
+test "the search waits for the loader disk to appear" {
+    var fake = newFake()
+    fake.parts.Append(identified("/dev/nvme0n1p1", "nvme0n1", "aaaa"))
+    fake.parts.Append(identified("/dev/nvme0n1p2", "nvme0n1", "bbbb"))
+    fake.files.Append("/dev/nvme0n1p2:data")
+    fake.files.Append("/dev/sda2:data")
+    fake.files.Append("/sysdata/boot/rootfs/rootfs-a.erofs")
+    fake.bootPart = "cccc"
+    var media = NoMedia()
+    FindData(&media, searching(), &fake)
+    expect(media.DataDev == "")
+    fake.parts.Append(identified("/dev/sda1", "sda", "cccc"))
+    fake.parts.Append(identified("/dev/sda2", "sda", "dddd"))
+    FindData(&media, searching(), &fake)
+    expect(media.DataDev == "/dev/sda2")
+}
+
+test "the search stops waiting for a loader disk that never appears" {
+    var fake = newFake()
+    fake.parts.Append(identified("/dev/nvme0n1p2", "nvme0n1", "bbbb"))
+    fake.files.Append("/dev/nvme0n1p2:data")
+    fake.files.Append("/sysdata/boot/rootfs/rootfs-a.erofs")
+    fake.bootPart = "cccc"
+    var media = NoMedia()
+    var round = 0
+    while round <= bootDiskWaits() && media.DataDev == "" {
+        FindData(&media, searching(), &fake)
+        round += 1
+    }
+    expect(media.DataDev == "/dev/nvme0n1p2")
+    expect(media.BootWaits == bootDiskWaits())
+}

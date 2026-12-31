@@ -1,0 +1,203 @@
+package main
+
+import atomcore
+import crypto
+import gofiles
+import linux
+import std.bytes
+import std.text
+import texts
+
+const defaultState = "/var/lib/sealedlog"
+const defaultArchive = "/var/log/sealedlog"
+const defaultESP = "/boot/efi/EFI/atom"
+const ringName = "ring"
+const readerName = "reader.pub"
+
+const otherReader = "the log already has another reader"
+
+fn socketFlag(&command atomcore.CommandLine) void {
+    command.Text("socket", atomcore.LogSocket, "collector socket")
+}
+
+fn makeKey(arguments texts.List) Result<void, String> {
+    var command = atomcore.NewCommandLine("keygen", 1)
+    command.Text("pub", "", "where to write the 32-byte public key")
+    if const _ = command.Read(arguments) return .Err("bad arguments")
+    const place = command.Flags.Text("pub")
+    if place == "" return .Err("--pub is required")
+    const key = atomcore.NewLogKey()?
+    gofiles.WriteFileMode(place, key.Public, 420)?
+    atomcore.Say(texts.Hex(key.Private))
+    .Ok
+}
+
+fn sameBytes(left bytes.Bytes, right bytes.Bytes) bool {
+    texts.Hex(left) == texts.Hex(right)
+}
+
+// Writes a file only when it does not hold the bytes already: the ESP is
+// slow and wears out.
+fn keepFile(path String, data bytes.Bytes) Result<void, String> {
+    if const current = atomcore.ReadFile(path) {
+        if sameBytes(current, data) return .Ok
+    }
+    atomcore.ReplaceDurably(path, data)
+}
+
+fn userKeyPath() String {
+    const data = atomcore.EnvironmentWord("XDG_DATA_HOME")
+    if data != "" return atomcore.JoinPath(data, "sealedlog/reader.key")
+    const home = atomcore.EnvironmentWord("HOME")
+    atomcore.JoinPath(home, ".local/share/sealedlog/reader.key")
+}
+
+fn firstLine() String {
+    var out = ""
+    while !text.Contains(out, "\n") {
+        const part = linux.ReadSome(0, 4_096) else {
+            break
+        }
+        const words = texts.Lossy(part)
+        if words == "" break
+        out += words
+    }
+    const halves = texts.Cut(out, "\n")
+    text.Copy(halves.Before)
+}
+
+fn readKey(path String) Result<own crypto.X25519Key, String> {
+    var line = ""
+    if path == "-" {
+        line = firstLine()
+    } else {
+        line = atomcore.ReadText(path)?
+    }
+    const secret = texts.FromHex(texts.TrimSpace(line)) else {
+        return .Err("reader key is not hex")
+    }
+    const key = crypto.X25519KeyOf(secret) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(key)
+}
+
+fn newUserKey(path String) Result<own crypto.X25519Key, String> {
+    const key = atomcore.NewLogKey()?
+    gofiles.MakeAll(atomcore.ParentOf(path), 448)?
+    const line = bytes.FromText(texts.Hex(key.Private) + "\n")
+    gofiles.WriteFileMode(path, line, 384)?
+    .Ok(key)
+}
+
+fn keyAt(path String) Result<own crypto.X25519Key, String> {
+    if atomcore.Present(path) return readKey(path)
+    newUserKey(path)
+}
+
+// Tells whether the log has this reader, or fails when it has another one.
+fn alreadyReads(
+    path String,
+    key crypto.X25519Key
+) Result<bool, String> {
+    const current = atomcore.ReadFile(path) else {
+        return .Ok(false)
+    }
+    if !sameBytes(current, key.Public) return .Err(otherReader)
+    .Ok(true)
+}
+
+fn claim(arguments texts.List) Result<void, String> {
+    var command = atomcore.NewCommandLine("claim", 1)
+    command.Text(
+        "key",
+        userKeyPath(),
+        "where the reader private key lives"
+    )
+    command.Text("state", defaultState, "collector state dir")
+    socketFlag(&command)
+    if const _ = command.Read(arguments) return .Err("bad arguments")
+    const place = command.Flags.Text("key")
+    const key = keyAt(place)?
+    const reader = atomcore.JoinPath(command.Flags.Text("state"), readerName)
+    if alreadyReads(reader, key)? return .Ok
+    atomcore.ClaimLog(command.Flags.Text("socket"), key.Public)?
+    for _ in 0..50 {
+        if alreadyReads(reader, key)? return .Ok
+        linux.Pause(100)
+    }
+    .Err("the collector did not adopt the key")
+}
+
+fn numberFrom(value String) Option<u64> {
+    var digits = text.Copy(value)
+    var base u64 = 10
+    if text.StartsWith(texts.Lower(value), "0x") {
+        digits = texts.Slice(value, 2, text.ByteLen(value))
+        base = 16
+    }
+    const number = texts.ParseUnsigned(digits, base, 64) else {
+        return .None
+    }
+    .Some(number)
+}
+
+fn emit(
+    arguments texts.List,
+    dictionary atomcore.LogDictionary
+) Result<void, String> {
+    var command = atomcore.NewCommandLine("emit", 1)
+    socketFlag(&command)
+    if const _ = command.Read(arguments) return .Err("bad arguments")
+    const words = command.Flags.Args()
+    if words.Len() < 2 return .Err("usage: emit COMPONENT EVENT [ARG...]")
+    const name = text.Copy(words.At(0))
+    const event = text.Copy(words.At(1))
+    const component = dictionary.Number(name)
+    if component == 0 {
+        return .Err("unknown component " + texts.Quoted(name))
+    }
+    const code = dictionary.Code(component, event)
+    if code == 0 {
+        return .Err(f"unknown event ${texts.Quoted(event)} for ${name}")
+    }
+    var record = atomcore.NewLogRecord(component, code)
+    if words.Len() - 2 > 3 return .Err("at most 3 arguments")
+    for index in 2..words.Len() {
+        const word = text.Copy(words.At(index))
+        const number = numberFrom(word) else {
+            return .Err(
+                f"argument ${texts.Quoted(word)} is not a number"
+            )
+        }
+        record.Values[record.Count] = number
+        record.Count += 1
+    }
+    atomcore.EmitLog(command.Flags.Text("socket"), record)
+}
+
+fn run(name String, arguments texts.List) Result<void, String> {
+    const dictionary = atomcore.SystemLogDictionary()
+    match name {
+        "keygen": makeKey(arguments)
+        "claim": claim(arguments)
+        "serve": serve(arguments, $dictionary)
+        "emit": emit(arguments, dictionary)
+        "read": showLog(arguments, dictionary)
+        _: .Err("unknown command " + texts.Quoted(name))
+    }
+}
+
+fn main(arguments [String]) i32 {
+    const words = atomcore.ArgumentsOf(arguments)
+    if words.Len() == 0 {
+        atomcore.Note("usage: sealedlogd serve|claim|emit|read|keygen ...")
+        return 2
+    }
+    const name = text.Copy(words.At(0))
+    run(name, atomcore.ArgumentsAfter(words, 1)) else reason {
+        atomcore.Note("sealedlogd: " + reason)
+        return 1
+    }
+    0
+}

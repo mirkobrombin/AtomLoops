@@ -32,9 +32,10 @@ committed.
 atom-sign keygen --priv root.key --pub root.pub
 ```
 
-- Put `root.pub` where the daemon reads it (default `/etc/atom/root.pub`) AND at
-  `loader/src/root.pub`, then rebuild the loader (`loader/build.sh`). One key,
-  both consumers.
+- Put `root.pub` where the daemon reads it (default `/etc/atom/root.pub`), then
+  build the loader with it: `atom-build loader x86_64 root.pub`. `updated` carries
+  the same key: `atom-build root-key root.pub updated`, then build it. One key,
+  every consumer.
 - Keep `root.key` offline. `*.key` is gitignored; do not publish it.
 
 Provision the device WAL at first install (records the initial version as its own

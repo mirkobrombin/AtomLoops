@@ -1,0 +1,359 @@
+package main
+
+import atomcore
+import gojson
+import linux
+import std.array
+import std.text
+
+const minute i64 = 60_000
+
+const noStagedUpdate = "no staged update to reboot into"
+
+// What a job answers a client.
+struct jobAnswer {
+    status i32
+    body String
+}
+
+// Installs what is waiting while holding the lock that every program that
+// installs something takes.
+fn stageUpdate(
+    request jobRequest,
+    &link jobLink
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(request.chosen.stageLock)?
+    discard lock.Held()
+    link.within(30 * minute)
+    var stager = atomcore.NewStager(request.chosen.machine)
+    stager.Carrier = own atomcore.NewNeighbours(
+        own laterOutlet {},
+        request.neighbours
+    )
+    var errand = request.chosen.errand()
+    errand.Expected = text.Copy(request.status.manifestHash)
+    match stager.StageExpected(errand, &link) {
+        Ok(words): {
+            atomcore.Emit(atomcore.LogUpdated, atomcore.LogUpdateStaged)
+            .Ok(text.Copy(words))
+        }
+        Err(reason): {
+            atomcore.Emit(atomcore.LogUpdated, atomcore.LogDownloadFail)
+            .Err(text.Copy(reason))
+        }
+    }
+}
+
+// Downloads and installs a release; returns what the status is then.
+fn download(request jobRequest, &link jobLink) updateStatus {
+    var done = request.status.Clone()
+    done.percent = 0
+    done.error = ""
+    match stageUpdate(request, &link) {
+        Ok(_): {
+            done.state = "ready"
+            done.percent = 100
+        }
+        Err(reason): {
+            if link.cancelled {
+                done = request.status.Clone()
+                done.state = "available"
+                done.percent = 0
+                return done
+            }
+            if reason == atomcore.StageBusy {
+                done.state = "downloading"
+                return done
+            }
+            done.state = "error"
+            done.error = plainWords(reason)
+        }
+    }
+    done
+}
+
+fn firmwareAnswer(
+    status i32,
+    offers array.Array<atomcore.OptInOffer>,
+    message String,
+    failure String
+) jobAnswer {
+    var writer = gojson.NewWriter()
+    writer.Open()
+    writer.Key("bundles")
+    atomcore.WriteOffers(&writer, offers)
+    atomcore.WriteSomeWord(&writer, "message", message)
+    atomcore.WriteSomeWord(&writer, "error", failure)
+    writer.Close()
+    jobAnswer { status body = compact(writer) }
+}
+
+fn listFirmware(request jobRequest, &link jobLink) jobAnswer {
+    link.within(minute)
+    const none = array.New<atomcore.OptInOffer>()
+    var stager = atomcore.NewStager(request.chosen.machine)
+    const errand = request.chosen.errand()
+    const offers = stager.OptInOffers(errand, &link) else reason {
+        return firmwareAnswer(502, none, "", plainWords(reason))
+    }
+    firmwareAnswer(200, offers, "", "")
+}
+
+fn addFirmware(
+    request jobRequest,
+    &link jobLink
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(request.chosen.stageLock)?
+    discard lock.Held()
+    const list = text.Copy(request.chosen.machine.OptIn)
+    atomcore.SetOptIn(list, request.name, true)?
+    link.within(30 * minute)
+    var stager = atomcore.NewStager(request.chosen.machine)
+    var errand = request.chosen.errand()
+    errand.Dirs = firmwareOnly(request.chosen)
+    const name = text.Copy(request.name)
+    match stager.StageFirmwareBundle(errand, name, &link) {
+        Ok(words): .Ok(text.Copy(words))
+        Err(reason): {
+            match atomcore.SetOptIn(list, name, false) {
+                Ok: {}
+                // The first failure is the one to tell.
+                Err(_): {}
+            }
+            .Err(plainWords(reason))
+        }
+    }
+}
+
+fn firmwareOnly(chosen settings) atomcore.StageDirs {
+    var dirs = atomcore.NoSlots()
+    dirs.Firmware = text.Copy(chosen.dirs.Firmware)
+    dirs
+}
+
+fn removeFirmware(request jobRequest) Result<String, String> {
+    const lock = atomcore.TakeStageLock(request.chosen.stageLock)?
+    discard lock.Held()
+    const list = text.Copy(request.chosen.machine.OptIn)
+    atomcore.SetOptIn(list, request.name, false)?
+    atomcore.RemoveFirmwareBundle(
+        request.chosen.record,
+        firmwareOnly(request.chosen),
+        request.name
+    )?
+    .Ok(f"removed firmware ${request.name}; restart to stop using it")
+}
+
+fn firmwareResult(result Result<String, String>) jobAnswer {
+    const none = array.New<atomcore.OptInOffer>()
+    match result {
+        Ok(words): firmwareAnswer(200, none, words, "")
+        Err(reason): firmwareAnswer(409, none, "", reason)
+    }
+}
+
+fn stageLoader(
+    chosen settings,
+    retry bool,
+    &link jobLink
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(chosen.stageLock)?
+    discard lock.Held()
+    link.within(10 * minute)
+    var stager = atomcore.NewStager(chosen.machine)
+    stager.StageLoader(chosen.errand(), retry, &link)
+}
+
+// Tells everything about the boot loader, and what came of an action.
+fn loaderReply(
+    chosen settings,
+    available i64,
+    message String,
+    failure String
+) String {
+    const status = atomcore.ReadLoaderStatus(chosen.machine, chosen.dirs)
+    const boot = atomcore.ReadBootInfo(chosen.dirs)
+    var writer = gojson.NewWriter()
+    writer.Open()
+    status.Write(&writer)
+    writer.Key("boot")
+    boot.Write(&writer)
+    atomcore.WriteSomeNumber(&writer, "available", available)
+    atomcore.WriteFlag(&writer, "auto", marked(chosen.loaderAuto))
+    atomcore.WriteSomeWord(&writer, "message", message)
+    atomcore.WriteSomeWord(&writer, "error", failure)
+    writer.Close()
+    compact(writer)
+}
+
+fn marked(path String) bool {
+    path != "" && atomcore.Present(path)
+}
+
+fn updateLoader(request jobRequest, &link jobLink) jobAnswer {
+    const available = request.status.loaderAvailable
+    const chosen = request.chosen.Clone()
+    match stageLoader(chosen, request.retry, &link) {
+        Ok(words): jobAnswer {
+            status = 200
+            body = loaderReply(chosen, available, words, "")
+        }
+        Err(reason): jobAnswer {
+            status = 409
+            body = loaderReply(chosen, available, "", plainWords(reason))
+        }
+    }
+}
+
+fn loaderIsDue(request jobRequest) bool {
+    const offered = request.status.loaderAvailable
+    if !marked(request.chosen.loaderAuto) || offered == 0 return false
+    const status = atomcore.ReadLoaderStatus(
+        request.chosen.machine,
+        request.chosen.dirs
+    )
+    status.Candidate == 0 && offered > status.Installed &&
+        offered != status.Failed
+}
+
+fn stageRecovery(
+    chosen settings,
+    &link jobLink
+) Result<String, String> {
+    const lock = atomcore.TakeStageLock(chosen.stageLock) else {
+        // Whoever holds it is doing more important work.
+        return .Ok("")
+    }
+    discard lock.Held()
+    link.within(30 * minute)
+    var stager = atomcore.NewStager(chosen.machine)
+    stager.StageRecovery(chosen.errand(), &link)
+}
+
+// Installs the boot loader and the recovery system of the release that
+// runs, when they are newer than the ones on the disk.
+fn keepUp(request jobRequest, &link jobLink) void {
+    if request.status.state != "idle" return
+    const chosen = request.chosen.Clone()
+    if loaderIsDue(request) {
+        match stageLoader(chosen, false, &link) {
+            Ok(_): {}
+            // The page of the boot loader tells what is wrong with it.
+            Err(_): {}
+        }
+    }
+    match stageRecovery(chosen, &link) {
+        Ok(words): {
+            if words != "" {
+                atomcore.Note("updated: " + words)
+            }
+        }
+        Err(reason): atomcore.Note("updated: " + plainWords(reason))
+    }
+}
+
+fn nothingApplied() atomcore.LiveOutcome {
+    atomcore.LiveOutcome {
+        Offer = atomcore.LiveOffer {
+            Class = ""
+            From = ""
+            To = ""
+            Eligible = false
+            Reason = ""
+        }
+        Message = ""
+        RolledBack = false
+        Measured = false
+        Failure = ""
+    }
+}
+
+fn unapplied(reason String) atomcore.LiveOutcome {
+    var out = nothingApplied()
+    out.Failure = text.Copy(reason)
+    out
+}
+
+// Changes to the installed release without a restart.
+fn applyLive(chosen settings) atomcore.LiveOutcome {
+    const lock = atomcore.TakeStageLock(chosen.stageLock) else reason {
+        return unapplied(reason)
+    }
+    discard lock.Held()
+    const wanted = atomcore.LiveSettings {
+        WAL = text.Copy(chosen.record)
+        Dirs = chosen.dirs.Clone()
+        Root = keyOf(chosen.root)
+        Register = chosen.register
+        Hooks = atomcore.LiveHooks
+        Anchor = atomcore.LiveAnchor
+    }
+    const store = atomcore.NoCounter { Unused = false }
+    const outcome = atomcore.ApplyLive(
+        chosen.machine,
+        $wanted,
+        store,
+        atomcore.UnixNow()
+    ) else reason {
+        return unapplied(reason)
+    }
+    if outcome.Failure != "" return outcome
+    var status = newStatus("idle")
+    status.current = text.Copy(outcome.Offer.To)
+    status.latest = text.Copy(outcome.Offer.To)
+    match writeStatus(chosen.state, status) {
+        Ok: {}
+        // The next check writes it again.
+        Err(_): {}
+    }
+    if chosen.history != "" {
+        rememberRunning(chosen)
+    }
+    outcome
+}
+
+fn liveWords(outcome atomcore.LiveOutcome) gojson.Writer {
+    var writer = gojson.NewWriter()
+    outcome.Write(&writer, outcome.Failure)
+    writer
+}
+
+fn applyAnswer(chosen settings) jobAnswer {
+    const outcome = applyLive(chosen)
+    const body = compact(liveWords(outcome))
+    if outcome.Failure == "" return jobAnswer { status = 200 body }
+    const busy = outcome.Failure == atomcore.StageBusy
+    jobAnswer { status = 503 if busy else 409 body }
+}
+
+fn answerOf(request jobRequest, &link jobLink) jobAnswer {
+    match request.kind {
+        FirmwareList: listFirmware(request, &link)
+        FirmwareAdd: firmwareResult(addFirmware(request, &link))
+        FirmwareRemove: firmwareResult(removeFirmware(request))
+        Loader: updateLoader(request, &link)
+        ApplyLive: applyAnswer(request.chosen)
+        _: jobAnswer { status = 500 body = "{}" }
+    }
+}
+
+// Does one piece of work that takes time, away from the service.
+task runJob($request jobRequest) void {
+    var link = linkFor(request.descriptor)
+    match request.kind {
+        Check: {
+            const found = pollOnce(request.chosen)
+            link.tell("s " + compact(found.kept()))
+        }
+        Download: {
+            const found = download(request, &link)
+            link.tell("s " + compact(found.kept()))
+        }
+        Upkeep: keepUp(request, &link)
+        _: {
+            const answer = answerOf(request, &link)
+            link.tell(f"a ${answer.status} ${answer.body}")
+        }
+    }
+    linux.CloseDescriptor(link.descriptor)
+}

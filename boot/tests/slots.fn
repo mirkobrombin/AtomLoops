@@ -1,0 +1,66 @@
+package bootkit
+
+import std.env
+import std.fs
+import std.text
+
+fn slotScratch() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        None: "/tmp"
+        Some(path): text.Copy(path)
+    }
+}
+
+fn sameText(path String, wanted String) bool {
+    const got = fs.ReadTextSync(path, 1048576) else {
+        return false
+    }
+    const expected = fs.ReadTextSync(wanted, 1048576) else {
+        return false
+    }
+    got == expected
+}
+
+// Rolls a record back in a scratch directory and compares the record, the
+// boot state and the message with what the reference tool produced.
+fn rolledLikeReference(name String) bool {
+    const base = "tests/testdata/deployment/" + name
+    const work = fs.CreateTempDirectory(slotScratch(), "slots-") else {
+        return false
+    }
+    const record = work + "/deployment.json"
+    fs.CopyFile(base + ".in.json", record) else {
+        return false
+    }
+    const dirs = StageDirs { Rootfs = "" ESP = work + "/esp" Firmware = "" }
+    const said = RollbackRelease(record, dirs) else {
+        return false
+    }
+    const synced = StageDirs { Rootfs = "" ESP = work + "/sync" Firmware = "" }
+    SyncBootState(base + ".in.json", synced) else {
+        return false
+    }
+    const message = fs.ReadTextSync(base + ".rolled.msg", 4096) else {
+        return false
+    }
+    var same = sameText(record, base + ".rolled.json") &&
+        sameText(record + ".bak", base + ".rolled.json") &&
+        sameText(work + "/esp/boot-state", base + ".rolled.state") &&
+        sameText(work + "/sync/boot-state", base + ".sync.state")
+    same = same && said + "|<nil>|<nil>" == message
+    fs.RemoveTree(work, 64, 8) else {
+        return false
+    }
+    same
+}
+
+test "a rollback leaves the record and the boot state the reference leaves" {
+    expect(rolledLikeReference("full"))
+    expect(rolledLikeReference("minimal"))
+    expect(rolledLikeReference("stale-hash"))
+    expect(rolledLikeReference("legacy"))
+    expect(rolledLikeReference("stuck"))
+}

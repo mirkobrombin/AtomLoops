@@ -1,0 +1,63 @@
+package bootkit
+
+import std.text
+
+fn part(device String, disk String, uuid String) Partition {
+    Partition {
+        Device = text.Copy(device)
+        Disk = text.Copy(disk)
+        PartName = ""
+        Label = ""
+        PartUUID = text.Copy(uuid)
+    }
+}
+
+test "partitions stay sorted by device path" {
+    var parts = NoPartitions()
+    parts.Insert(part("/dev/sdb1", "sdb", ""))
+    parts.Insert(part("/dev/nvme0n1p2", "nvme0n1", ""))
+    parts.Insert(part("/dev/sda1", "sda", ""))
+    expect(parts.Len() == 3)
+    expect(parts.At(0).Device == "/dev/nvme0n1p2")
+    expect(parts.At(1).Device == "/dev/sda1")
+    expect(parts.At(2).Device == "/dev/sdb1")
+}
+
+test "the disk the loader started from comes first" {
+    var parts = NoPartitions()
+    parts.Append(part("/dev/nvme0n1p1", "nvme0n1", "aaaa"))
+    parts.Append(part("/dev/nvme0n1p2", "nvme0n1", "bbbb"))
+    parts.Append(part("/dev/sda1", "sda", "cccc"))
+    parts.Append(part("/dev/sda2", "sda", "dddd"))
+    const ordered = BootDiskFirst(parts, "dddd")
+    expect(ordered.At(0).Device == "/dev/sda1")
+    expect(ordered.At(1).Device == "/dev/sda2")
+    expect(ordered.At(2).Device == "/dev/nvme0n1p1")
+    expect(ordered.At(3).Device == "/dev/nvme0n1p2")
+    const unknown = BootDiskFirst(parts, "zzzz")
+    expect(unknown.At(0).Device == "/dev/nvme0n1p1")
+    expect(unknown.Len() == 4)
+}
+
+test "the mounted file system of a path is the last one listed" {
+    expect(MountedFS("/proc") == "proc")
+    expect(MountedFS("/definitely/not/mounted") == "")
+}
+
+test "the real block devices of this machine are listed with their disk" {
+    const parts = ListPartitions()
+    var index = 0
+    while index < parts.Len() {
+        const found = parts.At(index)
+        expect(found.Disk != "")
+        expect(found.Device != "")
+        const whole = "/dev/" + found.Disk == found.Device
+        expect(
+            whole ||
+            PathExists(
+                "/sys/block/" + found.Disk + "/" + baseName(found.Device)
+            )
+        )
+        index += 1
+    }
+}

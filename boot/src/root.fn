@@ -1,0 +1,873 @@
+package bootkit
+
+import std.format
+import std.fs
+import std.text
+import texts
+
+// Where the installed slots keep the anchor files on the data partition.
+fn AnchorESP() String {
+    "/boot/efi/EFI/atom"
+}
+
+// The name of the dm-verity mapping of the root.
+fn RootMapper() String {
+    "vroot"
+}
+
+// The partition label of an installed data partition.
+fn DataPartName() String {
+    "atom-data"
+}
+
+// What the boot is asked to find.
+struct Config {
+    // Holds the signed root hash from the kernel command line.
+    RootHash String
+    // Boots from removable media instead of the installed slots.
+    Live bool
+    // Boots a portable install, which only uses its own named partitions.
+    Portable bool
+    // Names the partition of a portable system image.
+    PortableRoot String
+    // Names the partition of its hash tree.
+    PortableHash String
+    // Tells that the device is unlocked and verity may be skipped.
+    Unlocked bool
+    // Names the directory the data partition is mounted on.
+    DataMount String
+    // Names the directory an optical disc is mounted on.
+    ISOMount String
+    // Names the only partition that may hold the data, when set.
+    DataPart String
+    // Takes the root hash from the signed release kept on the data
+    // partition instead of the kernel command line.
+    Anchor bool
+    // Counts how many times the media are searched before giving up.
+    Attempts i32
+    // Holds the pause between two searches, in milliseconds.
+    Interval u64
+}
+
+// Fills in the settings a caller left empty.
+fn withDefaults($given Config) Config {
+    var config = given
+    if config.DataMount == "" {
+        config.DataMount = "/sysdata"
+    }
+    if config.ISOMount == "" {
+        config.ISOMount = "/isomedia"
+    }
+    if config.Attempts == 0 {
+        config.Attempts = 75
+    }
+    if config.Interval == 0 {
+        config.Interval = 200
+    }
+    if config.Portable {
+        config.Live = true
+    }
+    config
+}
+
+// What a hash device says about the root it belongs to.
+struct HashInfo {
+    // Holds the root hash computed from the device, or nothing.
+    Root String
+    // Counts the bytes of data the hash tree covers.
+    Bytes u64
+}
+
+// The operations the root selection performs on the machine.
+contract Ops {
+    // Lists the partitions of the machine.
+    fn Partitions(&self) Partitions
+
+    // Mounts a data partition and reports whether that worked.
+    fn MountData(&self, device String, directory String) bool
+
+    // Releases a mount and reports whether that worked.
+    fn Unmount(&self, directory String) bool
+
+    // Lists the files of a directory with this prefix and suffix.
+    fn Files(&self, directory String, prefix String, suffix String) texts.List
+
+    // Reports whether a path is there.
+    fn Exists(&self, path String) bool
+
+    // Makes a block device of a file and returns its name.
+    fn AttachLoop(&self, file String) Result<String, String>
+
+    // Releases such a device and reports whether that worked.
+    fn DetachLoop(&self, device String) bool
+
+    // Opens an image that is checked while it is read.
+    fn OpenVerity(
+        &self,
+        name String,
+        data String,
+        hash String,
+        rootHash String
+    ) Result<String, String>
+
+    // Closes an image that was opened that way.
+    fn CloseVerity(&self, name String) void
+
+    // Reports whether a device holds an EROFS image.
+    fn HasEROFS(&self, device String) bool
+
+    // Reports whether a device holds a hash tree.
+    fn IsVerityHash(&self, device String) bool
+
+    // Returns what the hash tree on a device says about itself.
+    fn HashRoot(&self, device String) HashInfo
+
+    // Returns the size of a device in bytes.
+    fn DevBytes(&self, device String) u64
+
+    // Mounts an optical disc and reports whether that worked.
+    fn MountISO(&self, device String, directory String) bool
+
+    // Names the file system on a device.
+    fn FSType(&self, device String) String
+
+    // Names the disk a partition is on.
+    fn DiskOf(&self, device String) String
+
+    // Names the partition the boot loader started from.
+    fn BootPartUUID(&self) String
+
+    // Reports whether disks have to be write-protected.
+    fn Guards(&self) bool
+
+    // Protects every disk but one and returns how many there are.
+    fn Guard(&self, keep String) Result<i32, String>
+
+    // Reports whether the data partition may have to grow.
+    fn Grows(&self) bool
+
+    // Grows the data partition to the end of its disk.
+    fn GrowData(&self, device String) Result<void, String>
+
+    // Waits for some milliseconds.
+    fn Sleep(&self, milliseconds u64) void
+}
+
+// A partition whose superblock names a data file system the kernel refuses
+// to mount.
+struct UnmountablePartition {
+    // Names the partition.
+    Device String
+    // Names its file system.
+    FS String
+}
+
+// What the search has found so far.
+struct Media {
+    // Names the data partition.
+    DataDev String
+    // Lists the system images on it.
+    SlotDatas texts.List
+    // Lists their hash trees.
+    SlotHashes texts.List
+    // Names the optical disc.
+    ISODev String
+    // Names the system image on it.
+    ISOData String
+    // Names the hash tree of that image.
+    ISOHash String
+    // Lists the data candidates that could not be mounted, as devices and
+    // file system names in the same order.
+    UnmountableDevices texts.List
+    // Lists the file systems that could not be mounted.
+    UnmountableKinds texts.List
+    // Lists the data partitions that hold no root image.
+    Empty texts.List
+    // Counts the looks for the disk of the boot loader.
+    BootWaits i32
+    // Holds how many disks were protected at the last look.
+    GuardSeen i32
+    // Counts the looks at which that did not change.
+    GuardStable i32
+    // Tells whether the data partition was grown.
+    Grown bool
+    // Holds the release an anchor boot chose, empty otherwise.
+    AnchorVersion String
+    // Holds the root hash of the release that starts.
+    AnchorHash String
+    // Tells whether that release is on trial.
+    AnchorTrial bool
+}
+
+// Creates the state of a search that has found nothing yet.
+fn NoMedia() Media {
+    Media {
+        DataDev = ""
+        SlotDatas = texts.NewList()
+        SlotHashes = texts.NewList()
+        ISODev = ""
+        ISOData = ""
+        ISOHash = ""
+        UnmountableDevices = texts.NewList()
+        UnmountableKinds = texts.NewList()
+        Empty = texts.NewList()
+        BootWaits = 0
+        GuardSeen = 0
+        GuardStable = 0
+        Grown = false
+        AnchorVersion = ""
+        AnchorHash = ""
+        AnchorTrial = false
+    }
+}
+
+fn bootDiskWaits() i32 {
+    25
+}
+
+fn guardSettle() i32 {
+    3
+}
+
+fn unmountableTries() i32 {
+    3
+}
+
+fn hasPartUUID(parts Partitions, id String) bool {
+    var index = 0
+    while index < parts.Len() {
+        if parts.At(index).PartUUID == id return true
+        index += 1
+    }
+    false
+}
+
+fn optical(device String) bool {
+    text.StartsWith(baseName(device), "sr")
+}
+
+// Waits until the block devices stop appearing, write-protecting all but the
+// data partition. Reports whether the search may go on.
+fn guardSettled(&media Media, config Config, &ops Ops) bool {
+    if config.DataPart == "" || !ops.Guards() return true
+    const seen = ops.Guard(config.DataPart) else reason {
+        Logf("disk guard: " + reason)
+        media.GuardStable = 0
+        return false
+    }
+    if seen != media.GuardSeen {
+        media.GuardSeen = seen
+        media.GuardStable = 0
+        return false
+    }
+    media.GuardStable += 1
+    if media.GuardStable < guardSettle() return false
+    Logf(
+        "disk guard: " + format.I32(
+            seen
+        ) + " block devices, only " + config.DataPart +
+        " writable"
+    )
+    true
+}
+
+fn onlyNamed(parts Partitions, name String) Partitions {
+    var kept = NoPartitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        if candidate.PartName == name {
+            kept.Append($candidate)
+        }
+        index += 1
+    }
+    kept
+}
+
+fn growOnce(&media Media, config Config, parts Partitions, &ops Ops) void {
+    if !ops.Grows() || media.Grown return
+    media.Grown = true
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        const named = candidate.PartName == config.DataPart
+        const installed = config.DataPart == "" &&
+            candidate.PartName == DataPartName()
+        if named || installed {
+            const grown = ops.GrowData(candidate.Device)
+            match grown {
+                Ok: {}
+                Err(reason): Logf(reason)
+            }
+        }
+        index += 1
+    }
+}
+
+fn attachSlots(&media Media, config Config, &ops Ops) void {
+    const directory = config.DataMount + "/boot/rootfs"
+    const images = ops.Files(directory, "rootfs-", ".erofs")
+    const trees = ops.Files(directory, "rootfs-", ".hash")
+    var index = 0
+    while index < images.Len() + trees.Len() {
+        const image = index < images.Len()
+        var file = trees.At(index - images.Len())
+        if image {
+            file = images.At(index)
+        }
+        const attached = ops.AttachLoop(file)
+        match attached {
+            Err(reason): Logf("  " + file + ": " + reason)
+            Ok(loop): {
+                Logf("  " + file + " -> " + loop)
+                if image {
+                    media.SlotDatas.Append($loop)
+                } else {
+                    media.SlotHashes.Append($loop)
+                }
+            }
+        }
+        index += 1
+    }
+}
+
+// Tries one partition as the data partition. Reports whether it is the one.
+fn tryData(&media Media, config Config, candidate Partition, &ops Ops) bool {
+    if optical(candidate.Device) return false
+    if !ops.MountData(candidate.Device, config.DataMount) {
+        const kind = ops.FSType(candidate.Device)
+        if kind != "" {
+            Logf(
+                "data partition candidate " + candidate.Device + " (" + kind +
+                ") cannot be mounted"
+            )
+            media.UnmountableDevices.Append(text.Copy(candidate.Device))
+            media.UnmountableKinds.Append($kind)
+        }
+        return false
+    }
+    const slots = ops.Files(
+        config.DataMount + "/boot/rootfs",
+        "rootfs-",
+        ".erofs"
+    )
+    if slots.Len() == 0 {
+        if ops.Exists(config.DataMount + "/boot/rootfs") {
+            media.Empty.Append(text.Copy(candidate.Device))
+        }
+        discard ops.Unmount(config.DataMount)
+        return false
+    }
+    media.DataDev = text.Copy(candidate.Device)
+    Logf("data partition: " + candidate.Device)
+    attachSlots(&media, config, &ops)
+    true
+}
+
+// Returns the partitions to search, loader disk first, or nothing while the
+// loader partition has not appeared yet.
+fn searchOrder(&media Media, $parts Partitions, &ops Ops) Option<Partitions> {
+    const id = ops.BootPartUUID()
+    if id == "" return .Some(parts)
+    if !hasPartUUID(parts, id) && media.BootWaits < bootDiskWaits() {
+        if media.BootWaits == 0 {
+            Logf("waiting for loader partition " + id)
+        }
+        media.BootWaits += 1
+        return .None
+    }
+    .Some(BootDiskFirst(parts, id))
+}
+
+// Looks for the partition that holds the installed root slots and attaches
+// every slot image and hash tree it finds there.
+fn FindData(&media Media, config Config, &ops Ops) void {
+    if media.DataDev != "" return
+    media.UnmountableDevices = texts.NewList()
+    media.UnmountableKinds = texts.NewList()
+    media.Empty = texts.NewList()
+    if !guardSettled(&media, config, &ops) return
+    var parts = ops.Partitions()
+    if config.DataPart != "" {
+        parts = onlyNamed(parts, config.DataPart)
+    }
+    growOnce(&media, config, parts, &ops)
+    const ordered = searchOrder(&media, $parts, &ops)
+    match ordered {
+        None: {}
+        Some(candidates): {
+            var index = 0
+            while index < candidates.Len() {
+                if tryData(&media, config, candidates.At(index), &ops) return
+                index += 1
+            }
+        }
+    }
+}
+
+fn tryISO(&media Media, config Config, device String, &ops Ops) bool {
+    if !ops.MountISO(device, config.ISOMount) return false
+    const data = config.ISOMount + "/live/rootfs.erofs"
+    const hash = config.ISOMount + "/live/rootfs.hash"
+    if ops.Exists(data) && ops.Exists(hash) {
+        const dataLoop = ops.AttachLoop(data)
+        match dataLoop {
+            Err(reason): {}
+            Ok(attachedData): {
+                const hashLoop = ops.AttachLoop(hash)
+                match hashLoop {
+                    Err(reason): {
+                        // What stays open does no harm; the kernel drops it at
+                        // the end.
+                        discard ops.DetachLoop(attachedData)
+                    }
+                    Ok(attachedHash): {
+                        Logf(
+                            "optical root: " + device + " (" + attachedData +
+                            " " +
+                            attachedHash + ")"
+                        )
+                        media.ISODev = text.Copy(device)
+                        media.ISOData = attachedData
+                        media.ISOHash = attachedHash
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    discard ops.Unmount(config.ISOMount)
+    false
+}
+
+// Looks for an optical disc that carries a live root.
+fn FindISO(&media Media, config Config, &ops Ops) void {
+    if config.Portable || media.ISODev != "" return
+    const parts = ops.Partitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        if optical(candidate.Device) &&
+            tryISO(&media, config, candidate.Device, &ops) {
+            return
+        }
+        index += 1
+    }
+}
+
+// The root file system that was selected.
+struct Root {
+    // Names the device to mount: the mapping when verified, the image when
+    // the device is unlocked.
+    Source String
+    // Names the device with the system image.
+    Data String
+    // Names the device with its hash tree.
+    Hash String
+    // Names the dm-verity mapping, empty when verity is skipped.
+    Mapper String
+    // Tells whether it is on an optical disc.
+    Optical bool
+    // Tells whether it is an installed release.
+    FromSlot bool
+}
+
+fn portablePart(config Config, candidate Partition, hashToo bool) bool {
+    if !config.Portable return true
+    if candidate.PartName == config.PortableRoot return true
+    hashToo && candidate.PartName == config.PortableHash
+}
+
+// The data and hash devices that may form a root, paired by position.
+struct pairs {
+    datas texts.List
+    hashes texts.List
+}
+
+fn liveCandidates(config Config, media Media, &ops Ops) pairs {
+    var datas = texts.NewList()
+    var hashes = texts.NewList()
+    const parts = ops.Partitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        index += 1
+        if optical(candidate.Device) && candidate.PartName == "" continue
+        if !portablePart(config, candidate, true) continue
+        if ops.IsVerityHash(candidate.Device) {
+            hashes.Append(text.Copy(candidate.Device))
+            continue
+        }
+        if ops.HasEROFS(candidate.Device) {
+            datas.Append(text.Copy(candidate.Device))
+        }
+    }
+    if !config.Portable && media.ISOData != "" {
+        datas.Append(text.Copy(media.ISOData))
+        hashes.Append(text.Copy(media.ISOHash))
+    }
+    pairs { datas = datas hashes = hashes }
+}
+
+// Returns a copy of a list of names.
+fn CopyNames(names texts.List) texts.List {
+    var out = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        out.Append(names.At(index))
+        index += 1
+    }
+    out
+}
+
+// Compares two words without regard to ASCII case.
+fn EqualFold(left String, right String) bool {
+    lowerASCII(left) == lowerASCII(right)
+}
+
+fn pairScore(config Config, info HashInfo, data String, &ops Ops) i32 {
+    if info.Root == "" return 1
+    if !EqualFold(info.Root, config.RootHash) return 0
+    if info.Bytes > 0 && ops.DevBytes(data) == info.Bytes return 4
+    3
+}
+
+fn sizedScore(config Config, info HashInfo, data String, &ops Ops) i32 {
+    const score = pairScore(config, info, data, &ops)
+    if score != 1 return score
+    if info.Bytes > 0 && ops.DevBytes(data) == info.Bytes return 2
+    1
+}
+
+// Adds the pairs of one hash device that reach exactly the wanted score.
+fn collectScored(
+    config Config,
+    &ops Ops,
+    datas texts.List,
+    hash String,
+    wanted i32,
+    &ranked pairs
+) void {
+    const info = ops.HashRoot(hash)
+    var index = 0
+    while index < datas.Len() {
+        const data = datas.At(index)
+        if sizedScore(config, info, data, &ops) == wanted {
+            ranked.datas.Append($data)
+            ranked.hashes.Append(text.Copy(hash))
+        }
+        index += 1
+    }
+}
+
+// Orders every data and hash combination, the pair the signed hash names
+// first, keeping the given order among equals.
+fn rankPairs(
+    config Config,
+    &ops Ops,
+    datas texts.List,
+    hashes texts.List
+) pairs {
+    var ranked = pairs { datas = texts.NewList() hashes = texts.NewList() }
+    var wanted = 4
+    while wanted >= 0 {
+        var index = 0
+        while index < hashes.Len() {
+            collectScored(
+                config,
+                &ops,
+                datas,
+                hashes.At(index),
+                wanted,
+                &ranked
+            )
+            index += 1
+        }
+        wanted -= 1
+    }
+    ranked
+}
+
+fn samePairOrigin(media Media, &ops Ops, data String, hash String) bool {
+    const slotData = media.SlotDatas.Contains(data)
+    if slotData != media.SlotHashes.Contains(hash) return false
+    const isoData = media.ISOData != "" && data == media.ISOData
+    const isoHash = media.ISOHash != "" && hash == media.ISOHash
+    if isoData != isoHash return false
+    if !slotData && !isoData return ops.DiskOf(data) == ops.DiskOf(hash)
+    true
+}
+
+fn selectVerified(config Config, media Media, &ops Ops) Option<Root> {
+    var candidates = pairs { datas = texts.NewList() hashes = texts.NewList() }
+    if config.Live {
+        candidates = liveCandidates(config, media, &ops)
+    } else {
+        candidates = pairs {
+            datas = CopyNames(media.SlotDatas)
+            hashes = CopyNames(media.SlotHashes)
+        }
+    }
+    const ranked = rankPairs(config, &ops, candidates.datas, candidates.hashes)
+    var index = 0
+    while index < ranked.datas.Len() {
+        const data = ranked.datas.At(index)
+        const hash = ranked.hashes.At(index)
+        index += 1
+        if !samePairOrigin(media, &ops, data, hash) continue
+        ops.CloseVerity(RootMapper())
+        const opened = ops.OpenVerity(RootMapper(), data, hash, config.RootHash)
+        match opened {
+            Err(reason): {}
+            Ok(node): {
+                if ops.HasEROFS(node) {
+                    return .Some(Root {
+                        Source = node
+                        Data = data
+                        Hash = hash
+                        Mapper = RootMapper()
+                        Optical = false
+                        FromSlot = false
+                    })
+                }
+                ops.CloseVerity(RootMapper())
+            }
+        }
+    }
+    .None
+}
+
+fn rawRoot($device String) Root {
+    Root {
+        Source = text.Copy(device)
+        Data = device
+        Hash = ""
+        Mapper = ""
+        Optical = false
+        FromSlot = false
+    }
+}
+
+// Finds, among the installed slots, the one the signed hash matches.
+fn signedSlot(config Config, media Media, &ops Ops) Option<Root> {
+    const probe = "vroot-select"
+    var dataIndex = 0
+    while dataIndex < media.SlotDatas.Len() {
+        const data = media.SlotDatas.At(dataIndex)
+        var hashIndex = 0
+        while hashIndex < media.SlotHashes.Len() {
+            const hash = media.SlotHashes.At(hashIndex)
+            hashIndex += 1
+            ops.CloseVerity(probe)
+            const opened = ops.OpenVerity(probe, data, hash, config.RootHash)
+            match opened {
+                Err(reason): {}
+                Ok(node): {
+                    const matches = ops.HasEROFS(node)
+                    ops.CloseVerity(probe)
+                    if matches {
+                        Logf(
+                            "unlocked: selected the root slot that matches " +
+                            "the signed hash: " +
+                            data
+                        )
+                        return .Some(rawRoot(text.Copy(data)))
+                    }
+                }
+            }
+        }
+        dataIndex += 1
+    }
+    .None
+}
+
+fn unlockedCandidates(config Config, media Media, &ops Ops) texts.List {
+    if !config.Live return CopyNames(media.SlotDatas)
+    var candidates = texts.NewList()
+    if media.ISOData != "" {
+        candidates.Append(text.Copy(media.ISOData))
+    }
+    const parts = ops.Partitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        if portablePart(config, candidate, false) {
+            candidates.Append(text.Copy(candidate.Device))
+        }
+        index += 1
+    }
+    candidates
+}
+
+fn selectUnlocked(config Config, media Media, &ops Ops) Option<Root> {
+    if !config.Live && media.SlotHashes.Len() > 0 {
+        const signed = signedSlot(config, media, &ops)
+        match signed {
+            Some(root): {
+                return .Some(root)
+            }
+            None: {}
+        }
+    }
+    const candidates = unlockedCandidates(config, media, &ops)
+    var index = 0
+    while index < candidates.Len() {
+        const device = candidates.At(index)
+        if ops.HasEROFS(device) return .Some(rawRoot($device))
+        index += 1
+    }
+    .None
+}
+
+// Tells why no root was selected.
+enum SelectError {
+    // The kernel command line carries no usable root hash.
+    NoRootHash
+    // The data partition holds a file system the kernel refuses to mount, so
+    // no slot could be read and no root hash was ever compared.
+    DataUnmountable
+    // No root image matches the signed root hash.
+    NoMatch
+    // The anchor boot found no release it can vouch for.
+    Anchor(reason String)
+}
+
+fn pickRoot(config Config, media Media, &ops Ops) Option<Root> {
+    if config.RootHash == "" return .None
+    if config.Unlocked return selectUnlocked(config, media, &ops)
+    selectVerified(config, media, &ops)
+}
+
+fn onlyUnmountable(media Media) bool {
+    media.DataDev == "" && media.ISODev == "" &&
+        media.UnmountableDevices.Len() > 0
+}
+
+// Takes the root hash of an anchor boot from the signed release kept on the
+// data partition, once that partition is mounted.
+fn chooseAnchor(&config Config, &media Media) Result<void, SelectError> {
+    if !config.Anchor || config.RootHash != "" || media.DataDev == "" return .Ok
+    const rootfs = config.DataMount + "/boot/rootfs"
+    const rootKey = fs.ReadBytesSync(FirmwareRootKey(), 4096) else {
+        return .Err(.Anchor("anchor boot without the release root key"))
+    }
+    const chosen = ChooseAnchorRoot(
+        rootfs + "/deployment.json",
+        rootfs,
+        config.DataMount + AnchorESP(),
+        rootKey,
+        anchorNow()
+    )
+    const choice = chosen else reason {
+        return .Err(.Anchor("anchor boot: " + reason))
+    }
+    if !ValidRootHash(choice.RootHash) {
+        return .Err(
+            .Anchor("anchor boot: the release names no valid root hash")
+        )
+    }
+    Logf(
+        "anchor boot: release " + choice.Version + " (trial " + format.Bool(
+            choice.Trial
+        ) + ")"
+    )
+    config.RootHash = text.Copy(choice.RootHash)
+    media.AnchorVersion = text.Copy(choice.Version)
+    media.AnchorHash = text.Copy(choice.RootHash)
+    media.AnchorTrial = choice.Trial
+    .Ok
+}
+
+// Counts the looks in a row at which only broken partitions were there.
+fn refusals(before i32, media Media) i32 {
+    if !onlyUnmountable(media) return 0
+    before + 1
+}
+
+fn tellWaiting(media Media) void {
+    if media.DataDev != "" || media.ISODev != "" return
+    Logf("waiting for boot media")
+}
+
+// Tells where a root was found.
+fn describedRoot($root Root, media Media) Root {
+    var out = root
+    out.Optical = media.ISOData != "" && out.Data == media.ISOData
+    out.FromSlot = media.SlotDatas.Contains(out.Data)
+    out
+}
+
+// Searches the media until a root matches the signed hash, or the attempts
+// run out.
+fn SelectRoot($given Config, &media Media, &ops Ops) Result<Root, SelectError> {
+    var config = withDefaults($given)
+    if !config.Anchor && !ValidRootHash(config.RootHash) {
+        return .Err(.NoRootHash)
+    }
+    var refused = 0
+    var attempt = 0
+    while attempt < config.Attempts {
+        FindData(&media, config, &ops)
+        chooseAnchor(&config, &media) else error {
+            return .Err(error)
+        }
+        if !config.Anchor {
+            FindISO(&media, config, &ops)
+        }
+        if const root = pickRoot(config, media, &ops) {
+            return .Ok(describedRoot($root, media))
+        }
+        refused = refusals(refused, media)
+        if refused == unmountableTries() return .Err(.DataUnmountable)
+        if attempt == 0 {
+            tellWaiting(media)
+        }
+        ops.Sleep(config.Interval)
+        attempt += 1
+    }
+    if onlyUnmountable(media) return .Err(.DataUnmountable)
+    .Err(.NoMatch)
+}
+
+// Lets go of an installed data partition a live root does not belong to.
+//
+// Reports whether the data partition stays mounted for the root.
+fn ReleaseUnrelatedData(
+    $given Config,
+    &media Media,
+    root Root,
+    &ops Ops
+) Result<bool, String> {
+    const config = withDefaults($given)
+    if media.DataDev == "" return .Ok(false)
+    if root.FromSlot return .Ok(true)
+    if config.Portable && ops.Exists(config.DataMount + "/.atom-var") {
+        Logf(
+            "portable: raw root " + root.Data + " using installed data " +
+            media.DataDev
+        )
+        return .Ok(true)
+    }
+    var index = 0
+    while index < media.SlotDatas.Len() {
+        // What stays open does no harm; the kernel drops it at the end.
+        discard ops.DetachLoop(media.SlotDatas.At(index))
+        index += 1
+    }
+    index = 0
+    while index < media.SlotHashes.Len() {
+        // What stays open does no harm; the kernel drops it at the end.
+        discard ops.DetachLoop(media.SlotHashes.At(index))
+        index += 1
+    }
+    if !ops.Unmount(config.DataMount) {
+        return .Err(
+            "cannot detach the unrelated data partition " + media.DataDev
+        )
+    }
+    Logf("live: ignored unrelated data partition " + media.DataDev)
+    media.DataDev = ""
+    media.SlotDatas = texts.NewList()
+    media.SlotHashes = texts.NewList()
+    .Ok(false)
+}

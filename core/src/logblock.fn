@@ -1,0 +1,256 @@
+package atomcore
+
+import crypto
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Counts the bytes of a block. Every number in it is little endian:
+//
+//     0    magic, `SLG1`
+//     4    identity of the ring the block was written for, 16 bytes
+//     20   sequence, 8 bytes, never used twice
+//     28   number of the boot, 4 bytes
+//     32   counter of the TPM at that boot, 8 bytes, 0 without one
+//     40   SHA-256 of the block before, 32 bytes, zeros in the first
+//     72   X25519 key made for this block alone, 32 bytes
+//     104  nonce, 12 bytes
+//     116  size of what follows, 2 bytes
+//     118  what was sealed and its 16-byte tag, then zeros
+//
+// The first 118 bytes are authenticated too. The key comes out of HKDF
+// over SHA-256, from the secret the two keys agree on, with both public
+// keys as the salt.
+//
+// A block nobody wrote holds `SLG0`, the identity of the ring and its own
+// place, so a writer that reaches the disk by sector can prove that a
+// block belongs to the ring before it overwrites it.
+const LogBlockSize u64 = 4096
+
+const logHeaderSize u64 = 118
+
+const logTagSize u64 = 16
+
+// Limits what one block can hold.
+const MaxLogPayload u64 = 3962
+
+// The error of a payload that does not fit in a block.
+const LogTooLarge = "sealedlog: payload larger than a block"
+
+// The error of something that is not a block.
+const NotLogBlock = "sealedlog: not a sealed block"
+
+// The error of a key that is not the reader's.
+const LogNotOpened = "sealedlog: block does not open with this key"
+
+// The part of a block anybody can read. Hashes and the identity are in
+// lowercase hexadecimal.
+struct LogHeader {
+    // Identifies the ring.
+    Ring String
+    // Holds the sequence of the block.
+    Sequence u64
+    // Holds the number of the boot.
+    Boot u64
+    // Holds the counter of the TPM at that boot.
+    Counter u64
+    // Holds the hash of the block before.
+    Previous String
+
+    // Returns a copy.
+    fn Clone(self) LogHeader {
+        LogHeader {
+            Ring = text.Copy(self.Ring)
+            Sequence = self.Sequence
+            Boot = self.Boot
+            Counter = self.Counter
+            Previous = text.Copy(self.Previous)
+        }
+    }
+}
+
+// Reads a number of `size` bytes, the lowest first.
+fn littleAt(data bytes.Bytes, offset u64, size u64) u64 {
+    var value u64 = 0
+    for index in 0..size {
+        const byte = data.At(offset + size - 1 - index) else 0
+        value = value * 256 + byte
+    }
+    value
+}
+
+fn hexAt(data bytes.Bytes, offset u64, size u64) String {
+    const part = data.Slice(offset, offset + size) else {
+        return ""
+    }
+    texts.Hex(part)
+}
+
+fn unhex(value String, size u64) own bytes.Bytes {
+    if value == "" return zeros(size)
+    const data = texts.FromHex(value) else {
+        return zeros(size)
+    }
+    data
+}
+
+fn zeros(count u64) own bytes.Bytes {
+    var out = newLogWords()
+    for index in 0..count {
+        out.byte(0)
+    }
+    out.done()
+}
+
+fn logKey(
+    shared bytes.Bytes,
+    made bytes.Bytes,
+    reader bytes.Bytes
+) Result<own bytes.Bytes, String> {
+    var salt = newLogWords()
+    salt.put(made)
+    salt.put(reader)
+    const info = bytes.FromText("sinty sealed log v1")
+    const key = crypto.Hkdf(shared, salt.done(), info, 32) else error {
+        return .Err("sealedlog: " + crypto.Describe(error))
+    }
+    .Ok(key)
+}
+
+fn logCryptoFailure(error crypto.Error) String {
+    "sealedlog: " + crypto.Describe(error)
+}
+
+// Seals a payload into a block that only the holder of the private key of
+// `reader` can open.
+fn SealLogBlock(
+    reader bytes.Bytes,
+    header LogHeader,
+    payload bytes.Bytes
+) Result<own bytes.Bytes, String> {
+    const size = LengthOf(payload)
+    if size > MaxLogPayload return .Err(LogTooLarge)
+    const made = crypto.NewX25519Key() else error {
+        return .Err(logCryptoFailure(error))
+    }
+    const shared = made.Agree(reader) else error {
+        return .Err(logCryptoFailure(error))
+    }
+    const key = logKey(shared, made.Public, reader)?
+    const nonce = crypto.Random(12) else error {
+        return .Err(logCryptoFailure(error))
+    }
+    var head = newLogWords()
+    head.put(bytes.FromText("SLG1"))
+    head.put(unhex(header.Ring, 16))
+    head.word(header.Sequence, 8)
+    head.word(header.Boot, 4)
+    head.word(header.Counter, 8)
+    head.put(unhex(header.Previous, 32))
+    head.put(made.Public)
+    head.put(nonce)
+    head.word(size + logTagSize, 2)
+    const clear = head.done()
+    const sealed = crypto.SealGCM(key, nonce, payload, clear) else error {
+        return .Err(logCryptoFailure(error))
+    }
+    var out = newLogWords()
+    out.put(clear)
+    out.put(sealed)
+    out.put(zeros(LogBlockSize - out.size()))
+    .Ok(out.done())
+}
+
+fn magicOf(data bytes.Bytes) u64 {
+    littleAt(data, 0, 4)
+}
+
+// `SLG1` and `SLG0`, read as numbers.
+const writtenMagic u64 = 826_756_179
+
+const emptyMagic u64 = 809_978_963
+
+fn sealedSize(data bytes.Bytes) u64 {
+    littleAt(data, 116, 2)
+}
+
+// Reads the header out of the first bytes of a block.
+fn headerFrom(data bytes.Bytes) Option<LogHeader> {
+    if LengthOf(data) < logHeaderSize return .None
+    if magicOf(data) != writtenMagic return .None
+    const size = sealedSize(data)
+    if size < logTagSize || logHeaderSize + size > LogBlockSize return .None
+    .Some(LogHeader {
+        Ring = hexAt(data, 4, 16)
+        Sequence = littleAt(data, 20, 8)
+        Boot = littleAt(data, 28, 4)
+        Counter = littleAt(data, 32, 8)
+        Previous = hexAt(data, 40, 32)
+    })
+}
+
+// Reads the header of a block without opening it.
+fn ParseLogHeader(data bytes.Bytes) Result<LogHeader, String> {
+    if LengthOf(data) < LogBlockSize return .Err(NotLogBlock)
+    const header = headerFrom(data) else {
+        return .Err(NotLogBlock)
+    }
+    .Ok(header)
+}
+
+// Returns what a block of a ring holds before anybody writes it.
+fn EmptyLogBlock(ring String, index u64) own bytes.Bytes {
+    var out = newLogWords()
+    out.put(bytes.FromText("SLG0"))
+    out.put(unhex(ring, 16))
+    out.word(index, 4)
+    out.put(zeros(LogBlockSize - 24))
+    out.done()
+}
+
+// Returns the identity of the ring a block belongs to, written or not.
+fn RingOfLogBlock(data bytes.Bytes) Option<String> {
+    if LengthOf(data) < LogBlockSize return .None
+    const magic = magicOf(data)
+    if magic != writtenMagic && magic != emptyMagic return .None
+    .Some(hexAt(data, 4, 16))
+}
+
+// Returns the hash the next block carries: of the header and of what was
+// sealed.
+fn LogBlockHash(data bytes.Bytes) String {
+    const whole = data.Slice(0, logHeaderSize + sealedSize(data)) else {
+        return ""
+    }
+    HexSum(whole)
+}
+
+// Opens a block with the private key of the reader.
+fn OpenLogBlock(
+    reader crypto.X25519Key,
+    data bytes.Bytes
+) Result<own bytes.Bytes, String> {
+    discard ParseLogHeader(data)?
+    const made = data.Slice(72, 104) else {
+        return .Err(NotLogBlock)
+    }
+    const shared = reader.Agree(made) else {
+        return .Err(LogNotOpened)
+    }
+    const key = logKey(shared, made, reader.Public)?
+    const nonce = data.Slice(104, 116) else {
+        return .Err(NotLogBlock)
+    }
+    const clear = data.Slice(0, logHeaderSize) else {
+        return .Err(NotLogBlock)
+    }
+    const end = logHeaderSize + sealedSize(data)
+    const sealed = data.Slice(logHeaderSize, end) else {
+        return .Err(NotLogBlock)
+    }
+    const plain = crypto.OpenGCM(key, nonce, sealed, clear) else {
+        return .Err(LogNotOpened)
+    }
+    .Ok(plain)
+}

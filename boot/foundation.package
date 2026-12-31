@@ -1,0 +1,11 @@
+format foundation.package/v1
+name bootkit
+version 0.1.0
+language 2
+fcs strict
+target linux
+source src
+test_source tests
+dependency linux ^0.2.3 registry foundation
+dependency ed25519 ^0.1.0 registry foundation
+dependency texts ^0.1.13 registry foundation

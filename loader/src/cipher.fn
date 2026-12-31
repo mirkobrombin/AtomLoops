@@ -1,0 +1,216 @@
+package loader
+
+fn doubledByte(value u64) u64 {
+    const high = value >> 7
+    ((value << 1) & 255) ^ (high * 27)
+}
+
+fn turnedByte(value u64, by u64) u64 {
+    ((value << by) | (value >> (8 - by))) & 255
+}
+
+// Builds the substitution table of AES by walking the powers of three and
+// of its inverse together.
+fn substitutions() [256]u64 {
+    var out [256]u64 = [0; 256]
+    var p u64 = 1
+    var q u64 = 1
+    var going = true
+    while going {
+        p = p ^ doubledByte(p)
+        q = q ^ ((q << 1) & 255)
+        q = q ^ ((q << 2) & 255)
+        q = q ^ ((q << 4) & 255)
+        q = q ^ ((q >> 7) * 9)
+        const mixed = q ^ turnedByte(q, 1) ^ turnedByte(q, 2) ^
+            turnedByte(q, 3) ^ turnedByte(q, 4)
+        out[sizeFrom(p)] = mixed ^ 99
+        going = p != 1
+    }
+    out[0] = 99
+    out
+}
+
+// Expands a key of 32 bytes into the fifteen round keys of AES-256.
+fn roundKeys(key region, table [u64]) [240]u64 {
+    var out [240]u64 = [0; 240]
+    var at usize = 0
+    while at < 32 {
+        out[at] = u64.From(byteAt(key, at))
+        at += 1
+    }
+    var constant u64 = 1
+    while at < 240 {
+        var word = [out[at - 4], out[at - 3], out[at - 2], out[at - 1]]
+        if at % 32 == 0 {
+            word = [
+                table[sizeFrom(word[1])] ^ constant, table[sizeFrom(word[2])],
+                table[sizeFrom(word[3])], table[sizeFrom(word[0])]
+            ]
+            constant = doubledByte(constant)
+        }
+        if at % 32 == 16 {
+            word = [
+                table[sizeFrom(word[0])], table[sizeFrom(word[1])],
+                table[sizeFrom(word[2])], table[sizeFrom(word[3])]
+            ]
+        }
+        var index usize = 0
+        while index < 4 {
+            out[at + index] = out[at + index - 32] ^ word[index]
+            index += 1
+        }
+        at += 4
+    }
+    out
+}
+
+// Enciphers one block of sixteen bytes.
+fn enciphered(block [16]u64, keys [u64], table [u64]) [16]u64 {
+    var state = block
+    var at usize = 0
+    while at < 16 {
+        state[at] = state[at] ^ keys[at]
+        at += 1
+    }
+    var round usize = 1
+    while round < 15 {
+        var next [16]u64 = [0; 16]
+        at = 0
+        while at < 16 {
+            next[at] = table[sizeFrom(state[(at + (at % 4) * 4) % 16])]
+            at += 1
+        }
+        if round < 14 {
+            mixColumns(&next)
+        }
+        at = 0
+        while at < 16 {
+            state[at] = next[at] ^ keys[round * 16 + at]
+            at += 1
+        }
+        round += 1
+    }
+    state
+}
+
+fn mixColumns(&state [u64]) void {
+    var at usize = 0
+    while at < 16 {
+        const a = state[at]
+        const b = state[at + 1]
+        const c = state[at + 2]
+        const d = state[at + 3]
+        const all = a ^ b ^ c ^ d
+        state[at] = a ^ all ^ doubledByte(a ^ b)
+        state[at + 1] = b ^ all ^ doubledByte(b ^ c)
+        state[at + 2] = c ^ all ^ doubledByte(c ^ d)
+        state[at + 3] = d ^ all ^ doubledByte(d ^ a)
+        at += 4
+    }
+}
+
+// The running value of GHASH and its key, each as two halves.
+struct authentic {
+    high u64
+    low u64
+    keyHigh u64
+    keyLow u64
+}
+
+fn absorb(&hash authentic, high u64, low u64) void {
+    const x = hash.high ^ high
+    const y = hash.low ^ low
+    var outHigh u64 = 0
+    var outLow u64 = 0
+    var stepHigh = hash.keyHigh
+    var stepLow = hash.keyLow
+    var bit u64 = 0
+    while bit < 128 {
+        const from = x if bit < 64 else y
+        if ((from >> (63 - bit % 64)) & 1) == 1 {
+            outHigh = outHigh ^ stepHigh
+            outLow = outLow ^ stepLow
+        }
+        const odd = stepLow & 1
+        stepLow = (stepLow >> 1) | ((stepHigh & 1) << 63)
+        stepHigh = (stepHigh >> 1) ^ (odd * 0xE100000000000000)
+        bit += 1
+    }
+    hash.high = outHigh
+    hash.low = outLow
+}
+
+fn absorbAll(&hash authentic, data region) void {
+    var block [16]u8 = [0; 16]
+    const held = regionOf(&block)
+    var at usize = 0
+    while at < data.size {
+        clear(held)
+        copyAt(held, 0, part(data, at, at + 16))
+        absorb(&hash, big(held, 0, 8), big(held, 8, 8))
+        at += 16
+    }
+}
+
+fn counterBlock(nonce region, counter u64) [16]u64 {
+    var out [16]u64 = [0; 16]
+    var at usize = 0
+    while at < 12 {
+        out[at] = u64.From(byteAt(nonce, at))
+        at += 1
+    }
+    out[14] = counter >> 8 & 255
+    out[15] = counter & 255
+    out
+}
+
+// Seals the text in place with AES-256-GCM and writes the tag of sixteen
+// bytes. It serves one block of the log: at most 65,000 blocks of a text.
+fn seal(
+    key region,
+    nonce region,
+    extra region,
+    content region,
+    tag region
+) void {
+    const table = substitutions()
+    const keys = roundKeys(key, table)
+    const zeroBlock [16]u64 = [0; 16]
+    const secret = enciphered(zeroBlock, keys, table)
+    var hash = authentic {
+        high = 0
+        low = 0
+        keyHigh = halfOf(secret, 0)
+        keyLow = halfOf(secret, 8)
+    }
+    absorbAll(&hash, extra)
+    var at usize = 0
+    var counter u64 = 2
+    while at < content.size {
+        const stream = enciphered(counterBlock(nonce, counter), keys, table)
+        var index usize = 0
+        while index < 16 && at + index < content.size {
+            const mixed = u64.From(byteAt(content, at + index)) ^ stream[index]
+            putByte(content, at + index, lowByte(mixed))
+            index += 1
+        }
+        at += 16
+        counter += 1
+    }
+    absorbAll(&hash, content)
+    absorb(&hash, u64.From(extra.size) * 8, u64.From(content.size) * 8)
+    const mask = enciphered(counterBlock(nonce, 1), keys, table)
+    putBig(tag, 0, 8, hash.high ^ halfOf(mask, 0))
+    putBig(tag, 8, 8, hash.low ^ halfOf(mask, 8))
+}
+
+fn halfOf(block [16]u64, from usize) u64 {
+    var out u64 = 0
+    var at usize = 0
+    while at < 8 {
+        out = (out << 8) | block[from + at]
+        at += 1
+    }
+    out
+}

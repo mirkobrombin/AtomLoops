@@ -1,0 +1,264 @@
+package main
+
+import atomcore
+import gofiles
+import gojson
+import linux
+import std.bytes
+import std.text
+import texts
+
+// What the desktop shows about updates. The state is one of idle,
+// available, held, downloading, ready and error.
+struct updateStatus {
+    state String
+    current String
+    latest String
+    productName String
+    productVersion String
+    productBuild String
+    consentToken String
+    percent i64
+    error String
+    loaderAvailable i64
+    // Holds the offer to change without a restart, as a JSON object.
+    live String
+    tag String
+    heldUntil i64
+    // Holds the hash of the release description that was offered. Clients
+    // get a token made from it.
+    manifestHash String
+    // Tells that asking again may help. Only the check itself uses it.
+    passing bool
+
+    fn Clone(self) updateStatus {
+        updateStatus {
+            state = text.Copy(self.state)
+            current = text.Copy(self.current)
+            latest = text.Copy(self.latest)
+            productName = text.Copy(self.productName)
+            productVersion = text.Copy(self.productVersion)
+            productBuild = text.Copy(self.productBuild)
+            consentToken = text.Copy(self.consentToken)
+            percent = self.percent
+            error = text.Copy(self.error)
+            loaderAvailable = self.loaderAvailable
+            live = text.Copy(self.live)
+            tag = text.Copy(self.tag)
+            heldUntil = self.heldUntil
+            manifestHash = text.Copy(self.manifestHash)
+            passing = self.passing
+        }
+    }
+
+    fn write(self, &writer gojson.Writer) void {
+        writer.Open()
+        atomcore.WriteWord(&writer, "state", self.state)
+        atomcore.WriteWord(&writer, "current", self.current)
+        atomcore.WriteWord(&writer, "latest", self.latest)
+        atomcore.WriteSomeWord(&writer, "product_name", self.productName)
+        atomcore.WriteSomeWord(
+            &writer,
+            "product_version",
+            self.productVersion
+        )
+        atomcore.WriteSomeWord(&writer, "product_build", self.productBuild)
+        atomcore.WriteSomeWord(&writer, "consent_token", self.consentToken)
+        atomcore.WriteNumber(&writer, "percent", self.percent)
+        atomcore.WriteSomeWord(&writer, "error", self.error)
+        atomcore.WriteSomeNumber(
+            &writer,
+            "loader_available",
+            self.loaderAvailable
+        )
+        if self.live != "" {
+            writer.Key("live")
+            writer.Raw(self.live)
+        }
+        atomcore.WriteSomeWord(&writer, "tag", self.tag)
+        atomcore.WriteSomeNumber(&writer, "held_until", self.heldUntil)
+    }
+
+    // Returns the status in the words of one line.
+    fn encoded(self) String {
+        var writer = gojson.NewWriter()
+        self.write(&writer)
+        writer.Close()
+        compact(writer)
+    }
+
+    // Returns the status for a person to read.
+    fn shown(self) String {
+        var writer = gojson.NewWriter()
+        self.write(&writer)
+        writer.Close()
+        indented(writer)
+    }
+
+    // Returns the status with what only this program needs.
+    fn kept(self) gojson.Writer {
+        var writer = gojson.NewWriter()
+        self.write(&writer)
+        atomcore.WriteSomeWord(&writer, "manifest_sha256", self.manifestHash)
+        if self.passing {
+            atomcore.WriteFlag(&writer, "passing", true)
+        }
+        writer.Close()
+        writer
+    }
+
+    // Returns the status as clients may see it: an offer comes with the
+    // token that accepts exactly this release.
+    fn forClients(self) updateStatus {
+        var out = self.Clone()
+        out.consentToken = ""
+        if self.state != "available" || self.manifestHash == "" return out
+        out.consentToken = atomcore.HexSum(bytes.FromText(
+                "atomloops-update-consent-v1:" + self.manifestHash
+            ))
+        out
+    }
+
+    // Returns what tells this status from any other.
+    fn mark(self) String {
+        var plain = self.forClients()
+        plain.tag = ""
+        const sum = atomcore.HexSum(bytes.FromText(plain.encoded()))
+        texts.Slice(sum, 0, 16)
+    }
+}
+
+fn compact(writer gojson.Writer) String {
+    const line = writer.Compact() else {
+        // Only a mistake in the order of the calls ends here.
+        return "{}"
+    }
+    line
+}
+
+fn indented(writer gojson.Writer) String {
+    const lines = writer.Indented("", "  ") else {
+        // Only a mistake in the order of the calls ends here.
+        return "{}"
+    }
+    lines
+}
+
+fn newStatus(state String) updateStatus {
+    updateStatus {
+        state = text.Copy(state)
+        current = ""
+        latest = ""
+        productName = ""
+        productVersion = ""
+        productBuild = ""
+        consentToken = ""
+        percent = 0
+        error = ""
+        loaderAvailable = 0
+        live = ""
+        tag = ""
+        heldUntil = 0
+        manifestHash = ""
+        passing = false
+    }
+}
+
+fn statusIn(document String) Result<updateStatus, String> {
+    const made = gojson.NewTextDecoder(document)?
+    var decoder = made
+    var out = newStatus("")
+    const fields = atomcore.FieldsOf("Status", "")
+    const root = decoder.Root()
+    const object = decoder.Object(root, gojson.Top("main.Status")) else {
+        decoder.Finish()?
+        return .Err("no status")
+    }
+    var member = object
+    while member.Next(decoder) {
+        fields.Word(&decoder, member, "state", &out.state)
+        fields.Word(&decoder, member, "current", &out.current)
+        fields.Word(&decoder, member, "latest", &out.latest)
+        fields.Word(&decoder, member, "product_name", &out.productName)
+        fields.Word(
+            &decoder,
+            member,
+            "product_version",
+            &out.productVersion
+        )
+        fields.Word(&decoder, member, "product_build", &out.productBuild)
+        fields.Number(&decoder, member, "percent", &out.percent)
+        fields.Word(&decoder, member, "error", &out.error)
+        fields.Number(
+            &decoder,
+            member,
+            "loader_available",
+            &out.loaderAvailable
+        )
+        fields.Number(&decoder, member, "held_until", &out.heldUntil)
+        fields.Word(&decoder, member, "manifest_sha256", &out.manifestHash)
+        fields.Flag(&decoder, member, "passing", &out.passing)
+    }
+    decoder.Finish()?
+    .Ok(out)
+}
+
+fn ownProcess() String {
+    const link = linux.ReadLink("/proc/self") else {
+        return "self"
+    }
+    link
+}
+
+// Puts a text in place of a file in one step.
+fn replaceFile(
+    path String,
+    temporary String,
+    content String
+) Result<void, String> {
+    gofiles.WriteFileMode(temporary, bytes.FromText(content), 420)?
+    linux.Rename(temporary, path) else error {
+        dropFile(temporary)
+        return .Err(gofiles.PathFailure("rename", temporary, error))
+    }
+    .Ok
+}
+
+fn dropFile(path String) void {
+    match linux.RemovePath(path) {
+        Ok: {}
+        // It is already gone.
+        Err(_): {}
+    }
+}
+
+fn makeParent(path String) void {
+    match atomcore.MakeDirectories(atomcore.ParentOf(path)) {
+        Ok: {}
+        // Writing the file tells what is wrong.
+        Err(_): {}
+    }
+}
+
+// Writes the file other programs learn the status from. No path writes
+// nothing.
+fn writeStatus(path String, status updateStatus) Result<void, String> {
+    if path == "" return .Ok
+    makeParent(path)
+    var plain = status.Clone()
+    plain.passing = false
+    const temporary = f"${path}.${ownProcess()}.tmp"
+    replaceFile(path, temporary, indented(plain.kept()))
+}
+
+// Reads that file, or returns nothing when it cannot be read.
+fn readStatus(path String) Option<updateStatus> {
+    if path == "" return .None
+    const content = atomcore.ReadText(path) else {
+        return .None
+    }
+    match statusIn(content) {
+        Ok(found): .Some(found.Clone())
+        Err(_): .None
+    }
+}

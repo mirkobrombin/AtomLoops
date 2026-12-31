@@ -1,0 +1,25 @@
+package bootkit
+
+test "a device-mapper target carries its range, kind and parameters" {
+    const target = dmTarget(2048, 4096, "linear", "259:3 12288")
+    const size = target.Len() else {
+        fail("no target")
+    }
+    expect(little(target, 0, 8) == 2048)
+    expect(little(target, 8, 8) == 4096)
+    expect(little(target, 20, 4) == size)
+    expect(size % 8 == 0)
+    expect(zeroTrimmed(target, 24, 40) == "linear")
+    expect(zeroTrimmed(target, 40, size) == "259:3 12288")
+}
+
+test "device-mapper requests are numbered as the kernel expects" {
+    expect(dmRequest(3) == 3241737475)
+    expect(dmRequest(9) == 3241737481)
+}
+
+test "a mapping name cannot be empty, long or a path" {
+    expect(validMappingName("atom-root"))
+    expect(!validMappingName(""))
+    expect(!validMappingName("a/b"))
+}

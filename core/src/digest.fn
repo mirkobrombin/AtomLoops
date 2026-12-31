@@ -1,0 +1,179 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.format
+import std.text
+import std.time
+import texts
+
+// The bytes a file is hashed by at a time: large enough that the calls to
+// the kernel cost nothing, small enough to stay in the processor's cache.
+fn readChunk() u64 {
+    262144
+}
+
+// Hashes what is left of a descriptor, at most `limit` bytes of it.
+fn hashSome(
+    descriptor i32,
+    path String,
+    limit u64,
+    &hash bytes.Sha256
+) Result<u64, String> {
+    var total u64 = 0
+    while total < limit {
+        const left = limit - total
+        const size = lesser(left, readChunk())
+        const part = linux.ReadSome(descriptor, size) else error {
+            return .Err(gofiles.PathFailure("read", path, error))
+        }
+        const got = LengthOf(part)
+        if got == 0 return .Ok(total)
+        hash.WriteBytes(part) else {
+            return .Err("read " + path + ": file too large")
+        }
+        total += got
+    }
+    .Ok(total)
+}
+
+fn unbounded() u64 {
+    18446744073709551615
+}
+
+fn finished(&hash bytes.Sha256) String {
+    const sum = hash.Finish() else {
+        return ""
+    }
+    texts.Hex(sum)
+}
+
+// Returns the SHA-256 of a file in hex. The file is read in chunks, so its
+// size does not matter.
+fn HashFile(path String) Result<String, String> {
+    const file = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    var hash = bytes.NewSha256()
+    const all = unbounded()
+    match hashSome(file.Descriptor(), path, all, &hash) {
+        Ok(_): .Ok(finished(&hash))
+        Err(reason): .Err(reason)
+    }
+}
+
+fn hexDigest(value String) bool {
+    const size = text.ByteLen(value)
+    if size != 64 return false
+    match texts.FromHex(texts.Lower(value)) {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+// Checks a file against a SHA-256 in hex, whatever the case of its
+// letters, so that a damaged or short download can never be staged.
+fn VerifySHA256(path String, want String) Result<void, String> {
+    if !hexDigest(want) {
+        return .Err("verify: bad expected hash " + texts.Quoted(want))
+    }
+    const got = HashFile(path) else reason {
+        return .Err(reason)
+    }
+    if got == texts.Lower(want) return .Ok
+    .Err(
+        "verify: " + path + " sha256 mismatch: got " + got + " want " + want
+    )
+}
+
+// Reports whether a file has a SHA-256.
+fn matchesHash(path String, want String) bool {
+    match VerifySHA256(path, want) {
+        Ok: true
+        Err(_): false
+    }
+}
+
+// Counts the bytes of a block of a system image: 4 MiB.
+fn BlockSize() i64 {
+    4194304
+}
+
+// Returns the SHA-256 of every block of a file.
+fn HashBlocks(path String, size u64) Result<texts.List, String> {
+    const file = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    var out = texts.NewList()
+    while true {
+        var hash = bytes.NewSha256()
+        const got = hashSome(
+            file.Descriptor(),
+            path,
+            size,
+            &hash
+        ) else reason {
+            return .Err(reason)
+        }
+        if got > 0 {
+            out.Append(finished(&hash))
+        }
+        if got < size return .Ok(out)
+    }
+    .Ok(out)
+}
+
+// How the system image of a release is cut to be fetched from neighbours.
+struct BlockPlan {
+    // Counts the bytes of a block.
+    Size i64
+    // Lists the SHA-256 of every block.
+    Hashes texts.List
+}
+
+// The error of a release that cannot be fetched by blocks.
+fn NoBlocks() String {
+    "release carries no block hashes"
+}
+
+methods Manifest {
+    // Returns the blocks of the system image, once their size and hashes
+    // are known to make sense.
+    fn RootFSBlockPlan(self) Result<BlockPlan, String> {
+        if self.RootFSBlockSize <= 0 || self.RootFSBlocks.Len() == 0 {
+            return .Err(NoBlocks())
+        }
+        if self.RootFSBlockSize > 67108864 {
+            return .Err(
+                "release block size " + format.I64(self.RootFSBlockSize) +
+                " is out of range"
+            )
+        }
+        var index = 0
+        while index < self.RootFSBlocks.Len() {
+            const hash = self.RootFSBlocks.At(index)
+            if text.ByteLen(hash) != 64 {
+                return .Err(
+                    "release block hash " + texts.Quoted(hash) +
+                    " is malformed"
+                )
+            }
+            index += 1
+        }
+        .Ok(BlockPlan {
+            Size = self.RootFSBlockSize
+            Hashes = self.RootFSBlocks.Copy()
+        })
+    }
+
+    // Reports whether the release may no longer be offered at a moment. A
+    // release that does not say until when never may.
+    fn ExpiredAt(self, now i64) bool {
+        if self.Expires == "" return true
+        const limit = ParseMoment(self.Expires) else {
+            return true
+        }
+        now >= limit
+    }
+}

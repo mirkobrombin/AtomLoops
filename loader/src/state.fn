@@ -1,0 +1,210 @@
+package loader
+
+const nextSlot usize = 0
+const activeSlot usize = 1
+const previousSlot usize = 2
+const recoverySlot usize = 3
+
+// What the running system asked for on the next start.
+struct bootState {
+    next bool
+    recovery bool
+    trial bool
+    attempts u64
+}
+
+// Finds the value of a line that starts with "key=".
+fn lineValue(content region, key String) region {
+    const size = lengthOf(key)
+    var at usize = 0
+    while at < content.size {
+        const starts = at == 0 || byteAt(content, at - 1) == 10
+        if starts && holds(content, at, key) &&
+            byteAt(content, at + size) == 61 {
+            var end = at + size + 1
+            while end < content.size && !endsLine(byteAt(content, end)) {
+                end += 1
+            }
+            return part(content, at + size + 1, end)
+        }
+        at += 1
+    }
+    emptyRegion()
+}
+
+fn endsLine(letter u8) bool {
+    letter == 10 || letter == 13
+}
+
+fn isDigit(letter u8) bool {
+    letter >= 48 && letter <= 57
+}
+
+// Adds a digit, and stays at the largest number instead of passing it.
+fn withDigit(value u64, letter u8) u64 {
+    const digit = u64.From(letter - 48)
+    if value > (0xFFFFFFFFFFFFFFFF - digit) / 10 return 0xFFFFFFFFFFFFFFFF
+    value * 10 + digit
+}
+
+fn parseBootState(content region) bootState {
+    var attempts u64 = 0
+    const digits = lineValue(content, "attempts")
+    var at usize = 0
+    while at < digits.size {
+        const letter = byteAt(digits, at)
+        if isDigit(letter) {
+            attempts = withDigit(attempts, letter)
+        }
+        at += 1
+    }
+    const target = lineValue(content, "target")
+    bootState {
+        next = isText(target, "next")
+        recovery = isText(target, "recovery")
+        trial = isText(lineValue(content, "trial"), "1")
+        attempts = attempts
+    }
+}
+
+// Writes a number in digits and returns where they end.
+fn putNumber(target region, at usize, value u64) usize {
+    var digits [20]u8 = [0; 20]
+    var count usize = 0
+    var rest = value
+    while count == 0 || rest > 0 {
+        digits[count] = lowByte(48 + rest % 10)
+        rest = rest / 10
+        count += 1
+    }
+    var index usize = 0
+    while index < count {
+        putByte(target, at + index, digits[count - 1 - index])
+        index += 1
+    }
+    at + count
+}
+
+// Writes the state of a trial with the starts it has left, and returns its
+// length.
+fn formatTrial(target region, attempts u64) usize {
+    const head = putText(target, 0, "target=next\ntrial=1\nattempts=")
+    putText(target, putNumber(target, head, attempts), "\n")
+}
+
+// Lowers the starts a trial has left. The number only shrinks, so writing over
+// the old text is safe: readers stop at the end of the line.
+fn writeTrial(root *file, attempts u64) void {
+    const handle = opened(root, "boot-state", "", 3)
+    if isNull(handle) return
+    var content [64]u8 = [0; 64]
+    const written = regionOf(&content)
+    writeOpen(handle, part(written, 0, formatTrial(written, attempts)))
+    close(handle)
+}
+
+// Finds what follows a key of a flat JSON object, or the size of the text.
+fn valueStart(content region, key String) usize {
+    var at = find(content, 0, key)
+    if at == content.size return at
+    at += lengthOf(key)
+    while byteAt(content, at) == 32 || byteAt(content, at) == 58 {
+        at += 1
+    }
+    at
+}
+
+// Returns the text between the quotes that follow a key.
+fn stringValue(content region, key String) region {
+    const at = valueStart(content, key)
+    if byteAt(content, at) != 34 return emptyRegion()
+    const end = findByte(content, at + 1, 34)
+    if end == content.size return emptyRegion()
+    part(content, at + 1, end)
+}
+
+// Reads the number a text starts with, after any spaces.
+fn leadingNumber(content region) Option<u64> {
+    var at usize = 0
+    while byteAt(content, at) == 32 {
+        at += 1
+    }
+    if !isDigit(byteAt(content, at)) return .None
+    var value u64 = 0
+    while isDigit(byteAt(content, at)) {
+        value = withDigit(value, byteAt(content, at))
+        at += 1
+    }
+    .Some(value)
+}
+
+// Reports whether the owner confirmed the unlock in recovery. A record that
+// names no owner does not count.
+fn unlockArmed(content region) bool {
+    const armed = valueStart(content, "\"armed\"")
+    if !holds(content, armed, "true") return false
+    const place = after(content, valueStart(content, "\"owner_uid\""))
+    const owner = leadingNumber(place) else {
+        return false
+    }
+    owner >= 1000
+}
+
+fn sixBits(letter u8) u64 {
+    const code = u64.From(letter)
+    if code >= 65 && code <= 90 return code - 65
+    if code >= 97 && code <= 122 return code - 71
+    if code >= 48 && code <= 57 return code + 4
+    if code == 43 return 62
+    if code == 47 return 63
+    64
+}
+
+// Decodes the base64 of a key of 32 bytes: 43 letters and one "=".
+fn decodeKey(digits region) Option< [32]u8> {
+    var out [32]u8 = [0; 32]
+    if digits.size != 44 || byteAt(digits, 43) != 61 return .None
+    const target = regionOf(&out)
+    var held u64 = 0
+    var bits u64 = 0
+    var at usize = 0
+    var written usize = 0
+    while at < 43 {
+        const value = sixBits(byteAt(digits, at))
+        if value > 63 return .None
+        held = ((held & 0xFFFF) << 6) | value
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            putByte(target, written, lowByte(held >> bits))
+            written += 1
+        }
+        at += 1
+    }
+    if (held & 3) != 0 return .None
+    .Some(out)
+}
+
+// Reads the version sealed in the ".atomver" section of a signed image. It
+// must be called on checked bytes only.
+fn imageVersion(image region) Option<u64> {
+    if image.size < 64 || !holds(image, 0, "MZ") return .None
+    const start = sizeFrom(little(image, 60, 4))
+    if start + 24 > image.size return .None
+    if !holds(image, start, "PE\0\0") return .None
+    const count = little(image, start + 6, 2)
+    var section = start + 24 + sizeFrom(little(image, start + 20, 2))
+    var index u64 = 0
+    while index < count {
+        if section + 40 > image.size return .None
+        if holds(image, section, ".atomver") {
+            const size = sizeFrom(little(image, section + 16, 4))
+            const from = sizeFrom(little(image, section + 20, 4))
+            if size == 0 || from + size > image.size return .None
+            return leadingNumber(part(image, from, from + size))
+        }
+        section += 40
+        index += 1
+    }
+    .None
+}

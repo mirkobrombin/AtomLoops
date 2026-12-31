@@ -1,0 +1,30 @@
+package bootkit
+
+import std.fs
+
+fn rewritten(name String) bool {
+    const base = "tests/testdata/deployment/" + name
+    const loaded = LoadDeployment(base + ".in.json")
+    const wanted = fs.ReadTextSync(base + ".out.json", 1048576) else {
+        return false
+    }
+    match loaded {
+        None: false
+        Some(deployment): RenderDeployment(deployment) == wanted
+    }
+}
+
+test "a deployment record is written back byte for byte" {
+    expect(rewritten("full"))
+    expect(rewritten("minimal"))
+    expect(rewritten("stale-hash"))
+    expect(rewritten("legacy"))
+}
+
+test "a deployment record falls back to its backup copy" {
+    const missing = LoadDeployment("tests/testdata/deployment/absent.json")
+    match missing {
+        None: pass()
+        Some(found): fail("a record that does not exist was loaded")
+    }
+}

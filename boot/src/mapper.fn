@@ -1,0 +1,304 @@
+package bootkit
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+
+fn putLittle(&builder bytes.Builder, value u64, width u64) void {
+    var rest = value
+    var index u64 = 0
+    while index < width {
+        // The builder was made large enough.
+        discard builder.WriteByte(rest & 255)
+        rest = rest >> 8
+        index += 1
+    }
+}
+
+fn putText(&builder bytes.Builder, value String, width u64) void {
+    // The builder was made large enough.
+    discard builder.Write(bytes.FromText(value))
+    var index = text.ByteLen(value)
+    while index < width {
+        // The builder was made large enough.
+        discard builder.WriteByte(0)
+        index += 1
+    }
+}
+
+fn builderOf(limit u64) own bytes.Builder {
+    const opened = bytes.NewBuilder(limit) else {
+        panic("cannot allocate a byte builder")
+    }
+    opened
+}
+
+fn finished(&builder bytes.Builder) own bytes.Bytes {
+    const done = builder.Finish() else {
+        panic("cannot finish a byte builder")
+    }
+    done
+}
+
+// Builds one device-mapper target: 40 header bytes, then the parameters
+// NUL-terminated and padded to eight bytes.
+fn dmTarget(
+    start u64,
+    sectors u64,
+    kind String,
+    parameters String
+) own bytes.Bytes {
+    const padded = (text.ByteLen(parameters) + 1 + 7) / 8 * 8
+    const total = padded + 40
+    var builder = builderOf(total)
+    putLittle(&builder, start, 8)
+    putLittle(&builder, sectors, 8)
+    putLittle(&builder, 0, 4)
+    putLittle(&builder, total, 4)
+    putText(&builder, kind, 16)
+    putText(&builder, parameters, padded)
+    finished(&builder)
+}
+
+fn dmHeaderSize() u64 {
+    312
+}
+
+fn dmRequest(number u64) u64 {
+    3221225472 + dmHeaderSize() * 65536 + 64768 + number
+}
+
+fn validMappingName(name String) bool {
+    const size = text.ByteLen(name)
+    size > 0 && size < 128 && !text.Contains(name, "/")
+}
+
+// Sends one device-mapper command and returns the device number the kernel
+// reports for the mapping.
+fn dmCall(
+    number u64,
+    name String,
+    flags u64,
+    payload bytes.Bytes,
+    targets u64
+) Result<u64, linux.Error> {
+    if !validMappingName(name) return .Err(.Invalid)
+    const control = linux.Open("/dev/mapper/control", .ReadWrite) else error {
+        return .Err(error)
+    }
+    const payloadSize = payload.Len() else {
+        return .Err(.Invalid)
+    }
+    var size = dmHeaderSize() + payloadSize
+    if size < 16384 {
+        size = 16384
+    }
+    var builder = builderOf(dmHeaderSize() + payloadSize)
+    putLittle(&builder, 4, 4)
+    putLittle(&builder, 0, 4)
+    putLittle(&builder, 0, 4)
+    putLittle(&builder, size, 4)
+    putLittle(&builder, dmHeaderSize(), 4)
+    putLittle(&builder, targets, 4)
+    putLittle(&builder, 0, 4)
+    putLittle(&builder, flags, 4)
+    putLittle(&builder, 0, 16)
+    putText(&builder, name, 128)
+    putText(&builder, "", 136)
+    // The builder was made large enough.
+    discard builder.Write(payload)
+    const request = finished(&builder)
+    const reply = control.Control(dmRequest(number), request, size) else error {
+        return .Err(error)
+    }
+    .Ok(little(reply, 40, 8))
+}
+
+fn noPayload() own bytes.Bytes {
+    bytes.FromText("")
+}
+
+// Returns the `major:minor` of a block device node.
+fn devNumber(path String) Result<String, String> {
+    const status = linux.Status(path) else error {
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    if !status.IsBlockDevice() return .Err(path + " is not a block device")
+    .Ok(format.U32(status.Major) + ":" + format.U32(status.Minor))
+}
+
+fn removeMapping(name String) void {
+    // What stays open does no harm; the kernel drops it at the end.
+    discard dmCall(4, name, 0, noPayload(), 0)
+}
+
+fn openMapping(
+    name String,
+    table bytes.Bytes,
+    targets u64
+) Result<String, String> {
+    const created = dmCall(3, name, 1, noPayload(), 0) else error {
+        return .Err("create " + name + ": " + linux.Describe(error))
+    }
+    const loaded = dmCall(9, name, 1, table, targets) else error {
+        removeMapping(name)
+        return .Err("load " + name + ": " + linux.Describe(error))
+    }
+    discard loaded
+    const resumed = dmCall(6, name, 0, noPayload(), 0) else error {
+        removeMapping(name)
+        return .Err("resume " + name + ": " + linux.Describe(error))
+    }
+    discard resumed
+    const node = "/dev/mapper/" + name
+    createQuietly("/dev/mapper")
+    removeQuietly(node)
+    const major = narrow32((created >> 8) & 4095)
+    const minor = narrow32((created & 255) | ((created >> 12) & 1048320))
+    linux.MakeBlockDevice(node, 384, major, minor) else error {
+        // What stays open does no harm; the kernel drops it at the end.
+        discard CloseMapping(name)
+        return .Err("node " + node + ": " + linux.Describe(error))
+    }
+    .Ok(node)
+}
+
+// Maps a data device through dm-verity under /dev/mapper/name, checked
+// against rootHash with the parameters in the superblock of the hash device.
+//
+// The mapping is read-only. A wrong root hash still creates the mapping;
+// reads fail, which is why callers confirm with a read before trusting it.
+fn OpenVerity(
+    name String,
+    dataDevice String,
+    hashDevice String,
+    rootHash String
+) Result<String, String> {
+    if !ValidRootHash(rootHash) return .Err("invalid root hash")
+    const superblock = ReadVeritySuperblock(hashDevice) else reason {
+        return .Err(hashDevice + ": " + reason)
+    }
+    const data = devNumber(dataDevice) else reason {
+        return .Err(reason)
+    }
+    const hash = devNumber(hashDevice) else reason {
+        return .Err(reason)
+    }
+    const sectors = superblock.DataBlocks * u64.From(
+        superblock.DataBlockSize
+    ) / 512
+    const table = dmTarget(
+        0,
+        sectors,
+        "verity",
+        VerityTable(superblock, data, hash, rootHash)
+    )
+    openMapping(name, table, 1)
+}
+
+// One run of sectors of a device, in 512-byte sectors.
+struct Segment {
+    // Names the device the piece is on.
+    Device String
+    // Holds its first sector.
+    Start u64
+    // Counts its sectors.
+    Sectors u64
+}
+
+// Maps pieces of devices, one after the other, as a single read-only device
+// and returns its name. A logical partition that lies in pieces inside a
+// larger one is read this way.
+fn OpenLinear(name String, pieces [Segment]) Result<String, String> {
+    if len(pieces) == 0 return .Err("no segment to map")
+    var table = builderOf(1_048_576)
+    var start u64 = 0
+    var count u64 = 0
+    for piece in pieces {
+        const number = devNumber(piece.Device)?
+        const place = number + " " + format.U64(piece.Start)
+        // The builder was made large enough.
+        discard table.Write(dmTarget(start, piece.Sectors, "linear", place))
+        start += piece.Sectors
+        count += 1
+    }
+    openMapping(name, finished(&table), count)
+}
+
+// Removes a mapping made by `OpenVerity`. A mapping that does not exist is
+// not an error; a busy one is retried for two seconds.
+fn CloseMapping(name String) Result<void, linux.Error> {
+    removeQuietly("/dev/mapper/" + name)
+    var attempt = 0
+    while attempt < 40 {
+        const removed = dmCall(4, name, 0, noPayload(), 0)
+        match removed {
+            Ok(device): {
+                return .Ok
+            }
+            Err(error): {
+                const retry = match error {
+                    NoDevice: {
+                        return .Ok
+                    }
+                    Busy: true
+                    _: false
+                }
+                if !retry return .Err(error)
+            }
+        }
+        linux.Pause(50)
+        attempt += 1
+    }
+    .Err(.Busy)
+}
+
+// Removes a mapping that may still be in use: the kernel drops it on its
+// last close instead of refusing because it is busy.
+fn CloseMappingDeferred(name String) Result<void, linux.Error> {
+    removeQuietly("/dev/mapper/" + name)
+    const removed = dmCall(4, name, 131072, noPayload(), 0)
+    match removed {
+        Ok(device): .Ok
+        Err(error): match error {
+            NoDevice: .Ok
+            _: .Err(error)
+        }
+    }
+}
+
+fn baseName(path String) String {
+    const size = text.ByteLen(path)
+    var start = size
+    while start > 0 && ByteAt(path, start - 1) != 47 {
+        start -= 1
+    }
+    Slice(path, start, size)
+}
+
+// Returns the size of a block device in bytes, 0 when it cannot be read.
+fn DevBytes(device String) u64 {
+    const path = "/sys/class/block/" + baseName(device) + "/size"
+    const content = fs.ReadTextSync(path, 64) else {
+        return 0
+    }
+    const sectors = parse.U64(trimLineEnd(content)) else {
+        return 0
+    }
+    sectors * 512
+}
+
+// Reports whether the device starts with an EROFS superblock. On a verity
+// mapping this read also proves the root hash: a mismatch fails it.
+fn HasEROFS(device String) bool {
+    const magic = linux.ReadRange(device, 1024, 4) else {
+        return false
+    }
+    const size = magic.Len() else {
+        return false
+    }
+    size == 4 && little(magic, 0, 4) == 3774210530
+}

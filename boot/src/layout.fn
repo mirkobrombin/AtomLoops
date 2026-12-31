@@ -1,0 +1,184 @@
+package bootkit
+
+import linux
+import std.fs
+import std.text
+
+// Where the root that the system will run from is assembled.
+fn NewRoot() String {
+    "/sysroot"
+}
+
+// Reports whether path is a file that may be run.
+fn Executable(path String) bool {
+    const status = linux.Status(path) else {
+        return false
+    }
+    !status.IsDirectory() && status.IsExecutable()
+}
+
+fn makeDirectory(path String) void {
+    createQuietly(path)
+}
+
+// Assembles an installed system: the verified image read-only, the data
+// partition as a writable /var, and /etc, /home, /boot and /tmp on top.
+fn mountInstalled(config Config, media Media, root Root) Result<void, String> {
+    const target = NewRoot()
+    MountAt(root.Source, target, "erofs", linux.ReadOnly(), "") else reason {
+        return .Err(reason)
+    }
+    Move(config.DataMount, target + "/var") else {
+        return .Err("cannot carry the data partition to /var")
+    }
+    linux.Mount("", target + "/var", "", linux.Remount(), "") else {
+        return .Err("cannot make /var writable")
+    }
+    Logf(
+        "installed: /var on " + media.DataDev + " (" + MountedFS(
+            target + "/var"
+        ) + ")"
+    )
+    makeDirectory(target + "/var/etc-upper")
+    makeDirectory(target + "/var/etc-work")
+    makeDirectory(target + "/var/home")
+    makeDirectory(target + "/var/boot")
+    const boot = Bind(target + "/var/boot", target + "/boot")
+    match boot {
+        Ok: {}
+        Err(reason): Logf("warning: /boot not bound")
+    }
+    const layers = "lowerdir=" + target + "/etc,upperdir=" + target +
+        "/var/etc-upper,workdir=" + target + "/var/etc-work"
+    // What needs this mount fails later with its own words.
+    discard linux.Mount("overlay", target + "/etc", "overlay", 0, layers)
+    // What needs this mount fails later with its own words.
+    discard linux.Mount("tmpfs", target + "/tmp", "tmpfs", 0, "mode=1777")
+    // What needs this mount fails later with its own words.
+    discard Bind(target + "/var/home", target + "/home")
+    .Ok
+}
+
+// Assembles a live system: the verified image under a memory overlay, with
+// the boot media carried along.
+fn mountLive(
+    config Config,
+    media Media,
+    root Root,
+    dataHeld bool
+) Result<void, String> {
+    const target = NewRoot()
+    MountAt(root.Source, "/lower", "erofs", linux.ReadOnly(), "") else reason {
+        return .Err(reason)
+    }
+    MountAt("tmpfs", "/over", "tmpfs", 0, "mode=0755") else reason {
+        return .Err(reason)
+    }
+    makeDirectory("/over/upper")
+    makeDirectory("/over/work")
+    const layers = "lowerdir=/lower,upperdir=/over/upper,workdir=/over/work"
+    MountAt("overlay", target, "overlay", 0, layers) else reason {
+        return .Err(reason)
+    }
+    if dataHeld {
+        const moved = Move(config.DataMount, target + "/var/.data")
+        const carried = match moved {
+            Ok: true
+            Err(reason): false
+        }
+        if carried {
+            const bound = Bind(target + "/var/.data/boot", target + "/boot")
+            match bound {
+                Ok: Logf(
+                    "live: data partition " + media.DataDev + " kept read-only"
+                )
+                Err(reason): {}
+            }
+        }
+    }
+    if root.Optical {
+        Move(config.ISOMount, target + "/var/.iso") else {
+            return .Err("cannot carry the optical boot media")
+        }
+    }
+    .Ok
+}
+
+// Mounts the selected root at `NewRoot` and reports whether it is an
+// installed system, which keeps its data partition as /var.
+fn MountRoot(
+    $given Config,
+    media Media,
+    root Root,
+    dataHeld bool
+) Result<bool, String> {
+    const config = withDefaults($given)
+    if dataHeld && PathExists(config.DataMount + "/.atom-var") {
+        mountInstalled(config, media, root) else reason {
+            return .Err(reason)
+        }
+        return .Ok(true)
+    }
+    mountLive(config, media, root, dataHeld) else reason {
+        return .Err(reason)
+    }
+    .Ok(false)
+}
+
+fn mountDiskESP(media Media, root Root) void {
+    const efi = NewRoot() + "/boot/efi"
+    var disk = DiskOf(root.Data)
+    if text.StartsWith(baseName(root.Data), "loop") {
+        disk = DiskOf(media.DataDev)
+    }
+    const parts = ListPartitions()
+    var index = 0
+    while index < parts.Len() {
+        const candidate = parts.At(index)
+        index += 1
+        if candidate.Disk != disk continue
+        const mounted = MountAt(candidate.Device, efi, "vfat", 0, "")
+        const usable = match mounted {
+            Ok: true
+            Err(reason): false
+        }
+        if !usable continue
+        if PathExists(efi + "/EFI/atom") {
+            Logf("ESP: " + candidate.Device)
+            return
+        }
+        Unmount(efi)
+    }
+}
+
+// Mounts the EFI system partition of the disk the root came from, or the
+// boot image of an optical disc, at /boot/efi of the new root.
+fn MountESP(media Media, root Root) void {
+    if !root.Optical {
+        mountDiskESP(media, root)
+        return
+    }
+    const efi = NewRoot() + "/boot/efi"
+    const image = NewRoot() + "/var/.iso/EFI/efiboot.img"
+    if PathExists(efi + "/EFI/atom") || !PathExists(image) return
+    const loop = AttachLoop(image) else {
+        return
+    }
+    const mounted = MountAt(loop, efi, "vfat", linux.ReadOnly(), "")
+    match mounted {
+        Ok: Logf("ESP: optical image " + loop)
+        Err(reason): {}
+    }
+}
+
+// Returns the first init that exists in the new root: the one the command
+// line names, then each candidate.
+fn FindInit(commandLine String, candidates [String]) String {
+    if commandLine != "" && Executable(NewRoot() + commandLine) {
+        return text.Copy(commandLine)
+    }
+    for candidate in candidates {
+        if Executable(NewRoot() + candidate) return text.Copy(candidate)
+    }
+    ""
+}

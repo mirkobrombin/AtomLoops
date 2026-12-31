@@ -2,14 +2,41 @@ name: CI
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  programs:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        member: [core, boot, loader, atom-build, atom-diag, atom-init, atom-sign, atomd, fw-verify, sealedlogd, updated]
+    defaults:
+      run:
+        working-directory: ${{ matrix.member }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          go-version: '1.26'
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test ./...
+          persist-credentials: false
+      - uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
+        with:
+          foundation-version: 1.7.9
+      - run: foundation package prepare . --compiler "$(command -v foundationc)"
+      - run: foundationc lint .
+      - run: foundationc test .
+  loader:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
+        with:
+          foundation-version: 1.7.9
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: foundation package prepare atom-build --compiler "$(command -v foundationc)"
+      - run: foundationc build atom-build -o out/atom-build
+      - run: out/atom-build loader ${{ matrix.arch }}

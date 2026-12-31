@@ -1,7 +1,0 @@
-*.efi
-*.ppm
-*.png
-*.sig
-pubkey.zig
-.zig-cache/
-zig-cache/

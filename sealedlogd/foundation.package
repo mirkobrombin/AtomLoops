@@ -1,0 +1,12 @@
+format foundation.package/v1
+name sealedlogd
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+dependency atomcore ^1.0.0 path ../core
+dependency crypto ^0.1.6 registry foundation
+dependency gofiles ^0.1.3 registry foundation
+dependency linux ^0.2.21 registry foundation
+dependency texts ^0.1.15 registry foundation

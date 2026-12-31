@@ -1,0 +1,91 @@
+package bootkit
+
+import std.fs
+
+fn chainVerdict(directory String, bundle String) String {
+    const base = "tests/testdata/trust/" + directory
+    const root = fs.ReadBytesSync(base + "/root.pub", 64) else {
+        return "no root key"
+    }
+    const found = VerifiedFirmwareBundle(
+        base,
+        "active",
+        root,
+        1795996800,
+        bundle
+    )
+    match found {
+        Ok(value): "ok " + value.VerityHash
+        Err(reason): reason
+    }
+}
+
+test "a bundle vouched for by the signed chain is accepted" {
+    expect(chainVerdict("good", "wifi") == "ok " + goodHash())
+    expect(chainVerdict("no-expiry", "wifi") == "ok " + goodHash())
+}
+
+test "a broken chain is refused with the reason" {
+    expect(
+        chainVerdict("good", "plain") ==
+        "firmware anchor: bundle \"plain\" carries no verity hash"
+    )
+    expect(
+        chainVerdict("good", "missing") ==
+        "firmware anchor: manifest does not vouch for bundle \"missing\""
+    )
+    expect(
+        chainVerdict("expired", "wifi") ==
+        "firmware anchor: trust: signing cert v3 expired at " +
+        "2026-06-01T00:00:00+02:00"
+    )
+    expect(
+        chainVerdict("wrong-root", "wifi") ==
+        "firmware anchor: trust: signing cert not signed by the root key"
+    )
+    expect(
+        chainVerdict(
+            "tampered",
+            "wifi"
+        ) == "firmware anchor: manifest signature invalid"
+    )
+}
+
+fn seconds(value String) u64 {
+    const parsed = ParseRFC3339(value)
+    match parsed {
+        None: 0
+        Some(found): found
+    }
+}
+
+test "RFC 3339 times become seconds since 1970" {
+    expect(seconds("1970-01-01T00:00:00Z") == 0)
+    expect(seconds("2026-11-30T00:00:00Z") == 1795996800)
+    expect(seconds("2026-06-01T00:00:00+02:00") == 1780264800)
+    expect(seconds("2000-02-29T12:30:15.250Z") == 951827415)
+    expect(seconds("2026-13-01T00:00:00Z") == 0)
+    expect(seconds("not a time at all...") == 0)
+}
+
+fn zeroWidthSpace() String {
+    var builder = builderOf(3)
+    putLittle(&builder, 226, 1)
+    putLittle(&builder, 128, 1)
+    putLittle(&builder, 139, 1)
+    const encoded = finished(&builder)
+    const value = encoded.Text() else {
+        panic("cannot build the test character")
+    }
+    value
+}
+
+test "product labels are plain text without hidden characters" {
+    expect(productLabel("Sinty OS Event Horizon"))
+    expect(productLabel("26A212"))
+    expect(productLabel(""))
+    expect(!productLabel(" padded"))
+    expect(!productLabel("padded "))
+    expect(!productLabel("two\nlines"))
+    expect(!productLabel("zero" + zeroWidthSpace() + "width"))
+}

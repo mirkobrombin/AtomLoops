@@ -1,0 +1,9 @@
+format foundation.package/v1
+name fwverify
+version 1.0.0
+language 2
+fcs strict
+target linux
+source src
+dependency atomcore ^1.0.0 path ../core
+dependency texts ^0.1.15 registry foundation

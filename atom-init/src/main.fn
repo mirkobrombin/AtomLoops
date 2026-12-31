@@ -1,0 +1,151 @@
+package main
+
+import atomcore
+import bootkit
+import std.text
+import texts
+
+// What a distribution chooses about the first program of a boot.
+struct options {
+    // Names the program that answers lock-state and verity-state. Without
+    // one the device is treated as locked.
+    unlockProbe String
+    // Names the shell offered on an unlocked device.
+    rescueShell String
+}
+
+fn readOptions(arguments texts.List) Option<options> {
+    var command = atomcore.NewCommandLine("atom-init", 2)
+    command.Text(
+        "unlock-probe",
+        "",
+        "program answering lock-state and verity-state"
+    )
+    command.Text(
+        "rescue-shell",
+        "/bin/sh",
+        "shell offered on an unlocked device"
+    )
+    if const _ = command.Read(arguments) return .None
+    .Some(options {
+        unlockProbe = command.Flags.Text("unlock-probe")
+        rescueShell = command.Flags.Text("rescue-shell")
+    })
+}
+
+fn safeOptions() options {
+    options { unlockProbe = "" rescueShell = "/bin/sh" }
+}
+
+fn systemOptions() options {
+    const machine = atomcore.ThisMachine()
+    const places = atomcore.SystemPlaces()
+    const given = places.For("atom-init", "boot", machine.Arch) else reason {
+        atomcore.Note("atom-init: defaults: " + reason)
+        return safeOptions()
+    }
+    const found = readOptions(given.Arguments) else {
+        return safeOptions()
+    }
+    found
+}
+
+fn refusal(error bootkit.SelectError) String {
+    match error {
+        NoRootHash: "no valid root hash on the kernel command line"
+        DataUnmountable: "data partition cannot be mounted, root slots " +
+            "unreachable"
+        NoMatch: "no root image matches the signed root hash"
+        Anchor(reason): text.Copy(reason)
+    }
+}
+
+fn loadDrivers() void {
+    bootkit.LoadModules([
+            "virtio", "virtio_ring", "virtio_mmio", "virtio_pci_modern_dev",
+            "virtio_pci_legacy_dev", "virtio_pci", "virtio_blk", "loop",
+            "crc32c_generic", "libcrc32c", "reed_solomon", "dm-mod",
+            "dm-bufio", "xxhash_generic", "dm-verity", "erofs", "overlay",
+            "crc16", "mbcache", "jbd2", "ext4"
+        ])
+}
+
+fn configFor(cmdline bootkit.Cmdline, unlocked bool) bootkit.Config {
+    var hash = cmdline.Value("atom.roothash")
+    if hash == "" {
+        hash = cmdline.Value("ATOM_ROOT_HASH")
+    }
+    bootkit.Config {
+        RootHash = hash
+        Live = cmdline.Has("atom.live")
+        Portable = false
+        PortableRoot = ""
+        PortableHash = ""
+        Unlocked = unlocked
+        DataMount = ""
+        ISOMount = ""
+        DataPart = ""
+        Anchor = false
+        Attempts = 0
+        Interval = 0
+    }
+}
+
+// Starts a system: finds the root that matches the signed hash, lays out
+// /var, adds the verified firmware and hands over to the real init. A
+// distribution can ship this program as it is, or write its own on the
+// same package.
+fn main(arguments [String]) i32 {
+    // The kernel passes on words of its command line; the options are only
+    // the ones of the signed image.
+    discard arguments
+    const chosen = systemOptions()
+    bootkit.MountEarly()
+    loadDrivers()
+    const cmdline = bootkit.ReadCmdline()
+    const unlocked = chosen.unlockProbe != "" &&
+        bootkit.DeviceUnlocked(chosen.unlockProbe)
+    const shell = text.Copy(chosen.rescueShell)
+    var ops = bootkit.NewSystemOps()
+    var media = bootkit.NoMedia()
+    const root = bootkit.SelectRoot(
+        configFor(cmdline, unlocked),
+        &media,
+        &ops
+    ) else error {
+        bootkit.Rescue(refusal(error), unlocked, shell)
+    }
+    if unlocked {
+        bootkit.Logf(
+            "DEVICE UNLOCKED - verified boot is OFF, this system is not sealed"
+        )
+    }
+    const held = bootkit.ReleaseUnrelatedData(
+        configFor(cmdline, unlocked),
+        &media,
+        root,
+        &ops
+    ) else reason {
+        bootkit.Rescue(reason, unlocked, shell)
+    }
+    const mounted = bootkit.MountRoot(
+        configFor(cmdline, unlocked),
+        media,
+        root,
+        held
+    ) else reason {
+        bootkit.Rescue(reason, unlocked, shell)
+    }
+    discard mounted
+    bootkit.MountESP(media, root)
+    const init = bootkit.FindInit(
+        cmdline.Value("init"),
+        ["/sbin/init", "/usr/lib/systemd/systemd"]
+    )
+    if init == "" {
+        bootkit.Rescue("no init found in root", unlocked, shell)
+    }
+    bootkit.MountFirmware()
+    const failure = bootkit.SwitchRoot(init, init + "\0")
+    bootkit.Rescue("switch root: " + failure, unlocked, shell)
+}

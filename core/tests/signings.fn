@@ -1,0 +1,504 @@
+package atomcore
+
+import linux
+import std.bytes
+import std.text
+import testfeed
+import texts
+
+// The keys of a release, in files.
+struct keyring {
+    place String
+
+    fn at(self, name String) String {
+        JoinPath(self.place, name)
+    }
+
+    fn root(self) own bytes.Bytes {
+        loadedBytes(self.at("root.pub"))
+    }
+
+    fn issue(self, version i64, now i64) void {
+        const cert = self.at("signing-cert.json")
+        const outcome = IssueCert(
+            self.at("root.key"),
+            cert,
+            self.at("signing.key"),
+            version,
+            31_536_000,
+            now
+        )
+        expect(failureOf(outcome) == "")
+    }
+}
+
+fn loadedBytes(path String) own bytes.Bytes {
+    const data = ReadFile(path) else reason {
+        panic(reason)
+    }
+    data
+}
+
+fn newKeyring() keyring {
+    const place = scratchDirectory()
+    const private = JoinPath(place, "root.key")
+    const public = JoinPath(place, "root.pub")
+    expect(failureOf(GenerateKeyFiles(private, public)) == "")
+    keyring { place }
+}
+
+test "what a key file signs is accepted" {
+    const keys = newKeyring()
+    const path = keys.at("manifest.json")
+    const words = "{\"version\":\"v2\",\"rootfs_hash\":\"abc\"}"
+    put(path, words, 420)
+    const made = saidOf(SignManifest(keys.at("root.key"), path))
+    expect(made == path + ".sig")
+    const signature = loadedBytes(made)
+    expect(Verify(bytes.FromText(words), signature, keys.root()))
+    const changed = bytes.FromText(text.Replace(words, "v2", "v3"))
+    expect(!Verify(changed, signature, keys.root()))
+}
+
+test "a private key is for its owner only" {
+    const keys = newKeyring()
+    const status = linux.Status(keys.at("root.key")) else {
+        panic("no key")
+    }
+    expect(status.Mode % 512 == 384)
+    expect(status.Size == 64)
+}
+
+test "a key of the wrong size signs nothing" {
+    const keys = newKeyring()
+    put(keys.at("bad.key"), "too short", 384)
+    put(keys.at("m.json"), "{}", 420)
+    const refused = SignManifest(keys.at("bad.key"), keys.at("m.json"))
+    expect(text.Contains(refusalOf(refused), "must be 64 bytes"))
+}
+
+test "a certificate chains a signing key to the root" {
+    const keys = newKeyring()
+    const issued i64 = 1_000_000
+    const day i64 = 86_400
+    keys.issue(3, issued)
+    const path = keys.at("manifest.json")
+    put(path, "{\"version\":\"v2\"}", 420)
+    discard saidOf(SignManifest(keys.at("signing.key"), path))
+    const cert = loadedBytes(keys.at("signing-cert.json"))
+    const signature = loadedBytes(keys.at("signing-cert.json.sig"))
+    const root = keys.root()
+    const found = VerifyCert(
+        cert,
+        signature,
+        root,
+        issued + day
+    ) else reason {
+        panic(reason)
+    }
+    expect(found.Version == 3)
+    const manifest = loadedBytes(path)
+    const vouched = loadedBytes(path + ".sig")
+    expect(Verify(manifest, vouched, found.Public))
+    const words = texts.Lossy(cert)
+    const late = issued + 400 * day
+    expect(certFailure(words, signature, root, late) != "")
+    const changed = text.Replace(words, "3", "4")
+    expect(certFailure(changed, signature, root, issued + day) != "")
+}
+
+fn revokedBy(keys keyring, version i64) bool {
+    const path = keys.at("revocation.json")
+    const outcome = CheckRevocation(
+        loadedBytes(path),
+        loadedBytes(path + ".sig"),
+        keys.root(),
+        version
+    )
+    failureOf(outcome) != ""
+}
+
+test "a revocation shuts out old and named certificates" {
+    const keys = newKeyring()
+    const path = keys.at("revocation.json")
+    const private = keys.at("root.key")
+    const none [0]i64 = []
+    expect(failureOf(Revoke(private, path, 4, none, testNow)) == "")
+    expect(revokedBy(keys, 3))
+    expect(!revokedBy(keys, 4))
+    const five [1]i64 = [5]
+    expect(failureOf(Revoke(private, path, 1, five, testNow)) == "")
+    expect(revokedBy(keys, 5))
+    expect(!revokedBy(keys, 4))
+}
+
+// Describes a release whose files are in a new directory.
+fn releaseSource(server String) ReleaseSource {
+    const place = scratchDirectory()
+    var source = NewReleaseSource()
+    source.RootFSFile = JoinPath(place, "rootfs.erofs")
+    source.RootFSHashTreeFile = JoinPath(place, "rootfs.hash")
+    source.KernelcacheFile = JoinPath(place, "kc.efi")
+    source.KernelcacheSigFile = JoinPath(place, "kc.efi.sig")
+    put(source.RootFSFile, "EROFS bytes v2", 420)
+    put(source.RootFSHashTreeFile, "tree of v2", 420)
+    put(source.KernelcacheFile, "UKI bytes v2", 420)
+    put(source.KernelcacheSigFile, "signature of v2", 420)
+    source.Manifest.Version = "v2"
+    source.Manifest.MinVersion = "v1"
+    source.Manifest.Arch = "x86_64"
+    source.Manifest.RootFSURL = server + "/rootfs"
+    source.Manifest.RootFSVerityHash = "deadbeefcafe"
+    source.Manifest.RootFSHashTreeURL = server + "/rootfs.hash"
+    source.Manifest.KernelcacheURL = server + "/kc"
+    source.Manifest.KernelcacheSigURL = server + "/kc.sig"
+    source
+}
+
+// Writes the manifest of a release and reads it back.
+fn built(&source ReleaseSource) Result<Manifest, String> {
+    const path = JoinPath(ParentOf(source.RootFSFile), "manifest.json")
+    BuildManifest(path, &source, testNow)?
+    const arch = ManifestArch(source.Manifest.Arch)
+    ParseManifest(loadedBytes(path), arch)
+}
+
+fn builtWell(&source ReleaseSource) Manifest {
+    const release = built(&source) else reason {
+        panic(reason)
+    }
+    release
+}
+
+fn buildRefused(&source ReleaseSource) bool {
+    match built(&source) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "a manifest says what its files are" {
+    var source = releaseSource("https://x")
+    source.Manifest.ProductName = "Example OS Horizon"
+    source.Manifest.ProductVersion = "26"
+    source.Manifest.ProductBuild = "26A010"
+    const release = builtWell(&source)
+    expect(release.Version == "v2")
+    expect(release.MinVersion == "v1")
+    expect(release.ProductName == "Example OS Horizon")
+    expect(release.ProductBuild == "26A010")
+    const image = VerifySHA256(source.RootFSFile, release.RootFSHash)
+    expect(failureOf(image) == "")
+    const kernel = VerifySHA256(
+        source.KernelcacheFile,
+        release.KernelcacheHash
+    )
+    expect(failureOf(kernel) == "")
+    expect(!release.Apply.Present)
+    expect(!release.LiveFrom("v1"))
+    source.Manifest.ProductVersion = " 26"
+    expect(buildRefused(&source))
+}
+
+test "a system image goes with its hash tree and a kernel with a signature" {
+    var source = releaseSource("https://x")
+    source.RootFSHashTreeFile = ""
+    expect(buildRefused(&source))
+    var other = releaseSource("https://x")
+    other.KernelcacheSigFile = ""
+    expect(buildRefused(&other))
+}
+
+fn familySource(place String, name String, signed bool) FamilySource {
+    const file = JoinPath(place, "kc.l4t.efi")
+    put(file, "L4T UKI", 420)
+    put(file + ".sig", "L4T SIG", 420)
+    var out = FamilySource {
+        Spec = KernelFamily {
+            Name = text.Copy(name)
+            URL = "https://x/kc.l4t"
+            Hash = ""
+            SigURL = ""
+            SigHash = ""
+            KernelRelease = "5.15.148-tegra"
+        }
+        File = file
+        SigFile = ""
+    }
+    if signed {
+        out.SigFile = out.File + ".sig"
+        out.Spec.SigURL = "https://x/kc.l4t.sig"
+    }
+    out
+}
+
+fn withFamily(name String, signed bool) ReleaseSource {
+    var source = releaseSource("https://x")
+    source.Manifest.Arch = "aarch64"
+    const place = ParentOf(source.RootFSFile)
+    source.Families.Push(familySource(place, name, signed))
+    source
+}
+
+test "a manifest lists the kernels for families of boards" {
+    var source = withFamily("l4t", true)
+    const release = builtWell(&source)
+    const family = release.Family("l4t") else {
+        panic("no family")
+    }
+    expect(family.URL == "https://x/kc.l4t")
+    expect(family.SigURL == "https://x/kc.l4t.sig")
+    expect(family.KernelRelease == "5.15.148-tegra")
+    expect(family.Hash == hashOfWords("L4T UKI"))
+    expect(family.SigHash == hashOfWords("L4T SIG"))
+    var loud = withFamily("L4T", true)
+    expect(buildRefused(&loud))
+    var outside = withFamily("../x", true)
+    expect(buildRefused(&outside))
+    var unsigned = withFamily("l4t", false)
+    expect(buildRefused(&unsigned))
+    var twice = withFamily("l4t", true)
+    const place = ParentOf(twice.RootFSFile)
+    twice.Families.Push(familySource(place, "l4t", true))
+    expect(buildRefused(&twice))
+}
+
+fn applied(class String, origin String) Result<Manifest, String> {
+    var source = releaseSource("https://x")
+    source.Manifest.Version = "v318"
+    source.Manifest.KernelRelease = "7.2.11"
+    source.Manifest.Apply.Present = class != "" || origin != ""
+    source.Manifest.Apply.Class = text.Copy(class)
+    source.Manifest.Apply.LiveFrom = text.Copy(origin)
+    built(&source)
+}
+
+fn applyRefused(class String, origin String) bool {
+    match applied(class, origin) {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+test "a manifest says how a release may be applied" {
+    const release = applied("reload", "v317") else reason {
+        panic(reason)
+    }
+    expect(release.KernelRelease == "7.2.11")
+    expect(release.Apply.Class == "reload")
+    expect(release.LiveFrom("v317"))
+    expect(release.LiveFrom("317"))
+    expect(!release.LiveFrom("v316"))
+    expect(!release.LiveFrom(""))
+    expect(applyRefused("Reload", "v317"))
+    expect(applyRefused("re load", "v317"))
+    expect(applyRefused("", "v317"))
+    expect(applyRefused("reload", "v318"))
+    expect(applyRefused("reload", "v319"))
+    expect(!applyRefused("reboot", ""))
+}
+
+fn withLoader(arch String, image bytes.Bytes) ReleaseSource {
+    var source = releaseSource("https://x")
+    source.Manifest.Arch = text.Copy(arch)
+    const file = JoinPath(ParentOf(source.RootFSFile), "loader.efi")
+    putBytes(file, image)
+    put(file + ".sig", "SIG", 420)
+    source.LoaderSigFile = file + ".sig"
+    source.LoaderFile = file
+    source.Manifest.LoaderURL = "https://x/loader.efi"
+    source.Manifest.LoaderSigURL = "https://x/loader.efi.sig"
+    source
+}
+
+test "a manifest never takes the loader of another architecture" {
+    var arm = withLoader("aarch64", armLoaderImage(4))
+    expect(builtWell(&arm).LoaderVersion == 4)
+    var pc = withLoader("x86_64", pcLoader(4))
+    expect(builtWell(&pc).LoaderVersion == 4)
+    var mixed = withLoader("aarch64", pcLoader(4))
+    expect(buildRefused(&mixed))
+    var other = withLoader("x86_64", armLoaderImage(4))
+    expect(buildRefused(&other))
+    var unsaid = withLoader("", armLoaderImage(4))
+    expect(buildRefused(&unsaid))
+}
+
+fn firmwareSource(
+    place String,
+    server String,
+    spec FirmwareBundleSpec
+) FirmwareSource {
+    const file = JoinPath(place, spec.Name + ".img")
+    put(file, "image of " + spec.Name, 420)
+    put(file + ".hash", "tree of " + spec.Name, 420)
+    var out = spec.Clone()
+    out.URL = server + "/" + spec.Name + ".img"
+    out.HashTreeURL = server + "/" + spec.Name + ".hash"
+    FirmwareSource {
+        Spec = out
+        HashTreeFile = file + ".hash"
+        ImageFile = file
+    }
+}
+
+fn firmwareSpec(
+    name String,
+    version i64,
+    hash String,
+    optional bool
+) FirmwareBundleSpec {
+    var out = NewFirmwareBundle(name)
+    out.Version = version
+    out.VerityHash = text.Copy(hash)
+    out.OptIn = optional
+    out
+}
+
+// Publishes a release made with key files, as a release server does.
+fn publishRelease(
+    keys keyring,
+    server testfeed.Server,
+    &source ReleaseSource
+) void {
+    const path = keys.at("manifest.json")
+    const outcome = BuildManifest(path, &source, testNow)
+    expect(failureOf(outcome) == "")
+    keys.issue(1, testNow)
+    discard saidOf(SignManifest(keys.at("signing.key"), path))
+    serveFile(server, path, "manifest.json")
+    serveFile(server, path + ".sig", "manifest.json.sig")
+    const cert = keys.at("signing-cert.json")
+    serveFile(server, cert, "signing-cert.json")
+    serveFile(server, cert + ".sig", "signing-cert.json.sig")
+    serveFile(server, source.RootFSFile, "rootfs")
+    serveFile(server, source.RootFSHashTreeFile, "rootfs.hash")
+    serveFile(server, source.KernelcacheFile, "kc")
+    serveFile(server, source.KernelcacheSigFile, "kc.sig")
+    for one in source.Firmware {
+        serveFile(server, one.ImageFile, one.Spec.Name + ".img")
+        serveFile(server, one.HashTreeFile, one.Spec.Name + ".hash")
+    }
+}
+
+fn serveFile(server testfeed.Server, path String, name String) void {
+    server.PutBytes(name, loadedBytes(path))
+}
+
+fn releaseStaged(
+    it bench,
+    keys keyring,
+    server testfeed.Server
+) Result<String, String> {
+    const errand = Errand {
+        Machine = it.machine.Clone()
+        WAL = text.Copy(it.wal)
+        Manifest = server.URL + "/manifest.json"
+        Revocation = ""
+        Directory = ""
+        Expected = ""
+        Root = keys.root()
+        Dirs = it.dirs.Clone()
+        Bridge = ""
+        Foreign = false
+        Now = testNow
+    }
+    var stager = quickStager(it.machine)
+    var watch = Unwatched { Idle = true }
+    stager.Stage(errand, &watch)
+}
+
+test "a release made with key files is installed and becomes the good one" {
+    const server = testfeed.Start(temporaryParent())
+    const keys = newKeyring()
+    var source = releaseSource(server.URL)
+    publishRelease(keys, server, &source)
+    const it = installedBench()
+    discard saidOf(releaseStaged(it, keys, server))
+    expect(Present(it.rootfs("rootfs-next.erofs")))
+    expect(Present(it.esp("kernelcache-next.efi")))
+    expect(it.record().RootFS.Pending == "v2")
+    it.boot("v2", "deadbeefcafe")
+    const counter = it.path("counter")
+    put(counter, "0", 420)
+    const store = shellCounter(counter)
+    for _ in 0..3 {
+        discard saidOf(it.confirmWith(store))
+    }
+    const record = it.record()
+    expect(record.RootFS.Current == "v2")
+    expect(!record.HasPending())
+    expect(texts.TrimSpace(contentAt(counter)) == "2")
+    for path in it.activePaths() {
+        expect(Present(path))
+    }
+    expect(Missing(it.rootfs("rootfs-next.erofs")))
+    expect(Missing(it.esp("kernelcache-next.efi.sig")))
+}
+
+fn bundleProved(
+    it bench,
+    keys keyring,
+    directory String,
+    name String
+) Result<FirmwareBundleSpec, String> {
+    VerifiedFirmwareBundle(
+        JoinPath(it.dirs.Firmware, directory),
+        "active",
+        keys.root(),
+        testNow,
+        name,
+        "x86_64"
+    )
+}
+
+fn provedHash(it bench, keys keyring, name String) String {
+    const bundle = bundleProved(it, keys, name, name) else reason {
+        panic(reason)
+    }
+    text.Copy(bundle.VerityHash)
+}
+
+fn oneGoodStart(it bench, name String) void {
+    var record = it.record()
+    var bundle = record.Firmware.Named(name)
+    bundle.StableThreshold = 1
+    record.Firmware.Put($bundle)
+    saved(record, it.wal)
+}
+
+fn firmwareTried(it bench, name String, good bool) void {
+    const said = FirmwareBootConfirm(it.wal, it.dirs, name, good, testNow)
+    discard saidOf(said)
+}
+
+test "each firmware bundle of a release lives on its own" {
+    const server = testfeed.Start(temporaryParent())
+    const keys = newKeyring()
+    var source = releaseSource(server.URL)
+    const place = ParentOf(source.RootFSFile)
+    const wifi = firmwareSpec("wifi", 3, "a1b2c3", false)
+    const graphics = firmwareSpec("graphics", 2, "d4e5f6", false)
+    const extra = firmwareSpec("optional", 1, "0a0b0c", true)
+    source.Firmware.Push(firmwareSource(place, server.URL, wifi))
+    source.Firmware.Push(firmwareSource(place, server.URL, graphics))
+    source.Firmware.Push(firmwareSource(place, server.URL, extra))
+    publishRelease(keys, server, &source)
+    const it = installedBench()
+    discard saidOf(releaseStaged(it, keys, server))
+    expect(Missing(JoinPath(it.dirs.Firmware, "optional")))
+    expect(provedHash(it, keys, "wifi") == "a1b2c3")
+    expect(provedHash(it, keys, "graphics") == "d4e5f6")
+    match bundleProved(it, keys, "wifi", "no-such-bundle") {
+        Ok(_): panic("vouched for another bundle")
+        Err(_): {}
+    }
+    oneGoodStart(it, "wifi")
+    firmwareTried(it, "wifi", true)
+    firmwareTried(it, "graphics", false)
+    const record = it.record()
+    expect(!record.HasPendingFirmware("wifi"))
+    expect(record.Firmware.Named("wifi").CurrentVersion == 3)
+    expect(!record.HasPendingFirmware("graphics"))
+    expect(record.Firmware.Named("graphics").MinVersion == 0)
+}

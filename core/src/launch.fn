@@ -1,0 +1,429 @@
+package atomcore
+
+import crypto
+import gofiles
+import gojson
+import linux
+import std.bytes
+import std.text
+import sysfiles
+import texts
+
+// Names the persistent TPM handle that authorizes a start of SIX.
+fn LaunchHandle() u64 {
+    2164282200
+}
+
+const launchPolicyFile = "launch-policy.json"
+const launchJournalFile = "launch-journal"
+const damagedJournal = "the SIX launch journal is damaged"
+
+// The measurements a SIX kernel will make, as its release declares them.
+struct LaunchFixture {
+    // Holds the version of the file format.
+    SchemaVersion i64
+    // Names the release it is for.
+    ReleaseVersion String
+    // Holds the SHA-256 of the kernel image.
+    Kernelcache String
+    // Holds the SHA-256 measured into register 9.
+    PCR9Event String
+    // Holds the SHA-256 measured into register 10.
+    PCR10Event String
+    // Holds the SHA-256 measured into register 11.
+    PCR11Event String
+}
+
+fn lowerDigest(field String, value String) Result<void, String> {
+    const good = text.ByteLen(value) == 64 && hexDigest(value)
+    if good && texts.Lower(value) == value return .Ok
+    .Err(f"launch policy: ${field} is not a lowercase SHA-256 digest")
+}
+
+fn decodeFixture(data bytes.Bytes) Result<LaunchFixture, String> {
+    var out = LaunchFixture {
+        SchemaVersion = 0
+        ReleaseVersion = ""
+        Kernelcache = ""
+        PCR9Event = ""
+        PCR10Event = ""
+        PCR11Event = ""
+    }
+    const opened = gojson.NewDecoder(data)?
+    var decoder = opened
+    const of = FieldsOf("LaunchFixture", "")
+    const root = decoder.Root()
+    match decoder.Object(root, gojson.Top("otad.LaunchFixture")) {
+        Some(found): {
+            var member = found
+            while member.Next(decoder) {
+                of.Number(
+                    &decoder,
+                    member,
+                    "schema_version",
+                    &out.SchemaVersion
+                )
+                of.Word(
+                    &decoder,
+                    member,
+                    "release_version",
+                    &out.ReleaseVersion
+                )
+                of.Word(
+                    &decoder,
+                    member,
+                    "kernelcache_sha256",
+                    &out.Kernelcache
+                )
+                of.Word(&decoder, member, "pcr9_event_sha256", &out.PCR9Event)
+                of.Word(
+                    &decoder,
+                    member,
+                    "pcr10_event_sha256",
+                    &out.PCR10Event
+                )
+                of.Word(
+                    &decoder,
+                    member,
+                    "pcr11_event_sha256",
+                    &out.PCR11Event
+                )
+            }
+        }
+        None: {}
+    }
+    decoder.Finish()?
+    .Ok(out)
+}
+
+fn parseFixture(
+    data bytes.Bytes,
+    manifest Manifest
+) Result<LaunchFixture, String> {
+    const fixture = decodeFixture(data) else reason {
+        return .Err("launch policy: " + reason)
+    }
+    if fixture.SchemaVersion != 1 {
+        return .Err(
+            f"launch policy: schema ${fixture.SchemaVersion} is not supported"
+        )
+    }
+    if !sameRelease(fixture.ReleaseVersion, manifest.Version) {
+        return .Err(
+            f"launch policy: written for ${fixture.ReleaseVersion}, " +
+            f"the release is ${manifest.Version}"
+        )
+    }
+    if fixture.Kernelcache != manifest.KernelcacheHash {
+        return .Err(
+            "launch policy: the kernelcache digest is not the one the " +
+            "release signs"
+        )
+    }
+    .Ok(fixture)
+}
+
+methods LaunchFixture {
+    fn policy(self, machine Machine) Result<LaunchPolicy, String> {
+        lowerDigest("kernelcache_sha256", self.Kernelcache)?
+        lowerDigest("pcr9_event_sha256", self.PCR9Event)?
+        lowerDigest("pcr10_event_sha256", self.PCR10Event)?
+        lowerDigest("pcr11_event_sha256", self.PCR11Event)?
+        const place = JoinPath(machine.Sysfs, "class/tpm/tpm0/pcr-sha256")
+        const secureBoot = ReadRegister(place, 7) else reason {
+            return .Err("launch policy: read PCR 7: " + reason)
+        }
+        const zero = ZeroRegister()
+        .Ok(LaunchPolicy {
+            PCR7 = secureBoot
+            PCR8 = ExtendRegister(zero, self.Kernelcache)
+            PCR9 = ExtendRegister(zero, self.PCR9Event)
+            PCR10 = ExtendRegister(zero, self.PCR10Event)
+            PCR11 = ExtendRegister(zero, self.PCR11Event)
+        })
+    }
+}
+
+// What was done so far to authorize a start of SIX, kept on the disk so
+// that a power cut leaves nothing behind in the TPM.
+struct launchJournal {
+    id String
+    // Says what is being done: "stage" or "cancel".
+    intent String
+    // Says how far it got: "pending", "persisted" or "committed".
+    state String
+    release String
+    verity String
+    kernelcache String
+    name String
+
+    fn lines(self) String {
+        f"id=${self.id}\nintent=${self.intent}\nstate=${self.state}\n" +
+            f"release=${self.release}\nverity=${self.verity}\n" +
+            f"kernelcache=${self.kernelcache}\nname=${self.name}\n"
+    }
+
+    fn write(self, bridge String) Result<void, String> {
+        const made = gofiles.CreateTemporary(
+            bridge,
+            launchJournalFile + "."
+        )?
+        const written = self.writeInto(made, bridge)
+        linux.CloseDescriptor(made.Descriptor)
+        written else reason {
+            forget(made.Path)
+            return .Err(reason)
+        }
+        SyncDirectory(bridge)
+    }
+
+    fn writeInto(
+        self,
+        made gofiles.Temporary,
+        bridge String
+    ) Result<void, String> {
+        const content = bytes.FromText(self.lines())
+        linux.WriteAll(made.Descriptor, content) else error {
+            return .Err(gofiles.PathFailure("write", made.Path, error))
+        }
+        linux.SyncDescriptor(made.Descriptor) else error {
+            return .Err(gofiles.PathFailure("sync", made.Path, error))
+        }
+        renamePath(made.Path, JoinPath(bridge, launchJournalFile))
+    }
+}
+
+fn readJournal(bridge String) Result<Option<launchJournal>, String> {
+    const path = JoinPath(bridge, launchJournalFile)
+    if !exists(path)? return .Ok(.None)
+    const found = readKeyFile(path)
+    const journal = launchJournal {
+        id = found.Get("id")
+        intent = found.Get("intent")
+        state = found.Get("state")
+        release = found.Get("release")
+        verity = found.Get("verity")
+        kernelcache = found.Get("kernelcache")
+        name = found.Get("name")
+    }
+    if journal.id == "" || journal.name == "" || journal.release == "" {
+        return .Err(damagedJournal)
+    }
+    .Ok(.Some(journal))
+}
+
+fn clearJournal(bridge String) Result<void, String> {
+    const path = JoinPath(bridge, launchJournalFile)
+    if exists(path)? {
+        linux.RemovePath(path) else error {
+            return .Err(gofiles.PathFailure("remove", path, error))
+        }
+    }
+    SyncDirectory(bridge)
+}
+
+// How the trial a journal is about stands.
+struct trialState {
+    armed bool
+    running bool
+}
+
+fn trialOf(
+    wal String,
+    dirs StageDirs,
+    journal launchJournal
+) Result<trialState, String> {
+    const record = LoadDeployment(wal)?
+    const running = sameRelease(record.RootFS.Current, journal.release)
+    const waiting = trialState { armed = false running }
+    if record.RootFS.Pending != journal.release return .Ok(waiting)
+    if record.RootFS.PendingHash != journal.verity return .Ok(waiting)
+    const state = ReadBootState(bootStatePath(dirs))?
+    if state.Target != "next" || !state.Trial return .Ok(waiting)
+    const image = JoinPath(dirs.ESP, "kernelcache-next.efi")
+    const armed = matchesHash(image, journal.kernelcache)
+    .Ok(trialState { armed running })
+}
+
+// Settles what a power cut may have left of the authorization of a start:
+// it stays in the TPM only while the trial it is for is armed.
+fn ReconcileLaunch(
+    wal String,
+    dirs StageDirs,
+    bridge String,
+    &device LaunchDevice
+) Result<void, String> {
+    const found = readJournal(bridge)? else {
+        return .Ok
+    }
+    var journal = found
+    const trial = trialOf(wal, dirs, journal)?
+    if trial.running {
+        if journal.state == "committed" && journal.intent == "stage" {
+            return .Ok
+        }
+        journal.intent = "stage"
+        journal.state = "committed"
+        return journal.write(bridge)
+    }
+    if trial.armed && journal.intent == "cancel" return .Ok
+    const name = texts.FromHex(journal.name) else {
+        return .Err(damagedJournal)
+    }
+    discard name
+    device.Open()?
+    const settled = settleHandle(&journal, trial.armed, bridge, &device)
+    device.Close()
+    settled
+}
+
+fn settleHandle(
+    &journal launchJournal,
+    armed bool,
+    bridge String,
+    &device LaunchDevice
+) Result<void, String> {
+    const held = device.Name(LaunchHandle())?
+    const ours = held.Present && held.Name == journal.name
+    if armed && ours {
+        if journal.state == "committed" return .Ok
+        journal.state = "committed"
+        return journal.write(bridge)
+    }
+    if ours {
+        device.Remove(LaunchHandle(), journal.name)?
+    }
+    clearJournal(bridge)
+}
+
+fn freshIdentity() Result<String, String> {
+    const data = crypto.Random(8) else error {
+        return .Err(crypto.Describe(error))
+    }
+    .Ok(texts.Hex(data))
+}
+
+// Authorizes one start of the SIX kernel of a release. The journal is
+// written before the TPM changes, so that whatever happens the change can
+// be undone.
+fn prepareLaunch(
+    errand Errand,
+    manifest Manifest,
+    fixture LaunchFixture,
+    &device LaunchDevice
+) Result<void, String> {
+    const bridge = text.Copy(errand.Bridge)
+    ReconcileLaunch(errand.WAL, errand.Dirs, bridge, &device) else reason {
+        return .Err(
+            "stage: reconcile the SIX launch authorization: " + reason
+        )
+    }
+    match readJournal(bridge)? {
+        Some(_): {
+            return .Err("stage: another SIX launch authorization is in use")
+        }
+        None: {}
+    }
+    const policy = fixture.policy(errand.Machine)?
+    device.Open() else reason {
+        return .Err("stage: open the TPM: " + reason)
+    }
+    const kept = keepLaunch(bridge, manifest, policy, &device)
+    device.Close()
+    kept
+}
+
+fn keepLaunch(
+    bridge String,
+    manifest Manifest,
+    policy LaunchPolicy,
+    &device LaunchDevice
+) Result<void, String> {
+    const held = device.Name(LaunchHandle()) else reason {
+        return .Err("stage: read the SIX launch handle: " + reason)
+    }
+    if held.Present return .Err("stage: " + OccupiedHandle)
+    const name = device.Prepare(policy) else reason {
+        return .Err("stage: " + reason)
+    }
+    var journal = launchJournal {
+        id = freshIdentity()?
+        intent = "stage"
+        state = "pending"
+        release = text.Copy(manifest.Version)
+        verity = text.Copy(manifest.RootFSVerityHash)
+        kernelcache = text.Copy(manifest.KernelcacheHash)
+        name
+    }
+    journal.write(bridge) else reason {
+        return .Err("stage: record the SIX launch transaction: " + reason)
+    }
+    device.Persist(LaunchHandle()) else reason {
+        return .Err("stage: keep the SIX launch authorization: " + reason)
+    }
+    journal.state = "persisted"
+    journal.write(bridge)
+}
+
+fn commitLaunch(bridge String) Result<void, String> {
+    const found = readJournal(bridge)? else {
+        return .Ok
+    }
+    var journal = found
+    journal.state = "committed"
+    journal.write(bridge)
+}
+
+fn beginLaunchCancel(
+    bridge String
+) Result<Option<launchJournal>, String> {
+    const found = readJournal(bridge)? else {
+        return .Ok(.None)
+    }
+    var journal = found
+    journal.intent = "cancel"
+    journal.write(bridge)?
+    .Ok(.Some(journal))
+}
+
+fn finishLaunchCancel(
+    bridge String,
+    journal launchJournal,
+    &device LaunchDevice
+) Result<void, String> {
+    device.Open()?
+    const removed = device.Remove(LaunchHandle(), journal.name)
+    device.Close()
+    match removed {
+        Ok: {}
+        Err(reason): {
+            // What somebody else keeps there is theirs.
+            if reason != ForeignObject return .Err(reason)
+        }
+    }
+    clearJournal(bridge)
+}
+
+// Records how an attempt to install SIX ended, for Settings to show.
+fn RecordOutcome(
+    bridge String,
+    step String,
+    problem String,
+    now i64
+) void {
+    if bridge == "" return
+    const path = JoinPath(bridge, "error")
+    if problem == "" {
+        forget(path)
+        return
+    }
+    const temporary = path + ".new"
+    const line = f"${Timestamp(now)} ${step}: ${problem}\n"
+    writeText(temporary, line) else {
+        return
+    }
+    renamePath(temporary, path) else {
+        forget(temporary)
+        return
+    }
+}

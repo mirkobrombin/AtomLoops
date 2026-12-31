@@ -1,0 +1,164 @@
+package atomcore
+
+import std.bytes
+import std.text
+import texts
+
+// The system a device without a loader of its own boots.
+struct AnchorChoice {
+    // Holds the release, with its signatures checked.
+    Manifest Manifest
+    // Tells that it is a candidate on trial.
+    Trial bool
+}
+
+fn onTrial(record Deployment, state BootState) bool {
+    record.HasPending() && state.Target == "next" && state.Trial &&
+        state.Attempts > 0
+}
+
+// Chooses the system to boot where the boot image cannot follow an update:
+// the candidate while it has attempts left, the installed release
+// otherwise. The root hash comes from the signed manifest kept beside the
+// images, never from a file anybody could change. A candidate without a
+// good proof gives way to the installed release.
+fn ChooseAnchorRoot(
+    machine Machine,
+    wal String,
+    rootfs String,
+    esp String,
+    root bytes.Bytes,
+    now i64
+) Result<AnchorChoice, String> {
+    const record = LoadDeployment(wal)?
+    const state = ReadBootState(JoinPath(esp, "boot-state")) else {
+        steadyState("")
+    }
+    if onTrial(record, state) {
+        const pending = text.Copy(record.RootFS.Pending)
+        if const kept = keptRelease(machine, rootfs, pending, root, now) {
+            if kept.Manifest.RootFSVerityHash != "" {
+                const KeptRelease { Manifest as manifest Proof as proof } = kept
+                discard proof
+                return .Ok(AnchorChoice { Manifest = manifest Trial = true })
+            }
+        }
+    }
+    const current = text.Copy(record.RootFS.Current)
+    if current == "" {
+        return .Err("anchor boot: no installed release recorded")
+    }
+    const KeptRelease { Manifest as manifest Proof as proof } = keptRelease(
+        machine,
+        rootfs,
+        current,
+        root,
+        now
+    )?
+    discard proof
+    if manifest.RootFSVerityHash == "" {
+        return .Err(
+            f"anchor boot: release ${current} carries no rootfs verity hash"
+        )
+    }
+    .Ok(AnchorChoice { Manifest = manifest Trial = false })
+}
+
+// Takes one attempt off the candidate, as the loader does before it boots
+// one.
+fn SpendAnchorTrial(esp String) Result<void, String> {
+    const path = JoinPath(esp, "boot-state")
+    const found = ReadBootState(path)?
+    if !found.Trial || found.Attempts <= 0 return .Ok
+    var state = found
+    state.Attempts -= 1
+    WriteBootState(path, state)
+}
+
+fn writeIdentity(
+    path String,
+    hash String,
+    version String
+) Result<void, String> {
+    MakeDirectories(ParentOf(path))?
+    const temporary = path + ".tmp"
+    const line = f"ATOM_ROOT_HASH=${hash} ATOM_VERSION=${version}\n"
+    writeText(temporary, line)?
+    renamePath(temporary, path)
+}
+
+methods Machine {
+    // Records the root hash and the version an anchor boot chose.
+    fn WriteBootIdentity(
+        self,
+        hash String,
+        version String
+    ) Result<void, String> {
+        if hash == "" return .Err("boot identity: no root hash")
+        writeIdentity(self.BootIdentity, hash, version)
+    }
+
+    // Records the root a live swap switched to.
+    fn WriteLiveIdentity(
+        self,
+        version String,
+        hash String
+    ) Result<void, String> {
+        writeIdentity(self.LiveIdentity, hash, version)
+    }
+}
+
+// Runs the hooks of a device whose boot loader cannot read the kernel image
+// from the ESP. `staged` installs the image of a candidate, and a failure
+// refuses it; `booted` installs the image of the release that runs when
+// another one is in place.
+fn runKernelHooks(
+    machine Machine,
+    phase String,
+    image String,
+    hash String,
+    version String
+) Result<void, String> {
+    var variables = texts.NewList()
+    variables.Append("ATOM_KERNEL_PHASE=" + phase)
+    variables.Append("ATOM_KERNELCACHE=" + image)
+    variables.Append("ATOM_KERNELCACHE_HASH=" + hash)
+    variables.Append("ATOM_VERSION=" + version)
+    RunHooks("kernel", machine.KernelHooks, phase, variables, HookTimeout())
+}
+
+fn bootedVersion(path String) Result<String, String> {
+    const fields = texts.Fields(ReadText(path)?)
+    for index in 0..fields.Len() {
+        const halves = texts.Cut(fields.At(index), "=")
+        if halves.Before == "ATOM_VERSION" && halves.After != "" {
+            return .Ok(text.Copy(halves.After))
+        }
+    }
+    .Err(path + " names no version")
+}
+
+// Runs the hooks for the release an anchor boot chose, with the kernel
+// image its manifest names. A device with a loader records no such boot
+// and runs nothing.
+fn SyncBootedKernel(
+    machine Machine,
+    rootfs String,
+    esp String,
+    root bytes.Bytes,
+    now i64
+) Result<void, String> {
+    if Missing(machine.BootIdentity) return .Ok
+    const version = bootedVersion(machine.BootIdentity)?
+    const kept = keptRelease(machine, rootfs, version, root, now)?
+    const hash = text.Copy(kept.Manifest.KernelcacheHash)
+    var slots = oneLine("active")
+    slots.Append("next")
+    slots.Append("prev")
+    for index in 0..slots.Len() {
+        const image = JoinPath(esp, f"kernelcache-${slots.At(index)}.efi")
+        if !matchesHash(image, hash) continue
+        return runKernelHooks(machine, "booted", image, hash, version)
+    }
+    .Err(f"no kernelcache kept here matches release ${version}")
+}

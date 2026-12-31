@@ -1,0 +1,287 @@
+package bootkit
+
+import std.format
+import std.text
+import texts
+
+// What stopped the boot, and what to do about it.
+struct Diagnosis {
+    // Holds a short code to look the problem up with.
+    Code String
+    // Names the part of the boot that failed.
+    Phase String
+    // Tells what went wrong.
+    Cause String
+    // Tells what may help.
+    Action String
+    // Tells that starting the previous system would get past the fault.
+    RollbackHelps bool
+
+    // Renders the diagnosis as the head of a rescue report.
+    fn Describe(self) String {
+        "code=" + self.Code + " phase=" + self.Phase + "\ncause: " +
+            self.Cause +
+            "\naction: " + self.Action + "\n"
+    }
+}
+
+// Everything the diagnosis looks at.
+struct Facts {
+    // Lists the partitions that were found.
+    Partitions Partitions
+    // Holds what the search for the root found.
+    Media Media
+    // Counts the system images.
+    SlotFiles i32
+    // Counts their hash trees.
+    HashFiles i32
+    // Tells whether one of them is the signed one.
+    HashMatch bool
+    // Holds the messages of the kernel.
+    KernelLog String
+    // Lists the health of the disks.
+    Disks DiskHealths
+}
+
+fn deviceByte(code u64) bool {
+    (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
+}
+
+// Returns the device name that starts at position, or nothing.
+fn deviceAt(log String, position u64) String {
+    var end = position
+    const size = text.ByteLen(log)
+    while end < size && deviceByte(ByteAt(log, end)) {
+        end += 1
+    }
+    Slice(log, position, end)
+}
+
+fn startsAt(log String, position u64, prefix String) bool {
+    const end = position + text.ByteLen(prefix)
+    if end > text.ByteLen(log) return false
+    Slice(log, position, end) == prefix
+}
+
+fn nvmeTrouble(log String, position u64) bool {
+    startsAt(log, position, ": i/o") ||
+        startsAt(log, position, ": controller is down") ||
+        startsAt(log, position, ": resetting controller")
+}
+
+// Returns the device an error message that starts at position names.
+fn errorDeviceAt(log String, position u64) String {
+    if startsAt(log, position, "i/o error, dev ") {
+        return deviceAt(log, position + 15)
+    }
+    if startsAt(log, position, "critical medium error, dev ") {
+        return deviceAt(log, position + 27)
+    }
+    if startsAt(log, position, "buffer i/o error on device ") {
+        return deviceAt(log, position + 27)
+    }
+    if startsAt(log, position, "buffer i/o error on dev ") {
+        return deviceAt(log, position + 24)
+    }
+    if startsAt(log, position, "nvme ") {
+        const device = deviceAt(log, position + 5)
+        if device != "" &&
+            nvmeTrouble(log, position + 5 + text.ByteLen(device)) {
+            return device
+        }
+    }
+    ""
+}
+
+// Lists the devices the kernel log reports read errors on, each once.
+fn ioErrorDevices(log String) texts.List {
+    const lowered = lowerASCII(log)
+    var devices = texts.NewList()
+    var position u64 = 0
+    const size = text.ByteLen(lowered)
+    while position < size {
+        const device = errorDeviceAt(lowered, position)
+        if device != "" && !devices.Contains(device) {
+            devices.Append($device)
+        }
+        position += 1
+    }
+    devices
+}
+
+fn sameDisk(device String, errorDevice String) bool {
+    const name = baseName(device)
+    name == errorDevice || text.StartsWith(name, errorDevice)
+}
+
+fn storageFault(cause String) Diagnosis {
+    Diagnosis {
+        Code = "B02"
+        Phase = "storage"
+        Cause = text.Copy(cause)
+        Action = "back up what can still be read, check the disk health, " +
+            "then reinstall " +
+            "from recovery"
+        RollbackHelps = false
+    }
+}
+
+fn fault(code String, phase String, cause String, remedy String) Diagnosis {
+    Diagnosis {
+        Code = text.Copy(code)
+        Phase = text.Copy(phase)
+        Cause = text.Copy(cause)
+        Action = text.Copy(remedy)
+        RollbackHelps = false
+    }
+}
+
+fn candidateDisks(media Media) texts.List {
+    var candidates = CopyNames(media.UnmountableDevices)
+    var index = 0
+    while index < media.Empty.Len() {
+        candidates.Append(media.Empty.At(index))
+        index += 1
+    }
+    if media.DataDev != "" {
+        candidates.Append(text.Copy(media.DataDev))
+    }
+    candidates
+}
+
+fn readErrorFault(facts Facts, candidates texts.List) Option<Diagnosis> {
+    const failing = ioErrorDevices(facts.KernelLog)
+    var index = 0
+    while index < failing.Len() {
+        const device = failing.At(index)
+        var candidate = 0
+        while candidate < candidates.Len() {
+            if sameDisk(candidates.At(candidate), device) {
+                return .Some(storageFault(
+                        "the disk holding the system reported read errors (" +
+                        device + ")"
+                    ))
+            }
+            candidate += 1
+        }
+        index += 1
+    }
+    .None
+}
+
+fn healthFault(facts Facts, candidates texts.List) Option<Diagnosis> {
+    var index = 0
+    while index < facts.Disks.Len() {
+        const health = facts.Disks.At(index)
+        index += 1
+        if !health.Failing() continue
+        var candidate = 0
+        while candidate < candidates.Len() {
+            if onController(candidates.At(candidate), health.Device) {
+                return .Some(storageFault(
+                        "the disk holding the system reports a failure (" +
+                        health.Device +
+                        " critical warning 0x" + twoHex(
+                            health.CriticalWarning
+                        ) + ", " +
+                        format.U64(health.MediaErrors) + " media errors)"
+                    ))
+            }
+            candidate += 1
+        }
+    }
+    .None
+}
+
+fn missingSystem(facts Facts) Diagnosis {
+    if facts.Partitions.Len() == 0 {
+        return fault(
+            "B01",
+            "storage",
+            "no storage device was found",
+            "check that the disk is detected by the firmware"
+        )
+    }
+    fault(
+        "B01",
+        "storage",
+        "no partition holding a Sinty system was found",
+        "reinstall from recovery or from installation media"
+    )
+}
+
+fn imageFault(facts Facts) Diagnosis {
+    if facts.SlotFiles == 0 {
+        return fault(
+            "B04",
+            "root-image",
+            "the data partition holds no system image",
+            "reinstall from recovery"
+        )
+    }
+    if facts.HashFiles == 0 {
+        return fault(
+            "B05",
+            "root-image",
+            "the system images have no verity hash tree",
+            "reinstall from recovery"
+        )
+    }
+    var cause = "the system image matching the root hash fails verification"
+    var code = "B07"
+    if !facts.HashMatch {
+        cause = "no system image matches the signed root hash of this boot"
+        code = "B06"
+    }
+    Diagnosis {
+        Code = code
+        Phase = "verity"
+        Cause = cause
+        Action = "start the previous system, or reinstall from recovery"
+        RollbackHelps = true
+    }
+}
+
+// Decides what stopped the boot from the facts gathered about the machine.
+fn Diagnose(facts Facts) Diagnosis {
+    const candidates = candidateDisks(facts.Media)
+    const readErrors = readErrorFault(facts, candidates)
+    match readErrors {
+        Some(found): {
+            return found
+        }
+        None: {}
+    }
+    const health = healthFault(facts, candidates)
+    match health {
+        Some(found): {
+            return found
+        }
+        None: {}
+    }
+    const data = text.Copy(facts.Media.DataDev)
+    const nothing = data == "" && facts.Media.ISODev == ""
+    if facts.Media.UnmountableDevices.Len() > 0 && data == "" {
+        const device = facts.Media.UnmountableDevices.At(0)
+        const kind = facts.Media.UnmountableKinds.At(0)
+        return fault(
+            "B03",
+            "data-mount",
+            "the data partition " + device + " (" + kind +
+            ") cannot be mounted",
+            "check and repair the data partition from recovery"
+        )
+    }
+    if nothing && facts.Media.Empty.Len() > 0 {
+        return fault(
+            "B04",
+            "root-image",
+            "the data partition " + facts.Media.Empty.At(
+                0
+            ) + " holds no system image",
+            "reinstall from recovery"
+        )
+    }
+    if nothing return missingSystem(facts)
+    imageFault(facts)
+}

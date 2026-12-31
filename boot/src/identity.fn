@@ -1,0 +1,162 @@
+package bootkit
+
+import std.text
+import texts
+
+// The release a machine is running: its root hash and its version.
+struct BootIdentity {
+    // Holds the root hash of the running system.
+    VerityHash String
+    // Names the running release.
+    Version String
+}
+
+// Where a live update leaves the identity it switched to.
+fn LiveIdentityPath() String {
+    "/run/atomloops/live/identity"
+}
+
+fn rest(word String, prefix String) String {
+    text.Copy(Slice(word, text.ByteLen(prefix), text.ByteLen(word)))
+}
+
+// Reads an identity out of words such as `ATOM_ROOT_HASH=` and
+// `atom.version=`; a later word replaces an earlier one.
+fn identityIn(content String) BootIdentity {
+    var identity = BootIdentity { VerityHash = "" Version = "" }
+    const all = texts.Fields(content)
+    var index = 0
+    while index < all.Len() {
+        const word = all.At(index)
+        index += 1
+        if text.StartsWith(word, "ATOM_ROOT_HASH=") {
+            identity.VerityHash = rest(word, "ATOM_ROOT_HASH=")
+        }
+        if text.StartsWith(word, "sing.roothash=") {
+            identity.VerityHash = rest(word, "sing.roothash=")
+        }
+        if text.StartsWith(word, "ATOM_VERSION=") {
+            identity.Version = rest(word, "ATOM_VERSION=")
+        }
+        if text.StartsWith(word, "atom.version=") {
+            identity.Version = rest(word, "atom.version=")
+        }
+    }
+    identity
+}
+
+// Reads the identity a root anchor leaves in the last three words of a
+// kernel command line, when it is there.
+fn anchoredIdentity(cmdline String) Option<BootIdentity> {
+    const all = texts.Fields(cmdline)
+    const count = all.Len()
+    if count < 3 return .None
+    if !all.Is(count - 3, "six.root_anchor=1") return .None
+    const hash = all.At(count - 2)
+    const release = all.At(count - 1)
+    if !text.StartsWith(hash, "sing.roothash=") return .None
+    if !text.StartsWith(release, "atom.version=") return .None
+    .Some(BootIdentity {
+        VerityHash = rest(hash, "sing.roothash=")
+        Version = rest(release, "atom.version=")
+    })
+}
+
+// Tells which release is running, from the command line found at the given
+// path and the identity files a boot or a live update leaves.
+fn BootedIdentityFrom(
+    cmdlinePath String,
+    livePath String,
+    bootPath String
+) BootIdentity {
+    var cmdline = ""
+    const read = readText(cmdlinePath, 65536)
+    match read {
+        None: {}
+        Some(content): {
+            cmdline = content
+        }
+    }
+    const anchored = anchoredIdentity(cmdline)
+    match anchored {
+        Some(identity): {
+            return identity
+        }
+        None: {}
+    }
+    const live = readText(livePath, 65536)
+    match live {
+        Some(content): {
+            return identityIn(content)
+        }
+        None: {}
+    }
+    const booted = readText(bootPath, 65536)
+    match booted {
+        Some(content): identityIn(content)
+        None: identityIn(cmdline)
+    }
+}
+
+// Tells which release is running.
+fn BootedIdentity() BootIdentity {
+    BootedIdentityFrom("/proc/cmdline", LiveIdentityPath(), BootIdentityPath())
+}
+
+// Reports whether two release names are the same but for a leading `v`.
+fn SameRelease(left String, right String) bool {
+    var first = text.Copy(left)
+    var second = text.Copy(right)
+    if text.StartsWith(first, "v") {
+        first = Slice(left, 1, text.ByteLen(left))
+    }
+    if text.StartsWith(second, "v") {
+        second = Slice(right, 1, text.ByteLen(right))
+    }
+    first == second
+}
+
+// Makes the pending release the installed one when it is the release that
+// is running and it has already booted well once. Reports whether it did.
+fn PromoteRunningCandidate(
+    recordPath String,
+    dirs StageDirs,
+    running BootIdentity,
+    now u64
+) Result<bool, String> {
+    const loaded = LoadDeployment(recordPath)
+    match loaded {
+        None: .Err("deployment: no valid WAL")
+        Some(found): {
+            var record = found
+            if !record.HasPending() || record.Kernelcache.StableBoots < 1 {
+                return .Ok(false)
+            }
+            const hashed = running.VerityHash != "" &&
+                record.RootFS.PendingHash != "" &&
+                running.VerityHash == record.RootFS.PendingHash
+            const named = running.Version != "" &&
+                SameRelease(running.Version, record.RootFS.Pending)
+            if !hashed || !named return .Ok(false)
+            record.PromoteRunning(now)
+            PromoteSlots(dirs) else reason {
+                return .Err(reason)
+            }
+            if dirs.ESP != "" {
+                const state = BootState {
+                    Target = "active"
+                    Trial = false
+                    Attempts = 0
+                }
+                WriteBootState(dirs.ESP + "/boot-state", state) else reason {
+                    return .Err(reason)
+                }
+            }
+            SaveDeployment(record, recordPath) else reason {
+                return .Err(reason)
+            }
+            CleanupNextSlots(dirs)
+            .Ok(true)
+        }
+    }
+}

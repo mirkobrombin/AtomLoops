@@ -1,0 +1,115 @@
+package loader
+
+// The order of the base point, as little-endian bytes.
+fn groupOrder() [32]i64 {
+    [
+        237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222,
+        20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16
+    ]
+}
+
+// Reduces a sixty-four byte little-endian number modulo the group order.
+fn reduced(value [64]i64) [32]i64 {
+    const order = groupOrder()
+    var x = value
+    var i usize = 63
+    while i >= 32 {
+        var over i64 = 0
+        var j = i - 32
+        while j < i - 12 {
+            x[j] = x[j] + over - 16 * x[i] * order[j - (i - 32)]
+            over = (x[j] + 128) >> 8
+            x[j] = x[j] - over * 256
+            j += 1
+        }
+        x[j] = x[j] + over
+        x[i] = 0
+        i -= 1
+    }
+    var over i64 = 0
+    var j usize = 0
+    while j < 32 {
+        x[j] = x[j] + over - (x[31] >> 4) * order[j]
+        over = x[j] >> 8
+        x[j] = x[j] & 255
+        j += 1
+    }
+    j = 0
+    while j < 32 {
+        x[j] = x[j] - over * order[j]
+        j += 1
+    }
+    var out = noBytes()
+    var index usize = 0
+    while index < 32 {
+        x[index + 1] = x[index + 1] + (x[index] >> 8)
+        out[index] = x[index] & 255
+        index += 1
+    }
+    out
+}
+
+fn numbersOf(data region) [32]i64 {
+    var out = noBytes()
+    var at usize = 0
+    while at < 32 {
+        out[at] = i64.From(byteAt(data, at))
+        at += 1
+    }
+    out
+}
+
+// Reports whether a scalar is below the group order, which a signature
+// must satisfy so that it has a single valid encoding.
+fn canonical(scalar [32]i64) bool {
+    const order = groupOrder()
+    var index usize = 32
+    while index > 0 {
+        index -= 1
+        if scalar[index] < order[index] return true
+        if scalar[index] > order[index] return false
+    }
+    false
+}
+
+fn sameNumbers(left [32]i64, right [32]i64) bool {
+    var at usize = 0
+    while at < 32 {
+        if left[at] != right[at] return false
+        at += 1
+    }
+    true
+}
+
+// Hashes the point and the key of a signature with the message.
+fn challenge(signature region, key region, message region) [32]i64 {
+    var opening [64]u8 = [0; 64]
+    const head = regionOf(&opening)
+    copyAt(head, 0, part(signature, 0, 32))
+    copyAt(head, 32, key)
+    const hashed = longHash(head, message)
+    var values [64]i64 = [0; 64]
+    var at usize = 0
+    while at < 64 {
+        values[at] = i64.From(hashed[at])
+        at += 1
+    }
+    reduced(values)
+}
+
+// Reports whether the signature is a valid Ed25519 signature of the message
+// under the key. The caller refuses the file otherwise.
+fn verified(message region, signature region, key region) bool {
+    if key.size != 32 || signature.size != 64 return false
+    const scalar = numbersOf(after(signature, 32))
+    if !canonical(scalar) return false
+    match decodedNegated(numbersOf(key)) {
+        None: false
+        Some(negated): {
+            const hashed = challenge(signature, key, message)
+            const left = multiplied(negated, hashed)
+            const right = multiplied(basePoint(), scalar)
+            sameNumbers(encoded(added(left, right)), numbersOf(signature))
+        }
+    }
+}

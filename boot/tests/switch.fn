@@ -1,0 +1,40 @@
+package bootkit
+
+test "every mount is read before any is moved" {
+    const mounts = "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\nsysfs " +
+        "/sys sysfs rw 0 0\n" +
+        "devtmpfs /dev devtmpfs rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/dm-0 " +
+        "/sysroot erofs ro 0 0\n"
+    const carried = carriedMounts(mounts)
+    expect(carried.Len() == 4)
+    expect(carried.At(0) == "/dev")
+    expect(carried.At(1) == "/proc")
+    expect(carried.At(2) == "/sys")
+    expect(carried.At(3) == "/run")
+}
+
+test "absent mounts are skipped" {
+    const carried = carriedMounts(
+        "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n"
+    )
+    expect(carried.Len() == 2)
+    expect(carried.At(0) == "/dev")
+    expect(carried.At(1) == "/proc")
+}
+
+test "mounts below the carried directories are ignored" {
+    const mounts = "tmpfs /run/esp-surface vfat ro 0 0\nsysfs " +
+        "/sys/kernel/config configfs rw 0 0\n"
+    expect(carriedMounts(mounts).Len() == 0)
+}
+
+test "the argument vector ends every entry with a NUL byte" {
+    const vector = argumentVector("/sbin/init", ["--debug"])
+    expect(vector == "/sbin/init\0--debug\0")
+}
+
+test "only an initramfs root may be switched away from" {
+    expect(initramfsMagic(2240043254))
+    expect(initramfsMagic(16914836))
+    expect(!initramfsMagic(61267))
+}

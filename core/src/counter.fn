@@ -1,0 +1,152 @@
+package atomcore
+
+import gofiles
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// The number that only grows and that no older release gets below. It
+// moves once a release has proved itself, so a faulty update never moves
+// it. It can be a file, or a counter in a chip.
+contract CounterStore {
+    // Returns the number.
+    fn Read(self) Result<u64, String>
+
+    // Moves the number up; a lower or equal one changes nothing.
+    fn Advance(self, to u64) Result<void, String>
+}
+
+// Reads digits as Go's strconv.ParseUint does.
+fn counterValue(value String) Result<u64, String> {
+    const failure = "strconv.ParseUint: parsing " + texts.Quoted(value) + ": "
+    if value == "" return .Err(failure + "invalid syntax")
+    for index in 0..text.ByteLen(value) {
+        const code = texts.ByteAt(value, index)
+        if code < 48 || code > 57 return .Err(failure + "invalid syntax")
+    }
+    const number = texts.ParseUnsigned(value, 10, 64) else {
+        return .Err(failure + "value out of range")
+    }
+    .Ok(number)
+}
+
+// Keeps the counter in a file: it survives restarts, not someone with the
+// disk in their hands.
+struct FileCounter implements CounterStore {
+    // Names the file.
+    Path String
+
+    // Returns the value the counter holds.
+    fn Read(self) Result<u64, String> {
+        if Missing(self.Path) return .Ok(0)
+        const content = texts.TrimSpace(ReadText(self.Path)?)
+        match counterValue(content) {
+            Ok(number): .Ok(number)
+            Err(reason): .Err(
+                "counter: bad value in " + self.Path + ": " + reason
+            )
+        }
+    }
+
+    // Moves the counter up to a value; it never goes back.
+    fn Advance(self, to u64) Result<void, String> {
+        if to <= self.Read()? return .Ok
+        const temporary = self.Path + ".tmp"
+        MakeDirectories(ParentOf(self.Path))?
+        writePrivate(temporary, format.U64(to))?
+        renamePath(temporary, self.Path)?
+        SyncDirectory(ParentOf(self.Path))
+    }
+}
+
+fn writePrivate(path String, content String) Result<void, String> {
+    gofiles.WriteFileMode(path, bytes.FromText(content), 384)?
+    linux.SyncPath(path) else error {
+        return .Err(gofiles.PathFailure("sync", path, error))
+    }
+    .Ok
+}
+
+// Keeps the counter where two programs of the system reach it, such as a
+// TPM. The first entry of each list is the program, the others are its
+// arguments; there is no shell.
+struct CommandCounter implements CounterStore {
+    // Names the program that prints the number.
+    ReadArgv texts.List
+    // Names the program that moves the counter to at least the number in
+    // ATOM_COUNTER.
+    AdvanceArgv texts.List
+
+    // Returns the value the counter holds.
+    fn Read(self) Result<u64, String> {
+        if self.ReadArgv.Len() == 0 {
+            return .Err("counter read: no command")
+        }
+        const end = ranProgram(self.ReadArgv, linux.Environment()) else reason {
+            return .Err("counter read: " + reason)
+        }
+        if !end.Succeeded() return .Err("counter read: " + endWords(end))
+        const printed = texts.TrimSpace(end.Output)
+        match counterValue(printed) {
+            Ok(number): .Ok(number)
+            Err(reason): .Err(
+                "counter read: bad value " + texts.Quoted(printed) + ": " +
+                reason
+            )
+        }
+    }
+
+    // Moves the counter up to a value; it never goes back.
+    fn Advance(self, to u64) Result<void, String> {
+        if to <= self.Read()? return .Ok
+        if self.AdvanceArgv.Len() == 0 {
+            return .Err("counter advance: no command")
+        }
+        const goal = format.U64(to)
+        const variables = gofiles.EnvironmentWith("ATOM_COUNTER=" + goal)
+        const failure = "counter advance to " + goal + ": "
+        const end = ranProgram(self.AdvanceArgv, variables) else reason {
+            return .Err(failure + reason + ": ")
+        }
+        if end.Succeeded() return .Ok
+        const printed = texts.TrimSpace(end.Output + end.Errors)
+        .Err(failure + endWords(end) + ": " + printed)
+    }
+}
+
+// Stands for the lack of any counter.
+struct NoCounter implements CounterStore {
+    // Tells apart nothing: there is only one.
+    Unused bool
+
+    // Returns the value the counter holds.
+    fn Read(self) Result<u64, String> {
+        .Err("no counter")
+    }
+
+    // Moves the counter up to a value; it never goes back.
+    fn Advance(self, to u64) Result<void, String> {
+        discard to
+        .Ok
+    }
+}
+
+fn ranProgram(
+    argv texts.List,
+    environment String
+) Result<linux.ToolEnd, String> {
+    const program = argv.At(0)
+    var arguments = ""
+    for index in 0..argv.Len() {
+        arguments += argv.At(index) + "\0"
+    }
+    var tool = linux.NewTool(program, arguments)
+    tool.Environment = text.Copy(environment)
+    const end = linux.RunTool(tool) else error {
+        const number = linux.ErrorNumber(error)
+        return .Err("fork/exec " + program + ": " + linux.ErrorText(number))
+    }
+    .Ok(end)
+}

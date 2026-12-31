@@ -1,0 +1,180 @@
+package atomcore
+
+import gofiles
+import linux
+import sha2
+import std.bytes
+import std.fs
+import std.text
+import std.time
+import sysfiles
+import texts
+
+// Bounds what ReadFile takes into memory: a kernel image is far below it.
+fn fileLimit() u64 {
+    1073741824
+}
+
+// Reads an image in one step. A small file goes the usual way, and so do the
+// ones the kernel makes up, which do not tell their size.
+fn readLarge(path String) Option<own bytes.Bytes> {
+    const status = linux.Status(path) else {
+        return .None
+    }
+    if !status.IsRegular() || status.Size < 1048576 return .None
+    const whole = fs.ReadBytesSync(path, fileLimit()) else {
+        return .None
+    }
+    .Some(whole)
+}
+
+// Reads a whole file, or words the failure as Go's os.ReadFile does.
+fn ReadFile(path String) Result<own bytes.Bytes, String> {
+    const file = linux.Open(path, .Read) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    if const whole = readLarge(path) return .Ok(whole)
+    const started = bytes.NewBuilder(fileLimit()) else {
+        return .Err("read " + path + ": cannot allocate memory")
+    }
+    var out = started
+    while true {
+        const part = linux.ReadSome(file.Descriptor(), 1048576) else error {
+            return .Err(gofiles.PathFailure("read", path, error))
+        }
+        const size = part.Len() else {
+            return .Err("read " + path + ": input/output error")
+        }
+        if size == 0 break
+        out.Write(part) else {
+            return .Err("read " + path + ": file too large")
+        }
+    }
+    const whole = out.Finish() else {
+        return .Err("read " + path + ": cannot allocate memory")
+    }
+    .Ok(whole)
+}
+
+// Reads a whole file as text; a byte that is not UTF-8 becomes U+FFFD.
+fn ReadText(path String) Result<String, String> {
+    const data = ReadFile(path) else reason {
+        return .Err(reason)
+    }
+    .Ok(texts.Lossy(data))
+}
+
+// Reads a file as text, or nothing when it cannot be read.
+fn TextOrNothing(path String) String {
+    const content = ReadText(path) else {
+        return ""
+    }
+    content
+}
+
+// Reports whether a path is absent, as os.IsNotExist does of a Stat.
+fn Missing(path String) bool {
+    const status = linux.Status(path)
+    match status {
+        Ok(_): false
+        Err(error): match error {
+            NotFound: true
+            _: false
+        }
+    }
+}
+
+// Counts the seconds since 1970.
+fn UnixNow() i64 {
+    const now = i64.From(time.Now().Unix()) else {
+        return 0
+    }
+    now
+}
+
+fn paddedNumber(value i64, width u64) String {
+    const digits = u64.From(value) else {
+        return ""
+    }
+    const plain = texts.FormatUnsigned(digits, 10)
+    var out = ""
+    var missing = width
+    while missing > text.ByteLen(plain) {
+        out += "0"
+        missing -= 1
+    }
+    out + plain
+}
+
+// Writes a moment, in seconds since 1970, as UTC in RFC 3339.
+fn Timestamp(seconds i64) String {
+    const at = linux.UTCTimeOf(seconds) else {
+        return ""
+    }
+    const day = paddedNumber(at.Year, 4) + "-" + paddedNumber(at.Month, 2) +
+        "-" + paddedNumber(at.Day, 2)
+    const clock = paddedNumber(at.Hour, 2) + ":" + paddedNumber(at.Minute, 2) +
+        ":" + paddedNumber(at.Second, 2)
+    day + "T" + clock + "Z"
+}
+
+// Returns the SHA-256 of some bytes as lowercase hex.
+fn HexSum(data bytes.Bytes) String {
+    texts.Hex(sha2.Sum(.SHA256, data))
+}
+
+// Makes the entries of a directory durable, then every change of the file
+// system it is on. Some file systems refuse to sync a directory; the
+// rename that came before holds all the same.
+fn SyncDirectory(path String) Result<void, String> {
+    const directory = linux.OpenDirectory(path) else error {
+        return .Err(gofiles.PathFailure("open", path, error))
+    }
+    const result = syncOpened(directory, path)
+    linux.CloseDescriptor(directory)
+    result
+}
+
+fn syncOpened(directory i32, path String) Result<void, String> {
+    const synced = linux.SyncDescriptor(directory)
+    match synced {
+        Ok: {}
+        Err(error): {
+            const number = linux.ErrorNumber(error)
+            if number != 22 && number != 95 {
+                return .Err(gofiles.PathFailure("sync", path, error))
+            }
+        }
+    }
+    linux.SyncFilesystem(directory) else error {
+        return .Err(gofiles.PathFailure("syncfs", path, error))
+    }
+    .Ok
+}
+
+// Replaces a file through a synced temporary file next to it, and makes
+// the rename durable.
+fn ReplaceDurably(path String, content bytes.Bytes) Result<void, String> {
+    const directory = ParentOf(path)
+    gofiles.WriteReplacing(
+        directory,
+        "." + sysfiles.Base(path) + ".tmp-",
+        path,
+        content
+    ) else reason {
+        return .Err(reason)
+    }
+    SyncDirectory(directory)
+}
+
+// Returns the directory of a path as Go's filepath.Dir does.
+fn ParentOf(path String) String {
+    const parent = sysfiles.Parent(path)
+    if parent == "" return "."
+    parent
+}
+
+// Returns the 32 bytes of the SHA-256 of some bytes.
+fn Sum(data bytes.Bytes) own bytes.Bytes {
+    sha2.Sum(.SHA256, data)
+}

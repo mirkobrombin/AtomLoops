@@ -1,0 +1,186 @@
+package bootkit
+
+import std.text
+
+test "an installed system boots the slot the signed hash names" {
+    var fake = installed()
+    fake.pair(slotFile("next", ".erofs"), slotFile("next", ".hash"))
+    var media = NoMedia()
+    const root = SelectRoot(asking(goodHash()), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(fake.backing(root.Data) == slotFile("next", ".erofs"))
+    expect(root.Mapper == RootMapper())
+    expect(root.FromSlot)
+    expect(text.StartsWith(root.Source, "/dev/mapper/"))
+}
+
+test "a locked device never boots a root the hash does not match" {
+    var fake = installed()
+    fake.erofs.Append(slotFile("active", ".erofs"))
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Attempts = 3
+    const selected = SelectRoot($config, &media, &fake)
+    match selected {
+        Ok(root): fail("booted without a matching hash")
+        Err(error): pass()
+    }
+    expect(fake.sleeps == 3)
+    const invalid = SelectRoot(asking("bad"), &media, &fake)
+    match invalid {
+        Ok(root): fail("an invalid root hash booted")
+        Err(error): pass()
+    }
+}
+
+test "an unlocked device uses the signed slot without verity" {
+    var fake = installed()
+    fake.pair(slotFile("next", ".erofs"), slotFile("next", ".hash"))
+    fake.erofs.Append(slotFile("active", ".erofs"))
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Unlocked = true
+    const root = SelectRoot($config, &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(fake.backing(root.Source) == slotFile("next", ".erofs"))
+    expect(root.Mapper == "")
+    expect(fake.mapped.Len() == 0)
+}
+
+test "an unlocked device falls back to any root image" {
+    var fake = installed()
+    fake.erofs.Append(slotFile("active", ".erofs"))
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Unlocked = true
+    const root = SelectRoot($config, &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(fake.backing(root.Source) == slotFile("active", ".erofs"))
+}
+
+test "a live boot never pairs data and hash across disks" {
+    var fake = liveDisks()
+    fake.pair("/dev/sda2", "/dev/sdb3")
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Live = true
+    config.Attempts = 2
+    const crossed = SelectRoot($config, &media, &fake)
+    match crossed {
+        Ok(root): fail("paired across disks")
+        Err(error): pass()
+    }
+    fake.pair("/dev/sdb2", "/dev/sdb3")
+    var again = asking(goodHash())
+    again.Live = true
+    const root = SelectRoot($again, &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Data == "/dev/sdb2")
+    expect(root.Hash == "/dev/sdb3")
+}
+
+fn portable() Config {
+    var config = asking(goodHash())
+    config.Portable = true
+    config.PortableRoot = "sing-portable-root"
+    config.PortableHash = "sing-portable-hash"
+    config.Attempts = 2
+    config
+}
+
+test "a portable install only uses its named partitions" {
+    var fake = liveDisks()
+    fake.pair("/dev/sdb2", "/dev/sdb3")
+    var media = NoMedia()
+    const unnamed = SelectRoot(portable(), &media, &fake)
+    match unnamed {
+        Ok(root): fail("portable booted an unnamed partition")
+        Err(error): pass()
+    }
+    fake.pair("/dev/sda2", "/dev/sda3")
+    const root = SelectRoot(portable(), &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Data == "/dev/sda2")
+}
+
+test "an optical root pairs only its own files" {
+    var fake = newFake()
+    fake.parts.Append(named("/dev/sr0", "sr0", ""))
+    fake.files.Append("/dev/sr0:iso")
+    fake.isoFiles = true
+    fake.pair("/isomedia/live/rootfs.erofs", "/isomedia/live/rootfs.hash")
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Live = true
+    const root = SelectRoot($config, &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(root.Optical)
+    expect(!root.FromSlot)
+}
+
+test "a live root lets go of an unrelated installed system" {
+    var fake = installed()
+    fake.parts.Append(named("/dev/sdb2", "sdb", ""))
+    fake.parts.Append(named("/dev/sdb3", "sdb", ""))
+    fake.erofs.Append("/dev/sdb2")
+    fake.hashes.Append("/dev/sdb3")
+    fake.pair("/dev/sdb2", "/dev/sdb3")
+    var media = NoMedia()
+    var config = asking(goodHash())
+    config.Live = true
+    const root = SelectRoot($config, &media, &fake) else {
+        fail("no root was selected")
+    }
+    expect(!root.FromSlot)
+    var live = asking("")
+    live.Live = true
+    const held = ReleaseUnrelatedData($live, &media, root, &fake) else {
+        fail("the data partition was not released")
+    }
+    expect(!held)
+    expect(media.DataDev == "")
+    expect(fake.attachedDevices.Len() == 0)
+}
+
+test "a portable root keeps the installed data partition" {
+    var fake = installed()
+    fake.files.Append("/sysdata/.atom-var")
+    var media = NoMedia()
+    media.DataDev = "/dev/nvme0n1p2"
+    var config = asking("")
+    config.Portable = true
+    const held = ReleaseUnrelatedData(
+        $config,
+        &media,
+        rawRoot("/dev/sda2"),
+        &fake
+    ) else {
+        fail("release failed")
+    }
+    expect(held)
+}
+
+test "a data partition that cannot be released stops the boot" {
+    var fake = installed()
+    fake.unmountFails = true
+    var media = NoMedia()
+    media.DataDev = "/dev/nvme0n1p2"
+    var config = asking("")
+    config.Live = true
+    const released = ReleaseUnrelatedData(
+        $config,
+        &media,
+        rawRoot("/dev/sdb2"),
+        &fake
+    )
+    match released {
+        Ok(held): fail("released a busy data partition")
+        Err(reason): pass()
+    }
+}

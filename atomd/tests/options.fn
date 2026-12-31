@@ -1,0 +1,48 @@
+package main
+
+import atomcore
+import gofiles
+import std.bytes
+import texts
+
+fn scratchDirectory() String {
+    const place = atomcore.EnvironmentWord("TMPDIR")
+    const parent = "/tmp" if place == "" else place
+    const made = gofiles.MakeTemporaryDirectory(
+        parent,
+        "atomd-"
+    ) else reason {
+        panic(reason)
+    }
+    made
+}
+
+test "a system is installed once its marker is there" {
+    const marker = scratchDirectory() + "/installed"
+    expect(!isInstalled(marker))
+    gofiles.WriteFileMode(marker, bytes.FromText(""), 420) else reason {
+        panic(reason)
+    }
+    expect(isInstalled(marker))
+}
+
+fn counterFrom(words String) atomcore.CommandLine {
+    var command = atomcore.NewCommandLine("run", 0)
+    addCounter(&command)
+    expect(command.Read(texts.Fields(words)).IsNone())
+    command
+}
+
+test "each part of a counter command has its own flag" {
+    const read = "--counter-read keytool --counter-read counter-read " +
+        "--counter-read 0x1500018 "
+    const command = counterFrom(
+        read + "--counter-advance keytool --counter-advance --to-env"
+    )
+    expect(hardwareCounter(command))
+    const asks = texts.Join(command.Listed("counter-read"), "|")
+    expect(asks == "keytool|counter-read|0x1500018")
+    const moves = texts.Join(command.Listed("counter-advance"), "|")
+    expect(moves == "keytool|--to-env")
+    expect(!hardwareCounter(counterFrom(read)))
+}

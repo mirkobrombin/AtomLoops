@@ -1,0 +1,47 @@
+package bootkit
+
+fn goodHash() String {
+    "16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6f5"
+}
+
+test "the first occurrence of a key wins and a prefix does not match" {
+    const line = "ro quiet sing.roothash=abc sing.live=1 sinit.debug " +
+        "init=/x sing.roothash=second"
+    const cmdline = Cmdline { line = line }
+    expect(cmdline.Value("sing.roothash") == "abc")
+    expect(cmdline.Value("sing.root") == "")
+    expect(cmdline.Has("sing.live"))
+    expect(cmdline.Has("sinit.debug"))
+    expect(!cmdline.Has("sing.portable"))
+}
+
+test "a root hash is sixty-four hex digits" {
+    expect(ValidRootHash(goodHash()))
+    expect(
+        !ValidRootHash(
+            "16ee0d030537868fa8d19653365f33c207009a0df0e74359338945efc99ec6"
+        )
+    )
+    expect(!ValidRootHash(""))
+    expect(
+        !ValidRootHash(
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        )
+    )
+}
+
+test "the unlock rule fails closed" {
+    expect(UnlockGrantsNoVerity(.Some("locked=false"), .Some("verity=off")))
+    expect(!UnlockGrantsNoVerity(.Some("locked=true"), .Some("verity=off")))
+    expect(!UnlockGrantsNoVerity(.Some("locked=false"), .Some("verity=on")))
+    expect(!UnlockGrantsNoVerity(.None, .Some("verity=off")))
+    expect(!UnlockGrantsNoVerity(.Some("locked=false"), .None))
+    expect(!UnlockGrantsNoVerity(.Some(""), .Some("")))
+}
+
+test "the debug shell phrase must match exactly" {
+    expect(DebugShellConfirmed("OPEN DEBUG SHELL\n"))
+    expect(!DebugShellConfirmed("open debug shell\n"))
+    expect(!DebugShellConfirmed(" OPEN DEBUG SHELL\n"))
+    expect(!DebugShellConfirmed(""))
+}
