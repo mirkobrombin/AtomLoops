@@ -158,3 +158,43 @@ test "the loader is linked for the machine it runs on" {
     expect(text.Contains(line, "-alternatename:memcpy=atom_move"))
     expect(text.EndsWith(line, "-out:b.efi a.a"))
 }
+
+fn zeros(count i32) String {
+    var out = ""
+    for index in 0..count {
+        discard index
+        out += "00"
+    }
+    out
+}
+
+// A program of one section, at 0x1000 and at byte 296 of the file, that
+// holds a table of two corrections.
+fn programWith(corrections String) Option<own bytes.Bytes> {
+    const header = zeros(60) + "40000000" + "504500006486" + "0100" +
+        zeros(12) + "a800" + zeros(2) + zeros(152) + "00100000" +
+        "0c000000" + zeros(8)
+    const section = zeros(8) + "0c000000" + "00100000" + "0c000000" +
+        "28010000" + zeros(16)
+    const table = "00200000" + "0c000000" + corrections
+    const data = texts.FromHex(header + section + table) else {
+        return .None
+    }
+    .Some(data)
+}
+
+test "addresses of 64 bits let the loader start anywhere" {
+    const good = programWith("10a00000") else {
+        fail("the example is not hexadecimal")
+    }
+    const place = filePlace(good, 0x1000) else 0
+    expect(place == 296)
+    expect(shortAddresses(good) == 0)
+}
+
+test "addresses of 32 bits are found" {
+    const wrong = programWith("10301830") else {
+        fail("the example is not hexadecimal")
+    }
+    expect(shortAddresses(wrong) == 2)
+}

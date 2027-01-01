@@ -2,6 +2,7 @@ package main
 
 import atomcore
 import linux
+import std.bytes
 import std.text
 import texts
 
@@ -78,14 +79,70 @@ fn putRootKey(key String, directory String) Result<void, String> {
     writeText(path, changed)
 }
 
-fn compileLoader(source String, triple String) Result<void, String> {
+fn compileLoader(source String, platform String) Result<void, String> {
     const compiler = programOr("clang", "clang-21")
     runLine(f"foundationc package resolve ${source} --target freestanding")?
     runLine(
         f"foundationc build-library ${source} -o ${source}/made " +
         "--kind static --target freestanding " +
-        f"--triple ${triple} --cc ${compiler}"
+        f"--triple ${platform} --cc ${compiler}"
     )
+}
+
+// Names the platform the loader is compiled for. Code for aarch64 always
+// reaches its data from where it stands. For x86_64 that has to be asked,
+// and Clang accepts it only under the UEFI name.
+fn loaderPlatform(architecture String) String {
+    if architecture == "x86_64" return "x86_64-unknown-uefi --pic"
+    architecture + "-unknown-windows-msvc"
+}
+
+// Finds where the file keeps what the firmware loads at this address.
+fn filePlace(program bytes.Bytes, address u64) Option<u64> {
+    const header = littleAt(program, 60, 4)
+    const count = littleAt(program, header + 6, 2)
+    const first = header + 24 + littleAt(program, header + 20, 2)
+    for index in 0..count {
+        const section = first + index * 40
+        const start = littleAt(program, section + 12, 4)
+        const size = littleAt(program, section + 16, 4)
+        if address >= start && address < start + size {
+            const place = littleAt(program, section + 20, 4)
+            return .Some(place + address - start)
+        }
+    }
+    .None
+}
+
+// Counts the addresses of 32 bits the firmware would have to correct. They
+// point to the wrong place once it loads the program above 4 GiB, which
+// happens on most machines with more memory than that.
+fn shortAddresses(program bytes.Bytes) u64 {
+    const directory = littleAt(program, 60, 4) + 176
+    const table = littleAt(program, directory, 4)
+    var left = littleAt(program, directory + 4, 4)
+    const start = filePlace(program, table) else 0
+    var at = start
+    var found u64 = 0
+    while at > 0 && left >= 8 {
+        const size = littleAt(program, at + 4, 4)
+        if size < 8 || size > left return found
+        for entry in 4..size / 2 {
+            if littleAt(program, at + entry * 2, 2) / 4096 == 3 {
+                found += 1
+            }
+        }
+        at += size
+        left -= size
+    }
+    found
+}
+
+// Refuses a program that only works when it is loaded below 4 GiB.
+fn demandAnyPlace(path String) Result<void, String> {
+    const found = shortAddresses(atomcore.ReadFile(path)?)
+    if found == 0 return .Ok
+    .Err(f"${path} holds ${found} addresses of 32 bits")
 }
 
 // Builds the program the firmware starts. It works on a copy, so the key of
@@ -110,11 +167,13 @@ fn makeLoader(architecture String, key String) Result<void, String> {
     }
     const source = copy + "/" + architecture
     removeFile(source + "/foundation.lock")?
-    compileLoader(source, architecture + "-unknown-windows-msvc")?
+    compileLoader(source, loaderPlatform(architecture))?
     const library = source + "/made/lib/libbootloader.a"
     const target = "out/" + name
     runLine(linkLine(architecture, "efi_main", library, target))?
+    demandAnyPlace(target)?
     const stage = f"out/stage2-${architecture}.efi"
     runLine(linkLine(architecture, "efi_stage2", library, stage))?
+    demandAnyPlace(stage)?
     show("loader", target)
 }

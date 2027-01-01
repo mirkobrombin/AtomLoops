@@ -64,7 +64,7 @@ a distribution image, plus mocks for the build and deploy infrastructure.
 ## Requirements
 
 - the [Foundation](https://github.com/mirkobrombin/foundation-lang) SDK 1.7.9
-- clang and lld, to link the UEFI loader
+- clang 21 and lld, to build the UEFI loader
 
 ## Build
 
